@@ -673,60 +673,131 @@ pub fn run() {
     init_tls();
     let (requested_port, no_open) = parse_cli();
 
+    #[cfg(target_os = "windows")]
+    if !no_open {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            run_server(requested_port, Some(tx));
+        });
+        let base_url = rx.recv().expect("HTTP server failed to start");
+        run_desktop_window(&base_url);
+        return;
+    }
+
+    let base_url = run_server_blocking(requested_port, !no_open);
+    let _ = base_url;
+}
+
+fn run_server_blocking(requested_port: Option<u16>, auto_open_browser: bool) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to start tokio runtime");
 
     rt.block_on(async move {
-        let data_dir = default_data_dir();
-        let _ = std::fs::create_dir_all(&data_dir);
-        net::bind_base(&data_dir);
-        cache::bind(&data_dir);
-        playback_log::bind(&data_dir);
-        source::bind(&data_dir);
-
-        let api = Arc::new(Api::new());
-        api.session.bind(data_dir.clone());
-        let download_dir = default_download_dir(&data_dir);
-        let ctx = Arc::new(AppContext::new(api, data_dir, download_dir));
-
-        let listener = match requested_port {
-            Some(p) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p)))
-                .await
-                .unwrap_or_else(|e| panic!("无法监听 127.0.0.1:{p}: {e}")),
-            None => match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))).await {
-                Ok(l) => l,
-                Err(_) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-                    .await
-                    .expect("无法绑定本地回环端口"),
-            },
-        };
-        let addr = listener.local_addr().expect("无法获取监听地址");
-        let base_url = format!("http://127.0.0.1:{}", addr.port());
-        let state = ServerState {
-            ctx,
-            media_origin: format!("{base_url}/hg"),
-        };
-
-        let app = Router::new()
-            .route("/api/invoke/{cmd}", post(handle_invoke))
-            .route("/api/events", get(handle_events))
-            .route("/hg/{*subpath}", get(handle_media))
-            .route("/", get(handle_index))
-            .route("/{*path}", get(handle_static))
-            .with_state(state);
-
+        let (listener, app, base_url) = prepare_server(requested_port).await;
         println!("HGhubX v{} running at {base_url}", env!("CARGO_PKG_VERSION"));
-        if !no_open {
+        if auto_open_browser {
             let _ = open::that_detached(&base_url);
         }
-
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })
             .await
             .expect("HTTP server error");
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn run_server(requested_port: Option<u16>, ready_tx: Option<std::sync::mpsc::Sender<String>>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start tokio runtime");
+
+    rt.block_on(async move {
+        let (listener, app, base_url) = prepare_server(requested_port).await;
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(base_url);
+        }
+        axum::serve(listener, app)
+            .await
+            .expect("HTTP server error");
+    });
+}
+
+async fn prepare_server(requested_port: Option<u16>) -> (tokio::net::TcpListener, Router, String) {
+    let data_dir = default_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    net::bind_base(&data_dir);
+    cache::bind(&data_dir);
+    playback_log::bind(&data_dir);
+    source::bind(&data_dir);
+
+    let api = Arc::new(Api::new());
+    api.session.bind(data_dir.clone());
+    let download_dir = default_download_dir(&data_dir);
+    let ctx = Arc::new(AppContext::new(api, data_dir, download_dir));
+
+    let listener = match requested_port {
+        Some(p) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p)))
+            .await
+            .unwrap_or_else(|e| panic!("无法监听 127.0.0.1:{p}: {e}")),
+        None => match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))).await {
+            Ok(l) => l,
+            Err(_) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("无法绑定本地回环端口"),
+        },
+    };
+    let addr = listener.local_addr().expect("无法获取监听地址");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let state = ServerState {
+        ctx,
+        media_origin: format!("{base_url}/hg"),
+    };
+
+    let app = Router::new()
+        .route("/api/invoke/{cmd}", post(handle_invoke))
+        .route("/api/events", get(handle_events))
+        .route("/hg/{*subpath}", get(handle_media))
+        .route("/", get(handle_index))
+        .route("/{*path}", get(handle_static))
+        .with_state(state);
+
+    (listener, app, base_url)
+}
+
+#[cfg(target_os = "windows")]
+fn run_desktop_window(base_url: &str) {
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::window::WindowBuilder;
+    use wry::WebViewBuilder;
+
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title("HGhubX")
+        .with_inner_size(LogicalSize::new(1200.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(380.0, 600.0))
+        .build(&event_loop)
+        .expect("创建桌面窗口失败");
+
+    let _webview = WebViewBuilder::new()
+        .with_url(base_url)
+        .build(&window)
+        .expect("初始化 WebView2 失败");
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
     });
 }

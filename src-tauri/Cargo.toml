@@ -52,3 +52,5 @@ hyper-util = { version = "0.1.21", features = ["client-proxy", "client-proxy-sys
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"
+tao = "0.33"
+wry = { version = "0.51", default-features = false }
