@@ -16,10 +16,7 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true,
     "paths": {
-      "@tauri-apps/api/core": ["./src/bridge.ts"],
-      "@tauri-apps/api/event": ["./src/bridge.ts"],
-      "@tauri-apps/api/window": ["./src/bridge.ts"],
-      "@tauri-apps/plugin-clipboard-manager": ["./src/bridge.ts"]
+      "@tauri-apps/*": ["./src/bridge.ts"]
     }
   },
   "include": ["src"]

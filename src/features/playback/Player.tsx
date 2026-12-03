@@ -1,8 +1,8 @@
 import { Button, Input } from "../../shared/ui/ios/controls";
-import { Loader } from "../../shared/ui/ios/effects";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { fmtTime } from "../../shared/api/api";
+import { BufferingIndicator } from "./BufferingIndicator";
 import { useSeekInput } from "./useSeekInput";
 import PlaybackLock from "./PlaybackLock";
 import VideoSurface, { type VideoHandle } from "./VideoSurface";
@@ -68,6 +68,7 @@ export default function Player({
   useEffect(() => clearWaitingTimer, []);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  useEffect(() => { setTime(0); setDuration(0); }, [src]);
   const [rate, setRate] = useState(1);
   const [errMsg, setErrMsg] = useState<string>("");
   const [controlsLocked, setControlsLocked] = useState(false);
@@ -148,11 +149,11 @@ export default function Player({
 
           {showWaiting && !errMsg && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <Loader className="w-9 h-9 spinner" />
+              <BufferingIndicator />
             </div>
           )}
 
-          {!playing && !waiting && !errMsg && (
+          {!playing && !waiting && !errMsg && !controlsLocked && (
             <Button onClick={toggle} aria-label={tr("播放")}
               className="absolute inset-0 flex items-center justify-center">
               <span className="w-16 h-16 rounded-full bg-black/45 backdrop-blur-sm flex items-center justify-center elev-2 pressable">
@@ -161,7 +162,7 @@ export default function Player({
             </Button>
           )}
 
-          {controls && (
+          {controls && !controlsLocked && (
             <div className="player-inline-controls" role="group" aria-label={tr("播放控制")}>
               <div className="post-player-seek-row">
                 <div className="post-player-seek-wrap">

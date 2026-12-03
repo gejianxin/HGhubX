@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { api, cover } from "../shared/api/api";
+import { api } from "../shared/api/api";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import type { Detail } from "../shared/api/types";
 import type { TvContent, TvProgress } from "./model";
-import { useRemoteScope } from "./remote";
-import { TvModal } from "./ui";
+import { useTv } from "./TvProvider";
+import { focusElement, useRemoteScope } from "./remote";
+import { TvCoverImg, TvModal } from "./ui";
 import { detailContent, failureMessage, postParts, videoParts, type TvPart } from "./player/content";
+import { hasPlaybackCapability } from "../shared/lib/demoSource";
 import "./player/player.css";
 
 type Props = {
@@ -22,14 +24,22 @@ type Props = {
 type Loaded = { request: string; content: TvContent; parts: TvPart[] };
 
 export default function DetailPage({ content, sourceKey, progress, favorite, onFavorite, onPlay, onBack, onMetadata }: Props) {
+  const { activeSource } = useTv();
   const preferences = useContentPreferences();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState("");
+  const allowPosts = !activeSource || activeSource.capabilities.posts;
+  const allowEpisodes = !activeSource || activeSource.capabilities.detail.episodes;
+  const allowPlayback = !activeSource || hasPlaybackCapability(activeSource.capabilities);
   const [retry, setRetry] = useState(0);
   const [more, setMore] = useState(false);
+  const [synopsis, setSynopsis] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [favoritePending, setFavoritePending] = useState(false);
+  const [demoNotice, setDemoNotice] = useState("");
   const transportEpoch = useRef(0);
+  const playBtnRef = useRef<HTMLButtonElement>(null);
+  const autoFocusedRef = useRef("");
   const key = `${content.kind}:${content.id}`;
   const sourceReady = !!sourceKey.split("@")[0];
   const request = `${sourceKey}:${key}:${preferences.revision}:${retry}`;
@@ -39,7 +49,7 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   const blocked = preferences.blockReason(item.tags);
 
   useEffect(() => {
-    const changed = () => { transportEpoch.current++; setLoaded(null); setMore(false); };
+    const changed = () => { transportEpoch.current++; setLoaded(null); setMore(false); setSynopsis(false); };
     window.addEventListener("hg:line-changed", changed);
     window.addEventListener("hg:proxy-changed", changed);
     return () => { window.removeEventListener("hg:line-changed", changed); window.removeEventListener("hg:proxy-changed", changed); };
@@ -51,6 +61,10 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
     setError("");
     const current = () => alive && latest.current.request === request && transport === transportEpoch.current;
     if (!sourceReady || preferences.blockReason(content.tags)) return;
+    if (content.kind === "post" && !allowPosts) {
+      setError("当前视频源不支持图文帖子");
+      return;
+    }
     void (async () => {
       const value = content.kind === "video" ? await api.video(content.id) : await api.post(content.id);
       if (!current()) return;
@@ -72,9 +86,9 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
       }
     })().catch(cause => { if (current()) setError(failureMessage(cause, "详情加载失败，请重试")); });
     return () => { alive = false; };
-  }, [request]);
+  }, [request, allowPosts]);
 
-  useEffect(() => { setMore(false); setSelectedTags([]); }, [key, sourceKey, preferences.revision]);
+  useEffect(() => { setMore(false); setSynopsis(false); setSelectedTags([]); setDemoNotice(""); }, [key, sourceKey, preferences.revision]);
   useRemoteScope({ id: `detail:${key}`, priority: 20, onKey: remote => {
     if (remote === "back") { onBack(); return true; }
     return false;
@@ -89,6 +103,16 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   const nextPart = finishedCurrent ? parts[matchedIndex + 1] : undefined;
   const resumeSeconds = resumable && !finishedCurrent && progress!.seconds > 0 ? progress!.seconds : 0;
   const firstPart = nextPart ? nextPart.id : resumable ? progress!.part : parts[0]?.id;
+  useEffect(() => {
+    if (!displayed || !firstPart || !allowPlayback || blocked) return;
+    if (autoFocusedRef.current === request) return;
+    autoFocusedRef.current = request;
+    const active = document.activeElement as HTMLElement | null;
+    const activeId = active?.getAttribute("data-tv-focus");
+    if (!active || active === document.body || activeId === `detail:${key}:back`) {
+      focusElement(playBtnRef.current);
+    }
+  }, [displayed, firstPart, allowPlayback, blocked, request, key]);
   const toggleFavorite = async () => {
     if (!displayed || favoritePending) return;
     setFavoritePending(true);
@@ -102,7 +126,7 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
     {blocked ? <div className="tv-detail-message" role="status"><h1>内容已屏蔽</h1><p>{blocked}</p><p>你可以在设置中调整标签偏好。</p></div> : <>
       <div className="tv-detail-hero">
         <div className={`tv-detail-cover ${content.kind === "post" ? "tv-detail-cover-wide" : ""}`}>
-          {displayed && item.cover ? <img src={cover(item.cover)} alt={`${item.title}封面`} /> : <span>HGhubX</span>}
+          {displayed && item.cover ? <TvCoverImg src={item.cover} fallbacks={item.coverFallbacks} alt={`${item.title}封面`} fallback={<span>暂无封面</span>} /> : <span>暂无封面</span>}
         </div>
         <div className="tv-detail-copy">
           <h1>{item.title}</h1>
@@ -110,23 +134,30 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
           {item.description && <p className="tv-detail-description">{item.description}</p>}
           <div className="tv-detail-tags" aria-label="标签">{displayed?.content.tags.map(tag => <span key={tag}>{tag}</span>)}</div>
           <div className="tv-detail-actions" data-tv-region="detail-actions">
-            <button data-tv-focus={`detail:${key}:play`} className="tv-primary" disabled={!firstPart} onClick={() => firstPart && onPlay(item, firstPart, resumeSeconds)}>{resumeSeconds > 0 || nextPart ? "继续观看" : resumable && progress!.seconds > 0 ? "重新播放" : "播放"}</button>
+            <button ref={playBtnRef} data-tv-initial="" data-tv-focus={`detail:${key}:play`} className="tv-primary" disabled={!firstPart || !allowPlayback} onClick={() => firstPart && allowPlayback && onPlay(item, firstPart, resumeSeconds)}>{!allowPlayback ? "暂不提供播放" : resumeSeconds > 0 || nextPart ? "继续观看" : resumable && progress!.seconds > 0 ? "重新播放" : "播放"}</button>
             <button data-tv-focus={`detail:${key}:favorite`} aria-pressed={favorite} disabled={!displayed || favoritePending} onClick={() => void toggleFavorite()}>{favorite ? "取消收藏" : "收藏"}</button>
-            <button data-tv-focus={`detail:${key}:episodes`} disabled={!parts.length} onClick={() => document.querySelector<HTMLButtonElement>(".tv-detail-episodes [data-tv-focus]")?.focus()}>{content.kind === "post" ? "选择分段" : "选集"}</button>
+            {(content.kind === "post" || allowEpisodes) && <button data-tv-focus={`detail:${key}:episodes`} disabled={!parts.length} onClick={() => document.querySelector<HTMLButtonElement>(".tv-detail-episodes [data-tv-focus]")?.focus()}>{content.kind === "post" ? "选择分段" : "选集"}</button>}
+            {item.description && <button data-tv-focus={`detail:${key}:synopsis`} disabled={!displayed} onClick={() => setSynopsis(true)}>简介</button>}
             <button data-tv-focus={`detail:${key}:more`} disabled={!displayed || !item.tags.length} onClick={() => { setSelectedTags([]); setMore(true); }}>更多</button>
           </div>
+          {!allowPlayback && displayed && demoNotice && (
+            <p className="tv-detail-demo-note" role="status">{demoNotice}</p>
+          )}
         </div>
       </div>
       {error ? <div className="tv-detail-message" role="alert"><p>{error}</p><div data-tv-region="detail-retry"><button data-tv-focus={`detail:${key}:retry`} onClick={() => setRetry(value => value + 1)}>重试</button></div></div> : !displayed ? <p role="status">正在加载详情…</p> : null}
-      {!!parts.length && <div className="tv-detail-episodes"><h2>{content.kind === "post" ? "视频分段" : "剧集"}</h2><div className="tv-detail-episode-grid" data-tv-region="detail-episodes" data-tv-columns="5">
+      {!!parts.length && (content.kind === "post" || allowEpisodes) && <div className="tv-detail-episodes"><h2>{content.kind === "post" ? "视频分段" : "剧集"}</h2><div className="tv-detail-episode-grid" data-tv-region="detail-episodes" data-tv-columns="5">
         {parts.map(part => {
           const partResume = progress?.key === key && progress.part === part.id
             && !(part.duration && part.duration > 0 && progress.seconds >= Math.max(1, part.duration - 3))
             ? progress.seconds : 0;
-          return <button key={part.id} data-tv-focus={`detail:${key}:part:${part.id}`} title={part.label} onClick={() => onPlay(item, part.id, partResume)}><span>{part.label}</span>{resumable && progress!.part === part.id ? <small>上次观看</small> : null}</button>;
+          return <button key={part.id} data-tv-focus={`detail:${key}:part:${part.id}`} title={part.label} aria-disabled={!allowPlayback || undefined} className={!allowPlayback ? "tv-episode-disabled" : undefined} onClick={() => { if (!allowPlayback) { setDemoNotice("暂不提供播放"); return; } onPlay(item, part.id, partResume); }}><span>{part.label}</span>{resumable && progress!.part === part.id ? <small>上次观看</small> : null}</button>;
         })}
       </div></div>}
     </>}
+    {synopsis && !blocked && item.description && <TvModal id={`detail-synopsis:${key}`} title="简介" onClose={() => setSynopsis(false)}>
+      <div data-tv-focus="detail-synopsis-text" data-tv-scroll tabIndex={0} className="tv-agreement-review tv-detail-synopsis">{item.description}</div>
+    </TvModal>}
     {more && !blocked && <TvModal id={`detail-tags:${key}`} title="屏蔽标签" onClose={() => setMore(false)}>
       <p>选择当前作品的标签。屏蔽后，相关内容会立即隐藏。</p>
       <div data-tv-region="detail-tag-options" data-tv-columns="3" className="tv-detail-tag-grid">{item.tags.map(tag => <button key={tag} data-tv-focus={`block:${tag}`} aria-pressed={selectedTags.includes(tag)} onClick={() => setSelectedTags(previous => previous.includes(tag) ? previous.filter(value => value !== tag) : [...previous, tag])}>{selectedTags.includes(tag) ? "已选 · " : ""}{tag}</button>)}</div>

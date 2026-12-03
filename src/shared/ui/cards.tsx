@@ -10,7 +10,7 @@ import { tr } from "../i18n";
 const NEW_BADGE_WINDOW_SECONDS = 72 * 3600;
 const NEW_BADGE_CLOCK_SKEW_SECONDS = 600;
 
-export type CornerBadge = { label: string; tone: "original" | "hot" | "new" | "finished" | "update" };
+export type CornerBadge = { label: string; tone: "original" | "hot" | "new" | "update" };
 
 function isNewRelease(newAt?: number): boolean {
   if (!newAt || !Number.isFinite(newAt) || newAt <= 0) return false;
@@ -24,7 +24,6 @@ function videoCornerBadges(v: VideoCard): CornerBadge[] {
   if (Number(v.is_original) === 1) badges.push({ label: tr("原创"), tone: "original" });
   if (v.is_hot === true || Number(v.is_hot) === 1) badges.push({ label: tr("热播"), tone: "hot" });
   if (isNewRelease(v.new_at)) badges.push({ label: tr("新片"), tone: "new" });
-  if (v.is_finished) badges.push({ label: tr("完结"), tone: "finished" });
   return badges;
 }
 
@@ -34,8 +33,8 @@ function ScoreBadge({ score }: { score: number }) {
   </span> : null;
 }
 
-export function MediaCard({ title, cover, subtitle, badge, badgeTone = "default", cornerBadges, episode, progress, progressLabel, score, priority = false, onOpen, blockedReason, onLongPress, selectionMode = false, selected = false }: {
-  title: string; cover: string; subtitle?: string; badge?: string; badgeTone?: "default" | "update" | "finished"; cornerBadges?: CornerBadge[]; episode?: string; progress?: string; progressLabel?: string; score?: number; priority?: boolean; onOpen: () => void; blockedReason?: string | null;
+export function MediaCard({ title, cover, coverFallbacks, subtitle, badge, badgeTone = "default", cornerBadges, episode, progress, progressLabel, score, priority = false, onOpen, blockedReason, onLongPress, selectionMode = false, selected = false }: {
+  title: string; cover: string; coverFallbacks?: readonly string[]; subtitle?: string; badge?: string; badgeTone?: "default" | "update"; cornerBadges?: CornerBadge[]; episode?: string; progress?: string; progressLabel?: string; score?: number; priority?: boolean; onOpen: () => void; blockedReason?: string | null;
   onLongPress?: () => void; selectionMode?: boolean; selected?: boolean;
 }) {
   const pressTimer = useRef<number | undefined>(undefined);
@@ -96,14 +95,14 @@ export function MediaCard({ title, cover, subtitle, badge, badgeTone = "default"
   const hasBottomMeta = Boolean(episode || progress);
   return <Button onClick={open} className={className} aria-label={ariaLabel} aria-pressed={selectionMode ? selected : undefined} {...pressProps}>
     <span className={`ios-poster-art${badge || hasCornerBadges ? " has-poster-badge" : ""}${hasScore ? " has-score-badge" : ""}`}>
-      <Img src={cover} alt="" eager={priority} />
+      <Img src={cover} fallbacks={coverFallbacks} alt="" eager={priority} />
       {hasCornerBadges ? (
         <span className="ios-poster-badges">
           {cornerBadges!.map((item) => (
             <span key={item.tone} className={`ios-poster-flag is-${item.tone}`}>{item.label}</span>
           ))}
         </span>
-      ) : badge && <span className={`ios-poster-badge${badgeTone === "update" ? " is-update" : badgeTone === "finished" ? " is-finished" : ""}`}>{badge}</span>}
+      ) : badge && <span className={`ios-poster-badge${badgeTone === "update" ? " is-update" : ""}`}>{badge}</span>}
       {hasScore && <ScoreBadge score={score} />}
       {hasBottomMeta && (
         episode && progress ? (
@@ -131,10 +130,10 @@ function completedEpisodeLabel(v: VideoCard): string {
 }
 
 export function WaterfallCard({ v, onOpen, priority = false }: { v: VideoCard; onOpen: () => void; priority?: boolean }) {
-  return <MediaCard title={v.title} cover={v.cover} onOpen={onOpen} priority={priority} score={v.score}
+  return <MediaCard title={v.title} cover={v.cover} coverFallbacks={v.cover_fallbacks} onOpen={onOpen} priority={priority} score={v.score}
     cornerBadges={videoCornerBadges(v)}
     episode={v.is_finished ? completedEpisodeLabel(v) : tr("更新至 {0} 集", v.episode_count)}
-    subtitle={v.tags?.slice(0, 2).join(" · ") || v.author?.name || "HGhubX"}
+    subtitle={v.tags?.slice(0, 2).join(" · ") || v.author?.name || ""}
     progress={fmt(v.hot)}
     progressLabel={tr("{0} 次播放", fmt(v.hot))} />;
 }
@@ -148,20 +147,23 @@ export function Masonry({ videos, onOpen, wide = false, scopeKey }: {
 }
 
 export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
-  return <div className="ios-row-card"><MediaCard title={v.title} cover={v.cover} score={v.score} onOpen={onOpen}
+  const views = fmt(v.hot);
+  return <div className="ios-row-card"><MediaCard title={v.title} cover={v.cover} coverFallbacks={v.cover_fallbacks} score={v.score} onOpen={onOpen}
     cornerBadges={videoCornerBadges(v)}
-    episode={v.is_finished ? completedEpisodeLabel(v) : tr("{0} 集", v.episode_count)}
-    subtitle={v.score ? tr("{0} 分 · {1}", v.score.toFixed(1), v.tags?.[0] || tr("短剧")) : v.tags?.slice(0, 2).join(" · ")} />
+    episode={v.is_finished ? completedEpisodeLabel(v) : tr("更新至 {0} 集", v.episode_count)}
+    progress={views}
+    progressLabel={tr("{0} 次播放", views)}
+    subtitle={v.score ? (v.tags?.[0] ? tr("{0} 分 · {1}", v.score.toFixed(1), v.tags[0]) : tr("{0} 分", v.score.toFixed(1))) : v.tags?.slice(0, 2).join(" · ")} />
   </div>;
 }
 
 export function RankRow({ item, onOpen, metricMax }: {
-  item: { rank: number; video_id: number; title: string; cover: string; tags: string[]; score: number; metric_value: number; metric_label: string };
+  item: { rank: number; video_id: number; title: string; cover: string; cover_fallbacks?: readonly string[]; tags: string[]; score: number; metric_value: number; metric_label: string };
   onOpen: () => void; metricMax: number;
 }) {
   return <Button className="ios-rank-row" onClick={onOpen}>
     <span className={`ios-rank-number ${item.rank < 4 ? "is-top" : ""}`}>{String(item.rank).padStart(2, "0")}</span>
-    <span className="ios-rank-cover"><Img src={item.cover} />{typeof item.score === "number" && <ScoreBadge score={item.score} />}</span>
+    <span className="ios-rank-cover"><Img src={item.cover} fallbacks={item.cover_fallbacks} />{typeof item.score === "number" && <ScoreBadge score={item.score} />}</span>
     <span className="ios-rank-copy"><strong>{item.title}</strong><span>{item.tags?.slice(0, 2).join(" · ")}</span>
       <span className="ios-rank-meter" aria-hidden="true"><span style={{ width: `${Math.max(6, item.metric_value / Math.max(1, metricMax) * 100)}%` }} /></span>
     </span>

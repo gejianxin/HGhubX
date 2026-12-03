@@ -1,12 +1,15 @@
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, fmt } from "../../shared/api/api";
 import type { Paged, UserProfile, VideoCard } from "../../shared/api/types";
 import { useStore } from "../../shared/model/store";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { usePaginatedList } from "../../shared/lib/usePaginatedList";
 import { Masonry } from "../../shared/ui/cards";
+import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
+import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
+import { WorkStatusMenu, type WorkStatus } from "./WorkStatusMenu";
 import { InplaceSearch } from "../search/InplaceSearch";
 import { Avatar, Empty } from "../../shared/ui/ui";
 import { IBack, IChevronDown, IGrid, IHeart, ISearch, IUser } from "../../shared/ui/icons";
@@ -36,12 +39,14 @@ function PaginationFeedback({ state }: { state: VideoState }) {
       <Button onClick={() => void state.loadMore()} className="mt-2 px-4 text-primary">{tr("重试")}</Button>
     </div>}
     {state.loading ? <div className="flex justify-center py-3"><Loader label={tr("加载更多作品")} /></div>
-      : !state.err && state.hasMore && state.autoLoadPaused ? <Button onClick={() => void state.loadMore()} className="mt-3 w-full rounded-(--r-ctl) bg-s3">{tr("加载更多")}</Button>
+      : !state.err && state.hasMore && state.autoLoadPaused ? <Button variant="secondary" onClick={() => void state.loadMore()} className="mt-3 w-full text-[13px]">{tr("加载更多")}</Button>
       : !state.err && !state.hasMore && <p className="py-3 text-center text-[12px] text-mut">{tr("— 已展示全部作品 —")}</p>}
     <div ref={state.sentinel} className="h-8" aria-hidden="true" />
   </>;
 }
 const countLabel = ({ items, total }: VideoState) => tr("已加载 {0}{1} 部", items.length, total === null ? "" : ` / ${total}`);
+const USER_METRIC_PAGE_SIZE = 100;
+const USER_METRIC_MAX_PAGES = 30;
 
 export function FollowingPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { accountScope, lineEpoch } = useStore();
@@ -49,7 +54,7 @@ export function FollowingPage({ onBack, wide }: { onBack: () => void; wide: bool
 }
 
 function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, user, follows, setLoginOpen, setTab, accountScope } = useStore();
+  const { push, user, follows, setLoginOpen, setTab, accountScope, capabilities } = useStore();
   const [searching, setSearching] = useState(false);
   const [creators, setCreators] = useState<Record<number, UserProfile>>({});
   const creatorsRef = useRef(creators);
@@ -86,7 +91,7 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
           <h1 className="text-[17px] font-bold text-on leading-tight">{tr("关注")}</h1>
           {user && <p className="text-[12px] text-mut leading-tight mt-0.5" role="status">{follows.length > 0 ? tr("已关注 {0} 人 · ", follows.length) : ""}{countLabel(state)}</p>}
         </div>
-        <Button onClick={() => setSearching(true)} aria-label={tr("搜索短剧")} className="ios-nav-btn"><ISearch size={18} /></Button>
+        {capabilities.search && <Button onClick={() => setSearching(true)} aria-label={tr("搜索")} className="ios-nav-btn"><ISearch size={18} /></Button>}
       </div>
     </div>
     <div ref={state.scroller} className="flex-1 scroll-y pt-3.5 pb-8">
@@ -119,12 +124,12 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
             {followSlice.length > 0 && <h2 className="mb-2.5 text-[14px] font-bold text-on">{tr("最新动态")}</h2>}
             <Masonry videos={state.items} scopeKey={`following:${accountScope}`} wide={wide} onOpen={(video, visible) => push({ kind: "feed", videoIds: visible.map(item => item.id), index: visible.findIndex(item => item.id === video.id), title: tr("关注") })} />
           </>
-          : follows.length > 0 ? <Empty icon={<IGrid size={26} />} title={tr("关注的创作者暂未发布新剧")} sub={tr("可点击上方头像进入创作者主页查看，或去分类发现更多作品。")} action={tr("去分类看看")} onAction={() => setTab("category")} />
+          : follows.length > 0 ? <Empty icon={<IGrid size={26} />} title={tr("关注的创作者暂未发布新内容")} sub={tr("可点击上方头像进入创作者主页查看，或去分类发现更多作品。")} action={tr("去分类看看")} onAction={() => setTab("category")} />
           : <Empty icon={<IGrid size={26} />} title={tr("还没有关注内容")} sub={tr("在分类中发现作品，关注喜欢的作者。")} action={tr("去分类看看")} onAction={() => setTab("category")} />}
         <PaginationFeedback state={state} />
       </>}
     </div>
-    {searching && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map(x => x.id), index: list.findIndex(x => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
+    {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map(x => x.id), index: list.findIndex(x => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
   </div>;
 }
 
@@ -134,7 +139,7 @@ export function UserPage({ id, name, onBack, wide }: { id: number; name?: string
 }
 
 function UserContent({ id, name, onBack, wide }: { id: number; name?: string; onBack: () => void; wide: boolean }) {
-  const { push, toast, follows, setFollowing, actionPending, accountScope, user, setLoginOpen } = useStore();
+  const { push, toast, follows, setFollowing, toggleFollowLocal, actionPending, accountScope, user, setLoginOpen, capabilities } = useStore();
   const [searching, setSearching] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [stats, setStats] = useState<Awaited<ReturnType<typeof api.userStats>> | null>(null);
@@ -150,6 +155,56 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
   const followVersion = useRef(0);
   const request = useCallback((page: number) => api.userVideos(id, page, 20), [id]);
   const state = useUserVideos(true, `${accountScope}:${id}`, request);
+  const [metricSort, setMetricSort] = useState<VideoSortMetric>("default");
+  const [metricDirection, setMetricDirection] = useState<VideoSortDirection>("desc");
+  const [workStatus, setWorkStatus] = useState<WorkStatus>("all");
+  const [metricItems, setMetricItems] = useState<VideoCard[] | null>(null);
+  const [metricLoading, setMetricLoading] = useState(false);
+  const [metricError, setMetricError] = useState("");
+  const metricLoaded = useRef(false);
+  const metricLoadingRef = useRef(false);
+  const metricSequence = useRef(0);
+
+  const loadAllWorks = useCallback(async () => {
+    if (metricLoaded.current || metricLoadingRef.current) return;
+    metricLoadingRef.current = true;
+    const token = ++metricSequence.current;
+    setMetricLoading(true);
+    setMetricError("");
+    let all: VideoCard[] = [];
+    try {
+      const first = await api.userVideos(id, 1, USER_METRIC_PAGE_SIZE);
+      if (metricSequence.current !== token) return;
+      const pages = Math.max(1, first?.pagination?.pages || 1);
+      const requested = Math.min(pages, USER_METRIC_MAX_PAGES);
+      all = first?.items ?? [];
+      for (let start = 2; start <= requested; start += 4) {
+        const batch: Promise<Awaited<ReturnType<typeof api.userVideos>>>[] = [];
+        for (let page = start; page < Math.min(start + 4, requested + 1); page += 1) {
+          batch.push(api.userVideos(id, page, USER_METRIC_PAGE_SIZE));
+        }
+        const results = await Promise.all(batch);
+        if (metricSequence.current !== token) return;
+        for (const result of results) all.push(...(result?.items ?? []));
+      }
+      if (metricSequence.current !== token) return;
+      const seen = new Set<number>();
+      const unique = all.filter(item => !seen.has(item.id) && !!seen.add(item.id));
+      setMetricItems(unique);
+      metricLoaded.current = true;
+    } catch (error) {
+      if (metricSequence.current === token) {
+        setMetricError(error instanceof Error ? error.message : tr("作品加载失败"));
+      }
+    } finally {
+      if (metricSequence.current === token) {
+        metricLoadingRef.current = false;
+        setMetricLoading(false);
+      }
+    }
+  }, [id]);
+
+  useEffect(() => () => { metricSequence.current++; }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -172,11 +227,47 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     return () => { alive = false; };
   }, [id, infoReload]);
 
+  const allWorksLoaded = metricItems !== null;
+  const statusCounts = useMemo(() => metricItems ? {
+    ongoing: metricItems.filter(video => !video.is_finished).length,
+    finished: metricItems.filter(video => video.is_finished).length,
+  } : null, [metricItems]);
+  const baseWorks = allWorksLoaded ? metricItems : state.items;
+  const statusWorks = useMemo(
+    () => workStatus === "all" ? baseWorks : baseWorks.filter(video => workStatus === "finished" ? video.is_finished : !video.is_finished),
+    [baseWorks, workStatus],
+  );
+  const works = useMemo(
+    () => metricSort === "default" ? statusWorks : sortVideosByMetric(statusWorks, metricSort, metricDirection),
+    [metricSort, metricDirection, statusWorks],
+  );
+  const needsAllWorks = metricSort !== "default" || workStatus !== "all";
+  const worksLoading = needsAllWorks ? metricLoading : state.loading;
+  const worksError = needsAllWorks ? metricError : state.err;
+  const worksTotal = state.total ?? metricItems?.length ?? state.items.length;
+  const changeMetricSort = (value: VideoSortMetric, direction: VideoSortDirection = "desc") => {
+    if (value === metricSort && direction === metricDirection) return;
+    if (state.scroller.current) state.scroller.current.scrollTop = 0;
+    setMetricSort(value);
+    setMetricDirection(direction);
+    if (value !== "default" && !metricLoaded.current) void loadAllWorks();
+  };
+  const changeWorkStatus = (value: WorkStatus) => {
+    if (value === workStatus) return;
+    if (state.scroller.current) state.scroller.current.scrollTop = 0;
+    setWorkStatus(value);
+    if (value !== "all" && !metricLoaded.current) void loadAllWorks();
+  };
+
   const isOwnProfile = user?.id === id;
   const following = follows.includes(id);
   const onFollow = async () => {
     if (isOwnProfile || followPending.current || actionPending(`follow:${id}`)) return;
-    if (!user) { setLoginOpen(true); return; }
+    if (!user) {
+      const on = toggleFollowLocal(id);
+      toast(on ? tr("已关注 {0}", profile?.nickname || name || "") : tr("已取消关注"), on ? "ok" : "info", "playback-hint");
+      return;
+    }
     const version = ++followVersion.current;
     const on = !following;
     followPending.current = true; setFollowBusy(true); setFollowError("");
@@ -184,7 +275,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     try {
       await setFollowing(id, on);
       if (!current()) return;
-      toast(on ? tr("已关注 {0}", profile?.nickname || name || "") : tr("已取消关注"), on ? "ok" : "info");
+      toast(on ? tr("已关注 {0}", profile?.nickname || name || "") : tr("已取消关注"), on ? "ok" : "info", "playback-hint");
     } catch (error) {
       if (current()) setFollowError(error instanceof Error ? error.message : tr("操作失败，请重试"));
     } finally {
@@ -198,7 +289,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
       <div className="ios-subpage-bar">
         <Button aria-label={tr("返回")} onClick={onBack} className="ios-nav-btn"><IBack size={20} /></Button>
         <h1 className="flex-1 min-w-0 text-[17px] font-bold text-on leading-tight truncate">{profile?.nickname || name || tr("用户主页")}</h1>
-        <Button onClick={() => setSearching(true)} aria-label={tr("搜索短剧")} className="ios-nav-btn"><ISearch size={18} /></Button>
+        {capabilities.search && <Button onClick={() => setSearching(true)} aria-label={tr("搜索")} className="ios-nav-btn"><ISearch size={18} /></Button>}
       </div>
     </div>
     <div ref={state.scroller} className="flex-1 scroll-y pt-3.5 pb-8">
@@ -211,10 +302,10 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
           </div>
         </div>
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-mut" aria-busy={infoLoading}>
-            <span className="whitespace-nowrap">{tr("作品")}{" "}<b className="text-on">{stat(stats?.video_count)}</b></span>
-            <span className="whitespace-nowrap">{tr("粉丝")}{" "}<b className="text-on">{stat(stats?.followers)}</b></span>
-            <span className="whitespace-nowrap">{tr("获赞")}{" "}<b className="text-on">{stat(stats?.like_count)}</b></span>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-mut tabular-nums" aria-busy={infoLoading}>
+            <span className="whitespace-nowrap">{tr("作品")}{" "}<b className="text-on font-semibold">{stat(stats?.video_count)}</b></span>
+            <span className="whitespace-nowrap">{tr("粉丝")}{" "}<b className="text-on font-semibold">{stat(stats?.followers)}</b></span>
+            <span className="whitespace-nowrap">{tr("获赞")}{" "}<b className="text-on font-semibold">{stat(stats?.like_count)}</b></span>
           </div>
           {!isOwnProfile && <Button onClick={() => void onFollow()} disabled={followBusy || actionPending(`follow:${id}`)} aria-busy={followBusy || actionPending(`follow:${id}`)} aria-pressed={following}
             className={`min-h-11 px-3.5 rounded-full text-[13px] font-semibold shrink-0 ${following ? "bg-s3 text-mut" : "bg-primary text-on-primary"}`}>
@@ -228,13 +319,16 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
         <Button disabled={infoLoading} onClick={() => setInfoReload(value => value + 1)} className="mt-2 px-3 text-primary">{tr("重试资料")}</Button>
       </div>}
       {profile?.sign && <details className="group mt-3 text-[13px] text-mut"><summary className="cursor-pointer min-h-11 flex items-center gap-2 text-on">{tr("作者简介")}<IChevronDown size={16} className="group-open:rotate-180" /></summary><p className="leading-relaxed whitespace-pre-wrap break-words">{profile.sign}</p></details>}
-      <div className="mt-4 mb-2.5 flex flex-wrap items-baseline justify-between gap-2"><h2 className="text-[14px] font-bold text-on">{tr("作品")}</h2><p role="status" className="text-[12px] text-mut">{countLabel(state)}</p></div>
-      {state.loading && !state.items.length ? <div className="flex justify-center py-12"><Loader /></div>
-        : state.err && !state.items.length ? <Empty icon={<IGrid size={26} />} title={tr("作品加载失败")} sub={state.err} action={tr("重试")} onAction={() => void state.loadMore()} />
-        : state.items.length ? <Masonry videos={state.items} scopeKey={id} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: profile?.nickname || name || tr("用户作品") })} />
+      <div className="mt-4 mb-2.5 flex items-center gap-2">
+        <WorkStatusMenu total={worksTotal} status={workStatus} counts={statusCounts} onChange={changeWorkStatus} />
+        <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
+      </div>
+      {worksLoading && !works.length ? <div className="flex justify-center py-12"><Loader /></div>
+        : worksError && !works.length ? <Empty icon={<IGrid size={26} />} title={tr("作品加载失败")} sub={worksError} action={tr("重试")} onAction={() => void (needsAllWorks ? loadAllWorks() : state.loadMore())} />
+        : works.length ? <Masonry videos={works} scopeKey={`user-works:${id}:${metricSort}:${metricDirection}:${workStatus}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: profile?.nickname || name || tr("用户作品") })} />
         : <Empty icon={<IGrid size={26} />} title={tr("暂无作品")} />}
-      <PaginationFeedback state={state} />
+      {!allWorksLoaded && metricSort === "default" && workStatus === "all" ? <PaginationFeedback state={state} /> : worksError && works.length > 0 ? <Button onClick={() => void loadAllWorks()} className="mt-3 w-full rounded-(--r-ctl) bg-s3">{tr("重试")}</Button> : null}
     </div>
-    {searching && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map(x => x.id), index: list.findIndex(x => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
+    {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map(x => x.id), index: list.findIndex(x => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
   </div>;
 }

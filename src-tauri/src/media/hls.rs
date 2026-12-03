@@ -4,12 +4,15 @@ use crate::net::fetch_bytes_with_url;
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
-use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex};
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak};
 
-static PL_CACHE: Lazy<Mutex<HashMap<String, Arc<String>>>> =
+static PL_CACHE: Lazy<Mutex<crate::cache::LruCache<Arc<String>>>> =
+    Lazy::new(|| Mutex::new(crate::cache::LruCache::new(PL_CACHE_MAX, PL_CACHE_MAX_BYTES)));
+static PL_LOADING: Lazy<Mutex<HashMap<String, Weak<tokio::sync::OnceCell<Result<Arc<String>, String>>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static PL_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 const PL_CACHE_MAX: usize = 60;
+const PL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /* ───────────────────────── HLS ───────────────────────── */
 
@@ -77,23 +80,21 @@ pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, Strin
     let req_scope = crate::net::request_scope();
     let generation = PL_CACHE_GENERATION.load(Ordering::Acquire);
     let cache_key = format!("{}:{}:{generation}:{prefix}|{url}", u8::from(req_scope.strict), req_scope.generation);
-    if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key).cloned() { return Ok(hit); }
-    let (final_url, _, bytes) = fetch_bytes_with_url(url).await?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "播放列表不是 UTF-8 文本")?;
-    if !text.trim_start_matches('\u{feff}').starts_with("#EXTM3U") {
-        return Err("响应不是 HLS 播放列表".into());
-    }
-    let arc = Arc::new(rewrite_playlist(&final_url, text, prefix));
-    let mut cache = PL_CACHE.lock().unwrap();
-    // clear_caches advances the epoch first; never let an older in-flight
-    // playlist repopulate the cache after that clear.
-    if PL_CACHE_GENERATION.load(Ordering::Acquire) == generation && crate::net::request_scope() == req_scope {
-        if cache.len() >= PL_CACHE_MAX {
-            if let Some(key) = cache.keys().next().cloned() { cache.remove(&key); }
+    if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key) { return Ok(hit); }
+    let key = cache_key.clone();
+    super::segment::coalesce(&PL_LOADING, cache_key, move || async move {
+        if let Some(hit) = PL_CACHE.lock().unwrap().get(&key) { return Ok(hit); }
+        let (final_url, _, bytes) = fetch_bytes_with_url(url).await?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "播放列表不是 UTF-8 文本")?;
+        if !text.trim_start_matches('\u{feff}').starts_with("#EXTM3U") { return Err("响应不是 HLS 播放列表".into()); }
+        crate::media_prefetch::on_playlist(&final_url, text);
+        let arc = Arc::new(rewrite_playlist(&final_url, text, prefix));
+        let mut cache = PL_CACHE.lock().unwrap();
+        if PL_CACHE_GENERATION.load(Ordering::Acquire) == generation && crate::net::request_scope() == req_scope {
+            cache.insert(key, arc.clone(), arc.len());
         }
-        cache.insert(cache_key, arc.clone());
-    }
-    Ok(arc)
+        Ok(arc)
+    }).await
 }
 
 pub(super) fn rewrite_playlist(url: &str, text: &str, prefix: &str) -> String {
@@ -150,9 +151,15 @@ fn absolutize_uri_in_attr(base: &str, line: &str) -> String {
 
 pub(super) fn clear_cache() {
     PL_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut g) = PL_CACHE.lock() {
-        g.clear();
-    }
+    if let Ok(mut g) = PL_CACHE.lock() { g.clear(); }
+}
+
+pub(super) fn stats() -> (usize, usize, usize) {
+    PL_CACHE.lock().map(|g| g.stats()).unwrap_or((0, 0, PL_CACHE_MAX_BYTES))
+}
+
+pub(super) fn set_limits(items: Option<usize>, bytes: Option<usize>) {
+    if let Ok(mut g) = PL_CACHE.lock() { g.set_limits(items, bytes); }
 }
 
 #[cfg(test)]
@@ -186,7 +193,7 @@ mod tests {
     /// 与真实播放列表同构：带签名的分片地址 + 加密 KEY + 相对路径分片。
     #[test]
     fn playlist_rewrite_works() {
-        let base = "https://cdn.example/videos5/abc/abc.m3u8?auth_key=9999999999-0-0-deadbeef&v=3&via=hgdj";
+        let base = "https://cdn.example/videos5/abc/abc.m3u8?auth_key=9999999999-0-0-deadbeef&v=3&via=test";
         let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin?auth_key=9999999999-0-0-deadbeef\"\n#EXTINF:4,\nseg-1.ts?auth_key=9999999999-0-0-deadbeef\n";
         let body = rewrite_playlist(base, text, LOCAL_ORIGIN);
 

@@ -1,0 +1,173 @@
+//! Ed25519 signature verification and trust policy for source packages.
+
+use super::manifest::SourcePackage;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use base64::Engine;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Pure-shell client ships with NO built-in trusted signing keys.
+/// Any community source (unsigned or self-signed) can be imported freely; if a package
+/// carries an Ed25519 signature + publicKey, integrity is still verified to catch tampering.
+pub const TRUSTED_KEYS: &[(&str, &str)] = &[];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureInfo {
+    /// `"trusted"` | `"self_signed"` | `"unsigned"`
+    pub status: String,
+    pub key_id: String,
+    pub fingerprint: String,
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest.as_slice() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn key_fingerprint(raw_pub: &[u8]) -> String {
+    let hex = sha256_hex(raw_pub);
+    hex.as_bytes()
+        .chunks(2)
+        .take(8)
+        .map(|c| std::str::from_utf8(c).unwrap_or("00"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Deterministic, language-independent signing payload shared with `scripts/pack-source.mjs`.
+pub fn canonical_payload(pkg: &SourcePackage) -> Vec<u8> {
+    let m = &pkg.manifest;
+    let img_dec = m
+        .media
+        .as_ref()
+        .and_then(|media| media.image_decrypt.as_ref())
+        .map(|d| format!("{}:{}:{}", d.algorithm, d.key, d.iv))
+        .unwrap_or_default();
+    format!(
+        "hghubx-source-v1\nid={}\nversion={}\napi={}\nruntime={}\norigins={}\nmedia={}\npublish={}\nupdates={}\nimgdec={}\ncode_sha256={}\n",
+        m.id,
+        m.version,
+        m.api_version,
+        m.runtime.kind,
+        m.network.origins.join(","),
+        m.network.media_origins.join(","),
+        m.network.publish_origins.join(","),
+        pkg.update_urls.join(","),
+        img_dec,
+        sha256_hex(pkg.code.as_bytes()),
+    )
+    .into_bytes()
+}
+
+fn verify_ed25519(raw_pub: &[u8], payload: &[u8], sig_b64url: &str) -> Result<(), String> {
+    let pub_arr: [u8; 32] = raw_pub
+        .try_into()
+        .map_err(|_| "签名公钥长度无效".to_string())?;
+    let vk = VerifyingKey::from_bytes(&pub_arr).map_err(|_| "签名公钥无效".to_string())?;
+    let sig_bytes = B64_URL
+        .decode(sig_b64url.trim().as_bytes())
+        .map_err(|_| "签名编码无效")?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "签名长度无效".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(payload, &sig)
+        .map_err(|_| "视频源签名验证失败：内容可能已被篡改".into())
+}
+
+fn find_trusted_key_by_id<'a>(keys: &'a [(&'a str, &'a str)], key_id: &str) -> Option<&'a str> {
+    keys.iter()
+        .find(|(id, _)| *id == key_id)
+        .map(|(_, key)| *key)
+}
+
+fn find_trusted_id_by_key<'a>(keys: &'a [(&'a str, &'a str)], pub_b64url: &str) -> Option<&'a str> {
+    keys.iter()
+        .find(|(_, key)| *key == pub_b64url)
+        .map(|(id, _)| *id)
+}
+
+/// Verify package integrity when a signature is present.
+/// Unsigned and self-signed community sources are allowed freely (no built-in gatekeeping);
+/// a tampered/corrupted signature is still rejected.
+pub fn verify_package(pkg: &SourcePackage, allow_untrusted: bool) -> Result<SignatureInfo, String> {
+    verify_package_with_keys(pkg, allow_untrusted, TRUSTED_KEYS)
+}
+
+pub(crate) fn verify_package_with_keys(
+    pkg: &SourcePackage,
+    _allow_untrusted: bool,
+    trusted_keys: &[(&str, &str)],
+) -> Result<SignatureInfo, String> {
+    let payload = canonical_payload(pkg);
+    let Some(sig) = &pkg.signature else {
+        return Ok(SignatureInfo {
+            status: "unsigned".into(),
+            key_id: String::new(),
+            fingerprint: String::new(),
+        });
+    };
+    if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
+        return Err(format!("不支持的签名算法：{}", sig.algorithm));
+    }
+
+    if let Some(trusted_b64) = find_trusted_key_by_id(trusted_keys, sig.key_id.trim()) {
+        let raw_pub = B64_URL
+            .decode(trusted_b64.as_bytes())
+            .map_err(|_| "内置受信任公钥格式异常")?;
+        verify_ed25519(&raw_pub, &payload, &sig.sig)?;
+        return Ok(SignatureInfo {
+            status: "trusted".into(),
+            key_id: sig.key_id.trim().to_string(),
+            fingerprint: key_fingerprint(&raw_pub),
+        });
+    }
+
+    if let Some(pub_b64) = sig.public_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let raw_pub = B64_URL
+            .decode(pub_b64.as_bytes())
+            .map_err(|_| "视频源附带公钥编码无效")?;
+        verify_ed25519(&raw_pub, &payload, &sig.sig)?;
+        let fp = key_fingerprint(&raw_pub);
+        if let Some(trusted_id) = find_trusted_id_by_key(trusted_keys, pub_b64) {
+            return Ok(SignatureInfo {
+                status: "trusted".into(),
+                key_id: trusted_id.to_string(),
+                fingerprint: fp,
+            });
+        }
+        return Ok(SignatureInfo {
+            status: "self_signed".into(),
+            key_id: sig.key_id.trim().to_string(),
+            fingerprint: fp,
+        });
+    }
+
+    Ok(SignatureInfo {
+        status: "unsigned".into(),
+        key_id: sig.key_id.trim().to_string(),
+        fingerprint: String::new(),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn sign_for_test(pkg: &mut SourcePackage, seed_bytes: &[u8], key_id: &str, include_pub: bool) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let seed: [u8; 32] = seed_bytes.try_into().expect("valid 32-byte ed25519 seed");
+    let pair = SigningKey::from_bytes(&seed);
+    let payload = canonical_payload(pkg);
+    let sig = pair.sign(&payload);
+    pkg.signature = Some(super::manifest::SourceSignature {
+        algorithm: "ed25519".into(),
+        key_id: key_id.into(),
+        public_key: include_pub.then(|| B64_URL.encode(pair.verifying_key().as_bytes())),
+        sig: B64_URL.encode(sig.to_bytes()),
+    });
+}

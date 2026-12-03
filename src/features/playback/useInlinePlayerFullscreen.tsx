@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { isMobile } from "../../shared/api/api";
 import { registerOverlayBack } from "../../shared/lib/back";
+import { setMobileImmersive, setMobileOrientation } from "../../shared/lib/mobileOrientation";
 import {
   exitDocumentFullscreen, getFullscreenElement, onFullscreenChange,
-  requestElementFullscreen, setTauriWindowFullscreen,
+  preferTauriWindowFullscreen, requestElementFullscreen, setTauriWindowFullscreen,
 } from "../../shared/lib/fullscreen";
 
 type Activity = {
@@ -77,6 +77,11 @@ export function useInlinePlayerFullscreen({ active, src, scopeKey, videoRef, act
       setNativeFull(false);
       if (!isMobile) setTauriWindowFullscreen(true);
     };
+    if (!isMobile && preferTauriWindowFullscreen()) {
+      useFallback();
+      pending.current = false;
+      return;
+    }
     void (async () => {
       try {
         await requestElementFullscreen(target);
@@ -157,27 +162,21 @@ export function useInlinePlayerFullscreen({ active, src, scopeKey, videoRef, act
   const full = active && (fallback || nativeFull);
   useEffect(() => {
     if (!isMobile || !full) return;
+    setMobileImmersive(true);
     let locked = false;
     const syncOrientation = () => {
       const v = videoRef.current;
       if (!v || v.videoHeight <= 0 || v.videoWidth <= v.videoHeight) return;
       locked = true;
-      try { void invoke("set_orientation", { landscape: true }).catch(() => {}); } catch { /* ignore */ }
-      try {
-        (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape")?.catch(() => {});
-      } catch { /* ignore */ }
+      setMobileOrientation(true);
     };
     syncOrientation();
     const v = videoRef.current;
     v?.addEventListener("loadedmetadata", syncOrientation);
     return () => {
       v?.removeEventListener("loadedmetadata", syncOrientation);
-      if (locked) {
-        try { void invoke("set_orientation", { landscape: false }).catch(() => {}); } catch { /* ignore */ }
-        try {
-          (screen.orientation as unknown as { unlock?: () => void })?.unlock?.();
-        } catch { /* ignore */ }
-      }
+      setMobileImmersive(false);
+      if (locked) setMobileOrientation(false);
     };
   }, [full, src, videoRef]);
 
@@ -186,8 +185,9 @@ export function useInlinePlayerFullscreen({ active, src, scopeKey, videoRef, act
     const removeBack = registerOverlayBack(() => { close(); return true; });
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
-      // A newer dialog owns Escape while its controls have focus.
-      if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return;
+      // A newer dialog or open popup menu owns Escape before fullscreen exits.
+      if (event.target instanceof Element && event.target.closest('[role="dialog"], [role="menu"]')) return;
+      if (wrapRef.current?.querySelector('[role="menu"]')) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!event.repeat) close();

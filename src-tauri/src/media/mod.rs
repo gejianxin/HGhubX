@@ -1,6 +1,6 @@
 //! 媒体层：封面解密 + HLS 代理。
 //!
-//! 站点封面是 AES-128-CBC 密文，m3u8 内部分片/key 又可能被 WebView 的 CORS 拦住，
+//! 当活动视频源通过 `manifest.media.imageDecrypt` 声明封面解密参数时在此解密，m3u8 内部分片/key 又可能被 WebView 的 CORS 拦住，
 //! 所以图片与视频统一走本地自定义协议（Windows/Android 为 `http://hg.localhost`，
 //! macOS 为 `hg://localhost`，见 [`LOCAL_ORIGIN`]）。
 
@@ -16,6 +16,7 @@ pub(crate) use response::fixture_response;
 use hls::{dec, load_playlist};
 use image::load_image;
 use segment::load_segment;
+pub(crate) use segment::{is_cached_segment, load_segment_raw};
 use response::{apply_byte_range, respond, segment_response, PROXIED_IMAGE_CACHE_CONTROL};
 
 /// 默认本地媒体代理基址（实际运行时由 HTTP 服务动态传入当前监听地址 + `/hg`）。
@@ -24,9 +25,28 @@ pub const LOCAL_ORIGIN: &str = "http://127.0.0.1:17650/hg";
 
 /// 清空封面 / 播放列表 / Key / 分片内存缓存
 pub fn clear_caches() {
+    crate::media_prefetch::clear();
     image::clear_cache();
     hls::clear_cache();
     segment::clear_cache();
+}
+
+pub fn cache_stats() -> (usize, usize, usize, u64, u64) {
+    let (ic, ib, il) = image::stats();
+    let (sc, sb, sl) = segment::stats();
+    let (pc, pb, pl) = hls::stats();
+    (ic, sc, pc, (ib + sb + pb) as u64, (il + sl + pl) as u64)
+}
+
+pub fn apply_cache_limits(l: &crate::cache::CacheBucketLimits) {
+    image::set_limits(l.img_items, l.img_bytes);
+    segment::set_limits(l);
+    hls::set_limits(l.pl_items, l.pl_bytes);
+}
+
+fn proxy_err_status(err: &str) -> u16 {
+    if err.contains("超时") || err.to_ascii_lowercase().contains("timeout") || err.to_ascii_lowercase().contains("timed out") { return 504; }
+    match err.strip_prefix("HTTP ").and_then(|s| s.split_whitespace().next()) { Some("403") => 403, Some("404") => 404, Some("410") => 410, Some("451") => 451, _ => 502 }
 }
 
 /// 统一入口：`<LOCAL_ORIGIN>/img?u=` / `hls?u=` / `seg?u=`
@@ -63,7 +83,7 @@ pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) 
                 bytes.as_ref().clone(),
                 PROXIED_IMAGE_CACHE_CONTROL,
             ),
-            Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
+            Err(e) => respond(proxy_err_status(&e), "text/plain", e.into_bytes(), "no-store"),
         },
         "/hls" => match load_playlist(&target, origin).await {
             Ok(text) => respond(
@@ -72,11 +92,11 @@ pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) 
                 text.as_bytes().to_vec(),
                 "no-store",
             ),
-            Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
+            Err(e) => respond(proxy_err_status(&e), "text/plain", e.into_bytes(), "no-store"),
         },
         "/seg" => match load_segment(&target).await {
             Ok((ctype, bytes)) => segment_response(&target, ctype.as_deref(), bytes.as_ref().clone(), origin),
-            Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
+            Err(e) => respond(proxy_err_status(&e), "text/plain", e.into_bytes(), "no-store"),
         },
         _ => respond(404, "text/plain", b"not found".to_vec(), "no-store"),
     };
@@ -94,21 +114,11 @@ mod tests {
     use super::*;
     use crate::net::fetch_bytes;
 
-    /// 联网测试：默认跳过，手动跑 `cargo test --lib -- --ignored`。
-    /// 依赖上游 `/api/videos/117/play` 返回的实时播放地址。
+    /// 联网测试：默认跳过，需要 HGHUBX_TEST_HLS_URL 传入真实 m3u8 地址。
     #[tokio::test]
-    #[ignore = "联网测试：依赖上游实时播放地址，手动用 --ignored 运行"]
+    #[ignore = "联网测试：需要 HGHUBX_TEST_HLS_URL，手动用 --ignored 运行"]
     async fn live_play_chain() {
-        let play = crate::net::edge(
-            &crate::net::base(),
-            "GET",
-            "/api/videos/117/play?ep=3&page_texts=0",
-            None,
-            None,
-        )
-        .await
-        .expect("play api");
-        let url = play["video_url"].as_str().expect("video_url").to_string();
+        let url = crate::env::var("TEST_HLS_URL").expect("需要设置 HGHUBX_TEST_HLS_URL");
         println!("play url: {}", &url[..url.len().min(90)]);
         let (_, bytes) = fetch_bytes(&url).await.expect("fetch playlist");
         let text = String::from_utf8_lossy(&bytes);

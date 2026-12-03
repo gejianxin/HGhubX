@@ -1,5 +1,5 @@
 name: Release
-run-name: "Release · ${{ inputs.tag != '' && inputs.tag || github.ref_name }}${{ inputs.platforms != '' && inputs.platforms != 'all' && format(' ({0})', inputs.platforms) || '' }}"
+run-name: "Release · ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || github.ref_name }}${{ inputs.platforms != '' && inputs.platforms != 'all' && format(' ({0})', inputs.platforms) || '' }}"
 
 # 标准版打包与发布（CD）：推送 v* tag 或手动触发时先跑轻量前置门禁，再按平台编译并发布标准版 GitHub Release。
 # 日常 CI 校验见 .github/workflows/ci.yml；TV 版独立发版见 .github/workflows/tv-release.yml。
@@ -9,10 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: "打包范围：all 标准版全平台，或指定单一平台"
+        description: "打包范围：all 标准版全平台、desktop 桌面三端，或指定单一平台"
         type: choice
         default: all
-        options: [all, android-arm64, android, linux, windows, macos, ios]
+        options: [all, desktop, android-arm64, android, harmonyos, linux, windows, macos, ios]
       quick:
         description: "快速编译：thin LTO + 4 个 codegen 单元，快一倍（勾选时不发布 Release）"
         type: boolean
@@ -23,6 +23,10 @@ on:
         default: ""
       prerelease:
         description: "标记为 Pre-release（预发布，不出正式版）"
+        type: boolean
+        default: false
+      verify_desktop_updater:
+        description: "用临时密钥验证桌面更新（范围 desktop、关闭 quick、留空 tag，不发布）"
         type: boolean
         default: false
 
@@ -43,31 +47,107 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      updater_mode: ${{ steps.ver.outputs.updater_mode }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
       - name: 校验版本号与发布说明
         id: ver
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          QUICK: ${{ inputs.quick }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          VERIFY_UPDATER: ${{ inputs.verify_desktop_updater }}
+          UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
+          if [[ "$GITHUB_REF" == refs/tags/* && -n "$INPUT_TAG" && "$INPUT_TAG" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::手动填写的 tag 必须与当前 tag 引用一致"
+            exit 1
+          fi
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="$GITHUB_REF_NAME"
-            V="${GITHUB_REF_NAME#v}"
-          elif [[ -n "$INPUT_TAG" ]]; then
-            TAG="$INPUT_TAG"
-            V="${INPUT_TAG#v}"
           else
-            TAG=""
+            TAG="$INPUT_TAG"
+          fi
+          if [[ -n "$TAG" ]]; then
+            if ! git check-ref-format "refs/tags/$TAG"; then
+              echo "::error::版本 tag 无效"
+              exit 1
+            fi
+            V="${TAG#v}"
+          else
             V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          fi
+
+          # Job outputs are interpolated into build scripts and asset names. Only semantic-version
+          # characters are allowed through, including the existing +hg.N and pre-release forms.
+          VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$V" =~ $VERSION_PATTERN ]]; then
+            echo "::error::发布构建版本须是有效版本号（如 3.3.0、3.3.0+hg.1）"
+            exit 1
+          fi
+
+          # Tag pushes publish as before. All manual runs need explicit full-release inputs.
+          RELEASE_TAG=""
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]] ||
+             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$INPUT_TAG" &&
+                "$INPUT_PLATFORMS" == all && "$QUICK" == false && "$VERIFY_UPDATER" != true ]]; then
+            RELEASE_TAG="$TAG"
+          fi
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != v* ]]; then
+            echo "::error::标准版发布标签必须以 v 开头"
+            exit 1
+          fi
+          IS_PRERELEASE=false
+          if [[ "$PRERELEASE" == true || "$RELEASE_TAG" == *-* ]]; then
+            IS_PRERELEASE=true
+          fi
+
+          MODE=off
+          if [[ "$VERIFY_UPDATER" == true ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/* ||
+                  "$INPUT_PLATFORMS" != desktop || "$QUICK" == true || -n "$TAG" ]]; then
+              echo "::error::桌面更新验证仅支持分支手动触发、desktop 范围、关闭 quick 且不传 tag"
+              exit 1
+            fi
+            MODE=verify
+          elif [[ "$GITHUB_REPOSITORY" == zxsos/HGhubX && -n "$UPDATER_PUBLIC_KEY" &&
+                  "$IS_PRERELEASE" == false &&
+                  "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+                echo "::error::正式桌面更新签名要求 tag 指向 main 历史"
+                exit 1
+              fi
+              MODE=release
+            elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+              if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" &&
+                 [[ "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" != "$GITHUB_SHA" ]]; then
+                echo "::error::发版 tag 已指向另一提交，拒绝签名"
+                exit 1
+              fi
+              MODE=release
+            else
+              echo "::error::配置桌面公钥后，正式标准版必须从 main 或指向 main 历史的正式 tag 发布"
+              exit 1
+            fi
           fi
           node scripts/set-version.mjs "$V"
           node scripts/check-i18n.mjs
           node scripts/check-doc-links.mjs
-          if [[ -n "$TAG" && ! -f "docs/release-notes/${TAG}.md" ]]; then
-            echo "::notice::未找到 docs/release-notes/${TAG}.md，发布时将回退自动生成说明"
+          if [[ -n "$RELEASE_TAG" && ! -f "docs/release-notes/${RELEASE_TAG}.md" ]]; then
+            echo "::notice::未找到 docs/release-notes/${RELEASE_TAG}.md，发布时将回退自动生成说明"
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "updater_mode=$MODE" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Windows (setup + portable)
@@ -77,6 +157,7 @@ jobs:
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.platforms == 'all' ||
+      inputs.platforms == 'desktop' ||
       inputs.platforms == 'windows'
     env:
       CARGO_PROFILE_RELEASE_LTO: ${{ inputs.quick && 'thin' || 'true' }}
@@ -93,6 +174,13 @@ jobs:
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
+      - name: 配置桌面更新公钥
+        if: needs.preflight.outputs.updater_mode != 'off'
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          UPDATER_MODE: ${{ needs.preflight.outputs.updater_mode }}
+        shell: bash
+        run: node scripts/desktop-updater-release.mjs prepare "$UPDATER_MODE"
       - name: 构建（NSIS 安装包）
         run: pnpm tauri build --bundles nsis
       - name: 收集产物（安装包 + 便携包）
@@ -109,6 +197,14 @@ jobs:
           Compress-Archive -Path "artifacts/HGhubX.exe" -DestinationPath "artifacts/HGhubX_${v}_x64_portable.zip" -Force
           Remove-Item "artifacts/HGhubX.exe"
           Get-ChildItem artifacts | Select-Object Name, Length
+      - name: 使用临时密钥验证 NSIS 更新签名
+        if: needs.preflight.outputs.updater_mode == 'verify'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false --prefix "$RUNNER_TEMP/hghubx-updater-signer" @tauri-apps/cli@2.12.0
+          node scripts/desktop-updater-release.mjs sign verify "$VERSION" windows
       - uses: actions/upload-artifact@v7
         with:
           name: windows
@@ -201,17 +297,27 @@ jobs:
   macos:
     name: macOS (universal dmg)
     needs: [preflight]
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 60
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.platforms == 'all' ||
+      inputs.platforms == 'desktop' ||
       inputs.platforms == 'macos'
     env:
       CARGO_PROFILE_RELEASE_LTO: ${{ inputs.quick && 'thin' || 'true' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.quick && '4' || '1' }}
     steps:
       - uses: actions/checkout@v7
+      - name: 切换至最新 Xcode 27 SDK
+        shell: bash
+        run: |
+          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E '/Xcode_[0-9]+(\.[0-9]+)?\.app$' | sort -V | tail -1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
       - name: 版本号对齐 tag
         shell: bash
         run: node scripts/set-version.mjs "${{ needs.preflight.outputs.version }}"
@@ -224,7 +330,14 @@ jobs:
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          key: macos
+          key: macos-xcode27
+      - name: 配置桌面更新公钥
+        if: needs.preflight.outputs.updater_mode != 'off'
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          UPDATER_MODE: ${{ needs.preflight.outputs.updater_mode }}
+        shell: bash
+        run: node scripts/desktop-updater-release.mjs prepare "$UPDATER_MODE"
       - name: 构建（Universal dmg）
         run: |
           if [ "${{ inputs.quick }}" = "true" ]; then
@@ -243,6 +356,29 @@ jobs:
           cp "src-tauri/target/$DIR/release/bundle/dmg/"*.dmg \
              "artifacts/HGhubX_${{ needs.preflight.outputs.version }}_${SUFFIX}.dmg"
           ls -lh artifacts
+      - name: 归档 Universal 更新包
+        if: needs.preflight.outputs.updater_mode != 'off'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="src-tauri/target/universal-apple-darwin/release/bundle/macos"
+          UPDATE="artifacts/HGhubX_${VERSION}_universal.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$UPDATE" -C "$BUNDLE" HGhubX.app
+          # Verify the archived bundle still carries its platform signature.
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          tar -xzf "$UPDATE" -C "$staging"
+          codesign --verify --deep --strict "$staging/HGhubX.app"
+      - name: 使用临时密钥验证 macOS 更新签名
+        if: needs.preflight.outputs.updater_mode == 'verify'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false --prefix "$RUNNER_TEMP/hghubx-updater-signer" @tauri-apps/cli@2.12.0
+          node scripts/desktop-updater-release.mjs sign verify "$VERSION" macos
       - uses: actions/upload-artifact@v7
         with:
           name: macos
@@ -252,7 +388,7 @@ jobs:
   ios:
     name: iOS (unsigned ipa)
     needs: [preflight]
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 60
     if: >-
       github.event_name != 'workflow_dispatch' ||
@@ -264,6 +400,15 @@ jobs:
       APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
     steps:
       - uses: actions/checkout@v7
+      - name: 切换至最新 Xcode 27 SDK
+        shell: bash
+        run: |
+          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E '/Xcode_[0-9]+(\.[0-9]+)?\.app$' | sort -V | tail -1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
       - name: 版本号对齐 tag
         shell: bash
         run: node scripts/set-version.mjs "${{ needs.preflight.outputs.version }}"
@@ -276,13 +421,21 @@ jobs:
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          key: ios
+          key: ios-xcode27
       - uses: ./.github/actions/setup-ios-project
       - name: 构建并打包 ipa
         shell: bash
         env:
           APP_VERSION: ${{ needs.preflight.outputs.version }}
-        run: bash scripts/build-ios-unsigned.sh "$APP_VERSION"
+        run: |
+          bash scripts/build-ios-unsigned.sh "$APP_VERSION"
+          TMP_PLIST="$(mktemp)"
+          unzip -p "artifacts/HGhubX_${APP_VERSION}_ios.ipa" "Payload/*.app/Info.plist" > "$TMP_PLIST"
+          echo "=== Packaged IPA Info.plist ==="
+          /usr/libexec/PlistBuddy -c "Print :DTSDKName" "$TMP_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :DTXcode" "$TMP_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest" "$TMP_PLIST" 2>/dev/null || true
+          rm -f "$TMP_PLIST"
       - uses: actions/upload-artifact@v7
         with:
           name: ios
@@ -290,13 +443,14 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: Linux (deb)
+    name: Linux (deb / rpm)
     needs: [preflight]
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.platforms == 'all' ||
+      inputs.platforms == 'desktop' ||
       inputs.platforms == 'linux'
     env:
       CARGO_PROFILE_RELEASE_LTO: ${{ inputs.quick && 'thin' || 'true' }}
@@ -317,7 +471,14 @@ jobs:
         with:
           workspaces: src-tauri -> target
           key: linux
-      - name: 构建（deb）
+      - name: 配置桌面更新公钥
+        if: needs.preflight.outputs.updater_mode != 'off'
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          UPDATER_MODE: ${{ needs.preflight.outputs.updater_mode }}
+        shell: bash
+        run: node scripts/desktop-updater-release.mjs prepare "$UPDATER_MODE"
+      - name: 构建（deb / rpm）
         run: pnpm tauri build
       - name: 收集产物
         shell: bash
@@ -325,27 +486,276 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           cp src-tauri/target/release/bundle/deb/*.deb "artifacts/HGhubX_${{ needs.preflight.outputs.version }}_amd64.deb"
+          cp src-tauri/target/release/bundle/rpm/*.rpm "artifacts/HGhubX_${{ needs.preflight.outputs.version }}_x86_64.rpm"
           ls -lh artifacts
+      - name: 使用临时密钥验证 Linux 更新签名
+        if: needs.preflight.outputs.updater_mode == 'verify'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false --prefix "$RUNNER_TEMP/hghubx-updater-signer" @tauri-apps/cli@2.12.0
+          node scripts/desktop-updater-release.mjs sign verify "$VERSION" linux
       - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: artifacts/*
           if-no-files-found: error
 
+  harmonyos:
+    name: HarmonyOS (unsigned hap)
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == 'harmonyos'
+    env:
+      HARMONY_TOOLS_DIR: /home/runner/harmony
+      DEVECO_SDK_HOME: /home/runner/harmony/command-line-tools/sdk
+      OHOS_HOME: /home/runner/harmony/command-line-tools/sdk/default/openharmony
+      OHOS_NDK_HOME: /home/runner/harmony/command-line-tools/sdk/default/openharmony
+      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.quick && 'thin' || 'true' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.quick && '4' || '1' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: 版本号对齐 tag 并切换 OHOS 依赖
+        shell: bash
+        run: |
+          node scripts/set-version.mjs "${{ needs.preflight.outputs.version }}"
+          node scripts/patch-ohos-cargo.mjs
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: 安装原生构建依赖
+        run: |
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          printf 'https://mirrors.tuna.tsinghua.edu.cn/ubuntu/\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i -E 's|^URIs:.*|URIs: https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i -E 's|https?://[^/[:space:]]+/ubuntu/?|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' /etc/apt/sources.list
+          fi
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
+            cmake ninja-build clang libclang-dev pkg-config libssl-dev \
+            default-jdk-headless unzip zip jq
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+      - name: Restore HarmonyOS Command Line Tools 26.0.0.821 cache
+        id: ohos-sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/harmony
+          key: ohos-sdk-26.0.0.821-linux-amd64-v1
+      - name: Install HarmonyOS Command Line Tools 26.0.0.821
+        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          base="https://github.com/ErBWs/ohos-sdk/releases/download/26.0.0.821/ohos-sdk-linux-amd64.tar.gz"
+          curl --fail --location --retry 3 "$base.aa" -o "$work/sdk.aa"
+          curl --fail --location --retry 3 "$base.ab" -o "$work/sdk.ab"
+          cat "$work/sdk.aa" "$work/sdk.ab" > "$work/ohos-sdk-linux-amd64.tar.gz"
+          rm -f "$work/sdk.aa" "$work/sdk.ab"
+          printf '%s  %s\n' \
+            0cbdf7ac5c1be1e42694d448ffaee0c0be0ba9a948197e2bc5b61ca5bdc481f2 "$work/ohos-sdk-linux-amd64.tar.gz" \
+            | sha256sum -c -
+          mkdir -p "$HARMONY_TOOLS_DIR"
+          tar -xzf "$work/ohos-sdk-linux-amd64.tar.gz" -C "$HARMONY_TOOLS_DIR"
+      - name: Save HarmonyOS SDK cache
+        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/harmony
+          key: ohos-sdk-26.0.0.821-linux-amd64-v1
+      - name: Restore OHOS Tauri CLI and ohrs cache
+        id: ohos-tools-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.ohos-tools
+          key: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
+      - name: Install ohrs and richerfu tauri-cli (feat-openharmony)
+        if: steps.ohos-tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
+            cargo install ohrs --version 1.5.0 --locked --root /home/runner/.ohos-tools
+          CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
+            cargo install tauri-cli \
+            --git https://github.com/richerfu/tauri \
+            --rev 00c8756 \
+            --root /home/runner/.ohos-tools \
+            --no-default-features --features native-tls
+      - name: Save OHOS Tauri CLI and ohrs cache
+        if: steps.ohos-tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ohos-tools
+          key: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
+      - uses: swatinem/rust-cache@v2.9.3
+        continue-on-error: true
+        timeout-minutes: 8
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: ohos-exp-v1
+      - name: 配置 OHOS 交叉编译环境
+        run: |
+          set -euo pipefail
+          echo "/home/runner/.ohos-tools/bin" >> "$GITHUB_PATH"
+          echo "$HARMONY_TOOLS_DIR/command-line-tools/bin" >> "$GITHUB_PATH"
+          OHOS_NATIVE_HOME="$OHOS_HOME/native"
+          wrapper_dir="$RUNNER_TEMP/ohos-compilers"
+          mkdir -p "$wrapper_dir"
+          for compiler in clang clang++; do
+            printf '#!/usr/bin/env bash\nexec "%s/llvm/bin/%s" --target=aarch64-linux-ohos --sysroot="%s/sysroot" -D__MUSL__ "$@"\n' \
+              "$OHOS_NATIVE_HOME" "$compiler" "$OHOS_NATIVE_HOME" > "$wrapper_dir/aarch64-$compiler"
+            chmod +x "$wrapper_dir/aarch64-$compiler"
+          done
+          {
+            echo "OHOS_NATIVE_HOME=$OHOS_NATIVE_HOME"
+            echo "CC_aarch64_unknown_linux_ohos=$wrapper_dir/aarch64-clang"
+            echo "CXX_aarch64_unknown_linux_ohos=$wrapper_dir/aarch64-clang++"
+            echo "AR_aarch64_unknown_linux_ohos=$OHOS_NATIVE_HOME/llvm/bin/llvm-ar"
+            echo "RANLIB_aarch64_unknown_linux_ohos=$OHOS_NATIVE_HOME/llvm/bin/llvm-ranlib"
+            echo "CXXSTDLIB_aarch64_unknown_linux_ohos=c++"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER=$wrapper_dir/aarch64-clang"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=$OHOS_NATIVE_HOME/sysroot -D__MUSL__"
+          } >> "$GITHUB_ENV"
+      - name: 编译并收集未签名 HAP
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ROOT="$(pwd)"
+          cargo tauri --version
+          ohrs --version
+          pnpm build
+          cd src-tauri
+          cargo tauri ohos init --ci
+          node "$ROOT/scripts/patch-ohos-project.mjs"
+          set +e
+          cargo tauri ohos build \
+            --ci \
+            --target aarch64 \
+            --ignore-version-mismatches \
+            --config "{\"build\":{\"beforeBuildCommand\":\"pnpm --dir '${ROOT}' build\"}}"
+          build_rc=$?
+          set -e
+          echo "cargo tauri ohos build exited with: $build_rc"
+          hap_path="$(find "$ROOT/src-tauri/gen/ohos" -name "*.hap" 2>/dev/null | head -n 1 || true)"
+          so_path="$(find "$ROOT/src-tauri/gen/ohos" "$ROOT/src-tauri/target" -name "libhghubx_lib.so" 2>/dev/null | head -n 1 || true)"
+          if [ -z "$so_path" ]; then
+            echo "Rust cdylib libhghubx_lib.so was not produced; failing early."
+            exit "${build_rc:-1}"
+          fi
+          if [ -z "$hap_path" ]; then
+            echo "libhghubx_lib.so built ($so_path), trying direct ohpm + hvigorw assembly..."
+            cd "$ROOT/src-tauri/gen/ohos"
+            ohpm install
+            hvigorw clean --no-daemon
+            hvigorw assembleHap -p module=entry_mobile@default --no-daemon --stacktrace
+            hap_path="$(find "$ROOT/src-tauri/gen/ohos" -name "*.hap" 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "$hap_path" && test -f "$hap_path"
+          unzip -l "$hap_path" | grep -E "libhghubx_lib\.so|module\.json|ets/modules\.abc"
+          mkdir -p "$ROOT/artifacts"
+          cp "$hap_path" "$ROOT/artifacts/HGhubX_${VERSION}_ohos_arm64_unsigned.hap"
+          ls -lh "$ROOT/artifacts"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: harmonyos
+          path: artifacts/*
+          if-no-files-found: error
+
+  verify-desktop-update:
+    name: Verify desktop update manifest
+    needs: [preflight, windows, macos, linux]
+    if: needs.preflight.outputs.updater_mode == 'verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: '@(windows|macos|linux)'
+          merge-multiple: true
+      - name: 验证五个桌面目标与版本对应关系
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: node scripts/desktop-updater-release.mjs manifest verify "$VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-updater-verification
+          path: artifacts/desktop-updater-verification.json
+          if-no-files-found: error
+
+  sign-desktop-update:
+    name: Sign formal desktop updates
+    needs: [preflight, windows, macos, linux]
+    if: needs.preflight.outputs.updater_mode == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: desktop-updater-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: '@(windows|macos|linux)'
+          merge-multiple: true
+      - name: 准备支持绑定版本的 Tauri signer
+        run: npm install --ignore-scripts --no-audit --no-fund --package-lock=false --prefix "$RUNNER_TEMP/hghubx-updater-signer" @tauri-apps/cli@2.12.0
+      - name: 签名并复核正式桌面更新产物
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/desktop-updater-release.mjs sign release "${RELEASE_TAG#v}"
+      - name: 生成正式桌面更新清单
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: node scripts/desktop-updater-release.mjs manifest release "${RELEASE_TAG#v}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-desktop-update
+          path: |
+            artifacts/latest.json
+            artifacts/*.sig
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [windows, android, macos, linux, ios]
-    # iOS 失败时不能把整包卡住，但成功时要等它的 ipa 一起发；其余平台必须全部成功且工作流未被取消
+    needs: [preflight, windows, android, macos, linux, ios, harmonyos, sign-desktop-update]
+    # iOS 与 HarmonyOS 未签包失败时不阻断其余正式平台，成功时随同一 Release 一并发布
     if: >-
       always() &&
       !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.release_tag != '' &&
+      (needs.preflight.outputs.updater_mode != 'release' || needs.sign-desktop-update.result == 'success') &&
       needs.windows.result == 'success' &&
       needs.android.result == 'success' &&
       needs.macos.result == 'success' &&
       needs.linux.result == 'success' &&
       (needs.ios.result == 'success' || needs.ios.result == 'failure') &&
-      (startsWith(github.ref, 'refs/tags/v') ||
-       (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.platforms == 'all' && !inputs.quick))
+      (needs.harmonyos.result == 'success' || needs.harmonyos.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -363,10 +773,9 @@ jobs:
       - name: 取版本说明
         id: notes
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
-          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          F="docs/release-notes/${TAG}.md"
+          F="docs/release-notes/${RELEASE_TAG}.md"
           if [ -f "$F" ]; then
             echo "body_path=$F" >> "$GITHUB_OUTPUT"
             echo "使用 $F"
@@ -376,10 +785,11 @@ jobs:
           fi
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
-          name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.preflight.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.preflight.outputs.release_tag }}
           body_path: ${{ steps.notes.outputs.body_path }}
           files: artifacts/*
           generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
-          prerelease: ${{ inputs.prerelease || contains(inputs.tag != '' && inputs.tag || github.ref_name, '-') }}
+          prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true

@@ -8,6 +8,7 @@ import { chromium } from "playwright-core";
 
 const root = resolve(process.env.NETWORK_SETTINGS_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const expectMissing = process.argv.includes("--expect-missing");
+const connectionGroupLabel = expectMissing ? "网络设置" : "视频源与连接设置";
 const output = join(root, "test-results", "network-settings", new Date().toISOString().replace(/[:.]/g, "-"));
 await mkdir(output, { recursive: true });
 const report = { environment: "Actual Settings/LinePicker/ProxySettings/store, Chromium, mocked IPC", passed: [], errors: [], external: [] };
@@ -47,6 +48,38 @@ try {
       Object.assign(window, { isTauri: true, networkSettingsFixture: fixture, __TAURI_INTERNALS__: { async invoke(command, args = {}) {
         fixture.calls.push({ command, args });
         if (command === "app_boot") return { strict_security: true, base: fixture.base, logged_in: fixture.loggedIn, user: fixture.loggedIn ? user : null };
+        if (command === "source_state") return {
+          activeSourceId: "fixture-source",
+          allowUntrusted: true,
+          sources: [{
+            id: "fixture-source",
+            name: "Fixture Source",
+            version: "1.0.0",
+            description: "Settings fixture source",
+            author: "Fixture",
+            apiVersion: "1",
+            runtimeKind: "quickjs",
+            origins: [MAIN, "https://published.fixture.invalid"],
+            capabilities: {
+              home: true,
+              search: true,
+              catalog: { categories: true, tags: true, rankings: true, authors: true },
+              detail: { episodes: true, related: true, comments: true },
+              playback: { hls: true, mp4: true, subtitles: true },
+              posts: true,
+              account: true,
+              lines: true,
+            },
+            updateUrls: [],
+            signature: { status: "unsigned", keyId: "", fingerprint: "" },
+            installedAt: 0,
+            active: true,
+          }],
+        };
+        if (command === "tv_peer_list") return [];
+        if (command === "cache_stats") return { usedBytes: 0, memoryBytes: 0, diskBytes: 0, limitBytes: 134217728, limitMb: 128, unlimited: false, imageCount: 0, segmentCount: 0, playlistCount: 0 };
+        if (command === "cache_set_limit") return { usedBytes: 0, memoryBytes: 0, diskBytes: 0, limitBytes: args.limitMb === 0 ? 0 : (args.limitMb || 128) * 1024 * 1024, limitMb: args.limitMb ?? 128, unlimited: args.limitMb === 0, imageCount: 0, segmentCount: 0, playlistCount: 0 };
+        if (command === "cache_clear") return { webCache: true, platform: "linux", freedBytes: 0, remainingBytes: 0 };
         if (command === "api_me") return { user, interactions, origin: fixture.base };
         if (command === "api_account_history") return { items: [], pagination: { page: args.page, pages: 1, size: args.size, total: 0 } };
         if (command === "debug_log" || command === "playback_log_write" || command === "line_cancel") return;
@@ -83,24 +116,25 @@ try {
     }, { theme });
     await page.goto(`${origin}tests/line-selection.html`);
     await page.waitForFunction(() => window.lineSelectionSnapshot?.ready);
-    const networkGroup = page.getByRole("button", { name: "网络设置", exact: true });
+    const networkGroup = page.getByRole("button", { name: connectionGroupLabel, exact: true });
     // Historical baselines can predate the collapsible settings groups.
     if (!expectMissing || await networkGroup.count()) {
       await networkGroup.waitFor();
       assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
       await networkGroup.click();
-      await page.getByRole("button", { name: "网络设置", exact: true, expanded: true }).waitFor();
+      await page.getByRole("button", { name: connectionGroupLabel, exact: true, expanded: true }).waitFor();
       assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
     }
     return { page, context };
   }
   const calls = (page, command) => page.evaluate(command => window.networkSettingsFixture.calls.filter(row => row.command === command), command);
   const row = (page, name) => page.getByRole("button").filter({ has: page.getByText(name, { exact: true }) });
+  const openLinePicker = page => row(page, expectMissing ? "播放源" : "播放线路").click();
 
   if (expectMissing) {
     const { page, context } = await open();
     assert.equal(await row(page, "代理访问").count(), 0);
-    await row(page, "播放源").click();
+    await openLinePicker(page);
     const dialog = page.getByRole("dialog", { name: "选择播放源" });
     await dialog.getByRole("button").filter({ hasText: "固定线路" }).waitFor();
     assert.equal(await dialog.getByRole("textbox", { name: "镜像地址" }).count(), 0);
@@ -110,8 +144,8 @@ try {
   } else {
   {
     const { page, context } = await open();
-    await row(page, "播放源").click();
-    const dialog = page.getByRole("dialog", { name: "选择播放源" });
+    await openLinePicker(page);
+    const dialog = page.getByRole("dialog", { name: "选择播放线路" });
     const input = dialog.getByRole("textbox", { name: "镜像地址" });
     await input.fill("http://bad.fixture.invalid/path");
     await dialog.getByRole("button", { name: "保存镜像" }).click();
@@ -123,7 +157,7 @@ try {
     assert.equal(await page.evaluate(() => window.lineSelectionControls.autoLineEnabled()), false);
     assert.equal(await page.evaluate(() => window.lineSelectionSnapshot.user), null);
     assert.equal(await input.inputValue(), "https://custom.fixture.invalid");
-    await dialog.getByRole("button", { name: "恢复主站" }).click();
+    await dialog.getByRole("button", { name: "恢复默认" }).click();
     await page.waitForFunction(() => window.networkSettingsFixture.base === "https://main.fixture.invalid");
     assert.equal(await input.inputValue(), "");
     assert.equal((await calls(page, "line_reset")).length, 1);
@@ -137,8 +171,8 @@ try {
       window.networkSettingsFixture.base = "https://custom.fixture.invalid";
       window.networkSettingsFixture.custom = true;
     });
-    await row(page, "播放源").click();
-    const dialog = page.getByRole("dialog", { name: "选择播放源" });
+    await openLinePicker(page);
+    const dialog = page.getByRole("dialog", { name: "选择播放线路" });
     const input = dialog.getByRole("textbox", { name: "镜像地址" });
     await page.waitForFunction(() => document.querySelector("#custom-line-address")?.value === "https://custom.fixture.invalid");
     await dialog.getByRole("button", { name: "保存镜像" }).click();
@@ -146,7 +180,7 @@ try {
     await page.waitForFunction(() => window.lineSelectionSnapshot.user?.id === 9);
     assert.equal(await page.evaluate(() => window.lineSelectionSnapshot.user?.id), 9);
     await dialog.getByRole("button", { name: "关闭", exact: true }).click();
-    await row(page, "播放源").click();
+    await openLinePicker(page);
     await page.waitForFunction(() => document.querySelector("#custom-line-address")?.value === "https://custom.fixture.invalid");
     assert.equal(await input.inputValue(), "https://custom.fixture.invalid");
     report.passed.push("Saved custom address fills the form after reopen; saving unchanged origin preserves login");

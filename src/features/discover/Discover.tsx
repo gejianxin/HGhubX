@@ -1,9 +1,9 @@
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { api, fmt } from "../../shared/api/api";
-import type { Post, TopicCard, TopicDetail, VideoCard } from "../../shared/api/types";
-import { useStore } from "../../shared/model/store";
+import { api, fmt, isMobile } from "../../shared/api/api";
+import type { Post, TagGroup, TopicCard, TopicDetail, VideoCard } from "../../shared/api/types";
+import { ACTION_TOAST_SLOT, useStore } from "../../shared/model/store";
 import { MAX_BLOCKED_TAGS, MAX_PINNED_TAGS, MAX_TAG_LENGTH, useContentPreferences } from "../../shared/model/contentPreferences";
 import { AUTO_LOAD_EMPTY_PAGE_LIMIT, useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
 import { Masonry, MediaCard } from "../../shared/ui/cards";
@@ -13,42 +13,97 @@ import { Empty, Img } from "../../shared/ui/ui";
 import { IBack, IFireF, ILayers, IPin, IPinF, IRefresh, ISearch, ITag } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
+import { TagStatusMenu, type WorkStatus } from "./TagStatusMenu";
 import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
+import { loadTagDirectory, peekTagDirectory } from "./useNonEmptyTags";
+import { triggerHaptic } from "../../shared/lib/haptics";
 
 const TopicIcon = ILayers;
 const TagIcon = ITag;
 const TAG_METRIC_PAGE_SIZE = 100;
 const TAG_METRIC_MAX_PAGES = 30;
 
-/** Retain the last good result on refresh, but never expose a previous route's data. */
+const DISCOVERY_STORAGE_PREFIX = "hghubx_discovery_cache_v1:";
+const discoveryMemoryCache = new Map<string, unknown>();
+
+function readDiscoveryCache<T>(key: string): T | null {
+  if (discoveryMemoryCache.has(key)) {
+    return discoveryMemoryCache.get(key) as T;
+  }
+  try {
+    const raw = localStorage.getItem(`${DISCOVERY_STORAGE_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as T;
+    discoveryMemoryCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeDiscoveryCache<T>(key: string, data: T): void {
+  discoveryMemoryCache.set(key, data);
+  try {
+    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${key}`, JSON.stringify(data));
+  } catch { /* Storage may be unavailable or full. */ }
+}
+
+/** Retain cached/last good result on refresh (SWR), and never expose another source/line's data. */
 function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
-  const { lineEpoch } = useStore();
-  const key = `${lineEpoch}:${baseKey}`;
-  const [state, setState] = useState<{ key: string; data: T | null; loading: boolean; error: string }>({ key, data: null, loading: true, error: "" });
+  const { lineEpoch, activeSource } = useStore();
+  const key = `${activeSource?.id ?? "default"}:${lineEpoch}:${baseKey}`;
+  const [state, setState] = useState<{ key: string; data: T | null; loading: boolean; error: string }>(() => {
+    const cached = readDiscoveryCache<T>(key);
+    return { key, data: cached, loading: cached === null, error: "" };
+  });
   const sequence = useRef(0);
   const busy = useRef(false);
   const requestRef = useRef(request);
   requestRef.current = request;
-  const load = useCallback(async () => {
+  const load = useCallback(async (manual = false) => {
     if (busy.current) return;
     busy.current = true;
     const token = ++sequence.current;
-    setState(previous => ({ key, data: previous.key === key ? previous.data : null, loading: true, error: "" }));
+    const cached = readDiscoveryCache<T>(key);
+    setState(previous => {
+      const existing = previous.key === key && previous.data !== null ? previous.data : cached;
+      return { key, data: existing, loading: manual || existing === null, error: "" };
+    });
     try {
       const data = await requestRef.current();
-      if (token === sequence.current) setState({ key, data, loading: false, error: "" });
+      if (token === sequence.current) {
+        writeDiscoveryCache(key, data);
+        setState({ key, data, loading: false, error: "" });
+      }
     } catch (error) {
-      if (token === sequence.current) setState(previous => ({ ...previous, loading: false, error: error instanceof Error ? error.message : tr("加载失败，请重试") }));
+      if (token === sequence.current) {
+        const message = error instanceof Error ? error.message : tr("加载失败，请重试");
+        setState(previous => {
+          const existing = previous.key === key && previous.data !== null ? previous.data : cached;
+          return {
+            key,
+            data: existing,
+            loading: false,
+            error: manual || existing === null ? message : "",
+          };
+        });
+      }
     } finally {
       if (token === sequence.current) busy.current = false;
     }
   }, [key]);
   useEffect(() => {
     busy.current = false;
-    void load();
+    void load(false);
     return () => { sequence.current++; busy.current = false; };
   }, [load]);
-  return { data: state.key === key ? state.data : null, loading: state.key !== key || state.loading, err: state.key === key ? state.error : "", load };
+  const cached = state.key === key ? state.data : readDiscoveryCache<T>(key);
+  return {
+    data: cached,
+    loading: state.key !== key ? cached === null : state.loading,
+    err: state.key === key ? state.error : "",
+    load: () => load(true),
+  };
 }
 
 function RefreshStatus({ loading, error, onRetry }: { loading: boolean; error: string; onRetry: () => void }) {
@@ -61,7 +116,7 @@ function RefreshStatus({ loading, error, onRetry }: { loading: boolean; error: s
 
 /* ================= 专题列表页 ================= */
 export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push } = useStore();
+  const { push, capabilities } = useStore();
   const [searching, setSearching] = useState(false);
   const { data, loading, err, load } = useDiscoveryData("topics", api.topics);
   const items = data?.items ?? [];
@@ -76,7 +131,7 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
             <h1 className="text-[17px] font-bold text-on leading-tight">{tr("专题")}</h1>
             <div className="text-[12px] text-mut leading-tight mt-0.5">{loading && !items.length ? tr("加载中…") : tr("{0} 个专辑", items.length)}</div>
           </div>
-          <Button onClick={() => setSearching(true)} aria-label={tr("搜索短剧")} className="ios-nav-btn"><ISearch size={18} /></Button>
+          {capabilities.search && <Button onClick={() => setSearching(true)} aria-label={tr("搜索")} className="ios-nav-btn"><ISearch size={18} /></Button>}
           <Button aria-label={tr("刷新")} disabled={loading} aria-busy={loading} onClick={() => void load()} className="ios-nav-btn">{loading ? <Loader className="w-4 h-4" /> : <IRefresh size={18} />}</Button>
         </div>
       </div>
@@ -93,7 +148,7 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
               <Button key={t.id} onClick={() => push({ kind: "topic", slug: t.slug, name: t.title })}
                 title={t.title} className="ios-topic-card min-w-0 text-left pressable a-rise">
                 <div className="relative w-full" style={{ paddingTop: "56.25%" }}>
-                  <Img src={t.cover} />
+                  <Img src={t.cover} fallbacks={t.cover_fallbacks} />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
                   <span className="absolute bottom-2 left-2.5 inline-flex items-center h-6 px-2.5 rounded-full bg-black/62 border border-white/15 backdrop-blur-sm text-[11.5px] font-semibold text-white/95 tabular-nums">{tr("{0} 部", t.video_count ?? 0)}</span>
                 </div>
@@ -108,14 +163,14 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
         )}
         {wide && <div className="h-2" />}
       </div>
-      {searching && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · 专题") })} />}
+      {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · 专题") })} />}
     </div>
   );
 }
 
 /* ================= 专题详情页 ================= */
 export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: string; onBack: () => void; wide: boolean }) {
-  const { push, lineEpoch } = useStore();
+  const { push, lineEpoch, capabilities } = useStore();
   const { preferences, blockReason } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const blockReasonRef = useRef(blockReason);
@@ -228,7 +283,7 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
             <h1 className="text-[17px] font-bold text-on leading-tight truncate" title={topic?.title || name}>{topic?.title || name}</h1>
             <div className="text-[12px] text-mut leading-tight mt-0.5">{loading ? tr("加载中…") : tr("已加载 {0} / {1} 部", videos.length, total)}</div>
           </div>
-          <Button onClick={() => setSearching(true)} aria-label={tr("搜索短剧")} className="ios-nav-btn"><ISearch size={18} /></Button>
+          {capabilities.search && <Button onClick={() => setSearching(true)} aria-label={tr("搜索")} className="ios-nav-btn"><ISearch size={18} /></Button>}
         </div>
       </div>
 
@@ -245,7 +300,7 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
                 <Button key={r.id} onClick={() => push({ kind: "topic", slug: r.slug, name: r.title })}
                   className="ios-topic-card w-[156px] shrink-0 text-left snap-start pressable">
                   <div className="relative w-full" style={{ paddingTop: "56.25%" }}>
-                    <Img src={r.cover} />
+                    <Img src={r.cover} fallbacks={r.cover_fallbacks} />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-transparent" />
                     <span className="absolute bottom-1.5 left-2 inline-flex items-center h-5 px-2 rounded-full bg-black/62 border border-white/15 text-[11px] font-semibold text-white/95 tabular-nums">{tr("{0} 部", r.video_count ?? 0)}</span>
                   </div>
@@ -272,12 +327,12 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
           <Button disabled={loadingMore} onClick={loadMore} className="px-3 text-primary">{tr("重试")}</Button>
         </div>}
         {loadingMore && <div className="flex justify-center py-3"><Loader label={tr("正在加载更多专题影片")} className="w-6 h-6" /></div>}
-        {!loading && !loadingMore && !error && hasMore && autoLoadPaused && <Button onClick={() => { setEmptyStreak(0); loadMore(); }} className="mt-3 w-full rounded-(--r-ctl) bg-s3 py-2.5 text-[13px] text-on pressable">{tr("加载更多（{0}/{1}）", videos.length, total)}</Button>}
+        {!loading && !loadingMore && !error && hasMore && autoLoadPaused && <Button variant="secondary" onClick={() => { setEmptyStreak(0); loadMore(); }} className="mt-3 w-full text-[13px]">{tr("加载更多（{0}/{1}）", videos.length, total)}</Button>}
         {!loading && !loadingMore && !hasMore && videos.length > 0 && <div className="py-3 text-center text-[12px] text-dim">{tr("已加载全部 {0} 部", total)}</div>}
         <div ref={sentinelRef} className="h-6" aria-hidden="true" />
         {wide && <div className="h-2" />}
       </div>
-      {searching && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
+      {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索") })} />}
     </div>
   );
 }
@@ -324,7 +379,7 @@ function TagPinChip({ name, hotScore, pinned, board = false, onOpen, onTogglePin
       suppressClick.current = true;
       origin.current = null;
       setPressing(false);
-      navigator.vibrate?.(8);
+      triggerHaptic("medium");
       onTogglePin(name);
     }, TAG_PIN_HOLD_MS);
   };
@@ -355,7 +410,10 @@ function TagPinChip({ name, hotScore, pinned, board = false, onOpen, onTogglePin
   return <Button type="button" aria-label={pinned ? tr("长按取消置顶：{0}", name) : tr("长按置顶：{0}", name)}
     data-tag-name={name} data-pinned={pinned ? "true" : undefined} data-pin-surface={board ? "board" : "group"} data-pressing={pressing ? "true" : undefined}
     onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerCancel}
-    onPointerLeave={cancelHold} onClick={click} onContextMenu={event => event.preventDefault()}
+    onPointerLeave={cancelHold} onClick={click} onContextMenu={event => {
+      event.preventDefault();
+      if (!isMobile) onTogglePin(name);
+    }}
     className="ios-filter-pill tag-pin-pill max-w-full min-w-0 gap-1.5 text-left">
     <span className="min-w-0 whitespace-normal break-words text-on/95">{name}</span>
     {!!hotScore && <span aria-label={tr("热度 {0}", fmt(hotScore))} className="shrink-0 inline-flex items-center gap-0.5 text-[11.5px] font-medium text-dim tabular-nums"><IFireF size={11} className="text-primary/85" />{fmt(hotScore)}</span>}
@@ -363,22 +421,80 @@ function TagPinChip({ name, hotScore, pinned, board = false, onOpen, onTogglePin
 }
 
 export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, toast } = useStore();
+  const { push, toast, lineEpoch, activeSource, sourceStateStatus, capabilities } = useStore();
   const { preferences, isTagPinned, togglePinnedTag } = useContentPreferences();
   const pinnedTags = preferences.pinnedTags;
   const [searching, setSearching] = useState(false);
-  const { data, loading, err, load } = useDiscoveryData("tags", api.tags);
-  const groups = data?.categories ?? [];
+  const cacheKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
+  const sourceReady = sourceStateStatus !== "loading";
+  const [state, setState] = useState<{ key: string; groups: TagGroup[] | null; loading: boolean; error: string }>(() => {
+    const cached = sourceReady ? peekTagDirectory(cacheKey) : null;
+    return { key: cacheKey, groups: cached, loading: cached === null, error: "" };
+  });
+  const sequence = useRef(0);
+  const busy = useRef(false);
+
+  const load = useCallback(async (force = false) => {
+    if (!sourceReady) return;
+    if (busy.current && !force) return;
+    busy.current = true;
+    const token = ++sequence.current;
+    const cached = force ? null : peekTagDirectory(cacheKey);
+    if (!force && cached !== null) {
+      setState({ key: cacheKey, groups: cached, loading: false, error: "" });
+      busy.current = false;
+      return;
+    }
+    setState(previous => {
+      const existing = previous.key === cacheKey ? previous.groups : cached;
+      return { key: cacheKey, groups: existing, loading: true, error: "" };
+    });
+    try {
+      const categories = await loadTagDirectory(cacheKey, {
+        force,
+        postsEnabled: capabilities.posts,
+        fallbackLabel: tr("热门标签"),
+      });
+      if (token === sequence.current) {
+        setState({ key: cacheKey, groups: categories, loading: false, error: "" });
+      }
+    } catch (error) {
+      if (token === sequence.current) {
+        const message = error instanceof Error ? error.message : tr("标签加载失败，请重试");
+        setState(previous => {
+          const existing = previous.key === cacheKey ? previous.groups : null;
+          return { key: cacheKey, groups: existing, loading: false, error: message };
+        });
+      }
+    } finally {
+      if (token === sequence.current) busy.current = false;
+    }
+  }, [cacheKey, capabilities.posts, sourceReady]);
+
+  useEffect(() => {
+    if (!sourceReady) return;
+    busy.current = false;
+    void load(false);
+    return () => { sequence.current++; busy.current = false; };
+  }, [load, sourceReady]);
+
+  const groups = useMemo(() => (state.key === cacheKey && state.groups ? state.groups : []), [cacheKey, state.groups, state.key]);
+  const loading = !sourceReady || state.loading;
+  const err = state.key === cacheKey ? state.error : "";
+
+  const refresh = useCallback(async () => {
+    await load(true);
+  }, [load]);
 
   const totalTags = groups.reduce((sum, g) => sum + (g.tags?.length || 0), 0);
   const togglePin = useCallback((name: string) => {
     const currentlyPinned = isTagPinned(name);
     if (!currentlyPinned && pinnedTags.length >= MAX_PINNED_TAGS) {
-      toast(tr("最多置顶 {0} 个标签", MAX_PINNED_TAGS), "info");
+      toast(tr("最多置顶 {0} 个标签", MAX_PINNED_TAGS), "info", ACTION_TOAST_SLOT);
       return;
     }
     togglePinnedTag(name);
-    toast(currentlyPinned ? tr("已取消置顶：{0}", name) : tr("已置顶标签：{0}", name), currentlyPinned ? "info" : "ok");
+    toast(currentlyPinned ? tr("已取消置顶：{0}", name) : tr("已置顶标签：{0}", name), currentlyPinned ? "info" : "ok", ACTION_TOAST_SLOT);
   }, [isTagPinned, pinnedTags.length, toast, togglePinnedTag]);
 
   return (
@@ -391,13 +507,13 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
             <h1 className="text-[17px] font-bold text-on leading-tight">{tr("标签")}</h1>
             <div className="text-[12px] text-mut leading-tight mt-0.5">{loading && !groups.length ? tr("加载中…") : tr("{0} 个标签 · {1} 组", totalTags, groups.length)}</div>
           </div>
-          <Button onClick={() => setSearching(true)} aria-label={tr("搜索短剧")} className="ios-nav-btn"><ISearch size={18} /></Button>
-          <Button aria-label={tr("刷新")} disabled={loading} aria-busy={loading} onClick={() => void load()} className="ios-nav-btn">{loading ? <Loader className="w-4 h-4" /> : <IRefresh size={18} />}</Button>
+          {capabilities.search && <Button onClick={() => setSearching(true)} aria-label={tr("搜索")} className="ios-nav-btn"><ISearch size={18} /></Button>}
+          <Button aria-label={tr("刷新")} disabled={loading} aria-busy={loading} onClick={() => void refresh()} className="ios-nav-btn">{loading ? <Loader className="w-4 h-4" /> : <IRefresh size={18} />}</Button>
         </div>
       </div>
 
       <div className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={loading}>
-        {groups.length > 0 && <RefreshStatus loading={loading} error={err} onRetry={() => void load()} />}
+        {groups.length > 0 && <RefreshStatus loading={loading} error={err} onRetry={() => void refresh()} />}
         {groups.length > 0 && <Surface data-pin-board className="mb-3.5 rounded-[22px] bg-s1 p-4 a-rise" aria-label={tr("置顶标签")}>
           <div className="flex items-baseline justify-between gap-2">
             <h2 className="flex items-center gap-1.5 text-[14.5px] font-bold text-on"><IPin size={15} className="text-primary" />{tr("置顶标签")}</h2>
@@ -411,9 +527,9 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         {loading && !groups.length ? (
           <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
         ) : err && !groups.length ? (
-          <Empty icon={<TagIcon size={26} />} title={tr("标签加载失败")} sub={err} action={tr("重试")} onAction={load} />
+          <Empty icon={<TagIcon size={26} />} title={tr("标签加载失败")} sub={err} action={tr("重试")} onAction={() => void refresh()} />
         ) : groups.length ? (
-          <div className={`grid gap-3.5 ${wide ? "grid-cols-2" : "grid-cols-1"}`}>{groups.map((g) => (
+          <div className={`grid gap-3.5 ${wide && groups.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}>{groups.map((g) => (
             <Surface key={g.name} className="rounded-[22px] bg-s1 p-4 a-rise">
               <div className="flex items-baseline justify-between gap-2 mb-3">
                 <h2 className="text-[14.5px] font-bold text-on">{g.name}</h2>
@@ -432,14 +548,14 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         )}
         {wide && <div className="h-2" />}
       </div>
-      {searching && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · 标签") })} />}
+      {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: kw ? tr("搜索 · {0}", kw) : tr("搜索 · 标签") })} />}
     </div>
   );
 }
 
 /* ================= 标签视频页 ================= */
 export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string; onBack: () => void; wide: boolean }) {
-  const { push, lineEpoch, toast } = useStore();
+  const { push, lineEpoch, toast, capabilities } = useStore();
   const { preferences, storageError, isTagBlocked, blockTags, unblockTag, blockReason, isTagPinned, togglePinnedTag } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const blockReasonRef = useRef(blockReason);
@@ -452,7 +568,9 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   const [videos, setVideos] = useState<VideoCard[]>([]);
   const [metricSort, setMetricSort] = useState<VideoSortMetric>("default");
   const [metricDirection, setMetricDirection] = useState<VideoSortDirection>("desc");
+  const [workStatus, setWorkStatus] = useState<WorkStatus>("all");
   const [metricVisible, setMetricVisible] = useState(20);
+  const [allVideosLoaded, setAllVideosLoaded] = useState(false);
   const metricLoaded = useRef(false);
   const [posts, setPosts] = useState<Post[]>([]);
   const [videoPage, setVideoPage] = useState(0);
@@ -470,21 +588,32 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   const [loadedVideoTag, setLoadedVideoTag] = useState("");
   const [loadedPostTag, setLoadedPostTag] = useState("");
   const busy = useRef({ video: false, post: false });
+  const allVideosLoading = useRef(false);
   const sequence = useRef({ video: 0, post: 0 });
   const videoSentinel = useRef<HTMLDivElement>(null);
   const postSentinel = useRef<HTMLDivElement>(null);
   const scrollContainer = useRef<HTMLDivElement>(null);
   const currentVideos = loadedVideoTag === tag;
   const currentPosts = loadedPostTag === tag;
-  const sortedVideos = useMemo(
-    () => currentVideos ? sortVideosByMetric(videos, metricSort, metricDirection) : [],
-    [currentVideos, videos, metricSort, metricDirection],
+  const statusCounts = useMemo(() => allVideosLoaded ? {
+    ongoing: videos.filter(video => !video.is_finished).length,
+    finished: videos.filter(video => video.is_finished).length,
+  } : null, [allVideosLoaded, videos]);
+  const statusVideos = useMemo(
+    () => workStatus === "all" ? videos : videos.filter(video => workStatus === "finished" ? video.is_finished : !video.is_finished),
+    [videos, workStatus],
   );
-  const visibleVideos = metricSort === "default" ? sortedVideos : sortedVideos.slice(0, metricVisible);
+  const sortedVideos = useMemo(
+    () => currentVideos ? sortVideosByMetric(statusVideos, metricSort, metricDirection) : [],
+    [currentVideos, statusVideos, metricSort, metricDirection],
+  );
+  const localPaging = allVideosLoaded || metricSort !== "default" || workStatus !== "all";
+  const visibleVideos = localPaging ? sortedVideos.slice(0, metricVisible) : sortedVideos;
   const visiblePosts = currentPosts ? posts : [];
 
-  const loadMetricVideos = async (metric: VideoSortMetric) => {
-    if (metric === "default") return;
+  const loadAllVideos = async () => {
+    if (allVideosLoading.current) return;
+    allVideosLoading.current = true;
     busy.current.video = true;
     const token = ++sequence.current.video;
     setVideoLoading(true);
@@ -494,8 +623,19 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     let all: VideoCard[] = [];
     let totalPages = 1;
     let requestedPages = 1;
+    const fetchTagVideos = async (pageNum: number, pageSize: number) => {
+      try {
+        return await api.tagVideos(tag, pageNum, pageSize);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error ?? "");
+        if (/未实现|unimplemented|not implemented/i.test(msg)) {
+          return api.search(name, pageNum, pageSize, "video");
+        }
+        throw error;
+      }
+    };
     try {
-      const first = await api.tagVideos(tag, 1, TAG_METRIC_PAGE_SIZE);
+      const first = await fetchTagVideos(1, TAG_METRIC_PAGE_SIZE);
       if (sequence.current.video !== token) return;
       totalPages = Math.max(1, first?.pagination?.pages || 1);
       requestedPages = Math.min(totalPages, TAG_METRIC_MAX_PAGES);
@@ -503,7 +643,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
       for (let start = 2; start <= requestedPages; start += 4) {
         const batch: Promise<Awaited<ReturnType<typeof api.tagVideos>>>[] = [];
         for (let p = start; p < Math.min(start + 4, requestedPages + 1); p += 1) {
-          batch.push(api.tagVideos(tag, p, TAG_METRIC_PAGE_SIZE));
+          batch.push(fetchTagVideos(p, TAG_METRIC_PAGE_SIZE));
         }
         const results = await Promise.all(batch);
         if (sequence.current.video !== token) return;
@@ -518,6 +658,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
       setVideoPages(totalPages);
       setVideoTotal(first?.pagination?.total || unique.length);
       metricLoaded.current = true;
+      setAllVideosLoaded(true);
     } catch (error) {
       if (sequence.current.video !== token) return;
       if (all.length) {
@@ -529,7 +670,9 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
       }
       const message = error instanceof Error ? error.message : tr("加载失败，请重试");
       setVideoErr(message);
+      setAllVideosLoaded(false);
     } finally {
+      allVideosLoading.current = false;
       if (sequence.current.video === token) {
         busy.current.video = false;
         setVideoLoading(false);
@@ -545,7 +688,17 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     else { setPostLoading(true); setPostErr(""); if (reset) setPostEmptyStreak(0); }
     try {
       if (kind === "video") {
-        const result = await api.tagVideos(tag, next, 20);
+        let result;
+        try {
+          result = await api.tagVideos(tag, next, 20);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error ?? "");
+          if (/未实现|unimplemented|not implemented/i.test(msg)) {
+            result = await api.search(name, next, 20, "video");
+          } else {
+            throw error;
+          }
+        }
         if (sequence.current.video !== token) return;
         const incoming = result?.items ?? [];
         setVideos(previous => {
@@ -591,20 +744,22 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   }, [tag, name]);
   const togglePin = useCallback(() => {
     if (!tagPinned && preferences.pinnedTags.length >= MAX_PINNED_TAGS) {
-      toast(tr("最多置顶 {0} 个标签", MAX_PINNED_TAGS), "info");
+      toast(tr("最多置顶 {0} 个标签", MAX_PINNED_TAGS), "info", ACTION_TOAST_SLOT);
       return;
     }
     togglePinnedTag(name);
-    toast(tagPinned ? tr("已取消置顶：{0}", name) : tr("已置顶标签：{0}", name), tagPinned ? "info" : "ok");
+    toast(tagPinned ? tr("已取消置顶：{0}", name) : tr("已置顶标签：{0}", name), tagPinned ? "info" : "ok", ACTION_TOAST_SLOT);
   }, [name, preferences.pinnedTags.length, tagPinned, toast, togglePinnedTag]);
   const changeMetricSort = (value: VideoSortMetric, direction: VideoSortDirection = "desc") => {
     if (value === metricSort && direction === metricDirection) return;
     if (scrollContainer.current) scrollContainer.current.scrollTop = 0;
     setMetricVisible(20);
     if (value === "default") {
-      metricLoaded.current = false;
       setMetricSort("default");
       setMetricDirection("desc");
+      setMetricVisible(20);
+      if (allVideosLoaded) return;
+      metricLoaded.current = false;
       setVideos([]); setLoadedVideoTag(""); setVideoPage(0); setVideoPages(1); setVideoTotal(0);
       void load("video", 1, true);
       return;
@@ -613,22 +768,31 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     setMetricSort(value);
     setMetricDirection(direction);
     if (!metricChanged) return;
-    if (metricLoaded.current) return;
-    void loadMetricVideos(value);
+    if (allVideosLoaded) return;
+    void loadAllVideos();
+  };
+  const changeWorkStatus = (value: WorkStatus) => {
+    if (value === workStatus) return;
+    if (scrollContainer.current) scrollContainer.current.scrollTop = 0;
+    setMetricVisible(20);
+    setWorkStatus(value);
+    if (value !== "all" && !allVideosLoaded) void loadAllVideos();
   };
   useEffect(() => {
     sequence.current.video++; sequence.current.post++;
     busy.current.video = false; busy.current.post = false;
+    allVideosLoading.current = false;
     setVideos([]); setPosts([]); setLoadedVideoTag(""); setLoadedPostTag("");
-    setMetricSort("default"); setMetricDirection("desc"); setMetricVisible(20); metricLoaded.current = false;
+    setMetricSort("default"); setMetricDirection("desc"); setWorkStatus("all"); setMetricVisible(20); metricLoaded.current = false; setAllVideosLoaded(false);
     setVideoPage(0); setPostPage(0); setVideoPages(1); setPostPages(1); setVideoTotal(0); setPostTotal(0);
-    setVideoLoading(true); setPostLoading(true); setVideoErr(""); setPostErr("");
+    setVideoLoading(true); setPostLoading(capabilities.posts); setVideoErr(""); setPostErr("");
     setVideoEmptyStreak(0); setPostEmptyStreak(0);
     if (scrollContainer.current) scrollContainer.current.scrollTop = 0;
     void load("video", 1, true);
-    void load("post", 1, true);
+    if (capabilities.posts) void load("post", 1, true);
+    else setLoadedPostTag(tag);
     return () => { sequence.current.video++; sequence.current.post++; busy.current.video = false; busy.current.post = false; };
-  }, [load, tag, lineEpoch]);
+  }, [load, tag, lineEpoch, capabilities.posts]);
   useEffect(() => { setVideoEmptyStreak(0); setPostEmptyStreak(0); }, [filtering, preferences.blockedTags, preferences.hideUntagged]);
   const videoAutoLoadPaused = filtering && videoEmptyStreak >= AUTO_LOAD_EMPTY_PAGE_LIMIT;
   const postAutoLoadPaused = filtering && postEmptyStreak >= AUTO_LOAD_EMPTY_PAGE_LIMIT;
@@ -636,10 +800,10 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     scrollRef: scrollContainer,
     sentinelRef: videoSentinel,
     enabled: !videoErr && !videoLoading
-      && (metricSort === "default" ? videoPage < videoPages && !videoAutoLoadPaused : metricVisible < sortedVideos.length),
-    watchKey: `${videoPage}:${videoPages}:${videos.length}:${metricSort}:${metricDirection}:${metricVisible}`,
+      && (localPaging ? metricVisible < sortedVideos.length : videoPage < videoPages && !videoAutoLoadPaused),
+    watchKey: `${videoPage}:${videoPages}:${videos.length}:${metricSort}:${metricDirection}:${workStatus}:${metricVisible}:${allVideosLoaded}`,
     onLoadMore: () => {
-      if (metricSort !== "default") {
+      if (localPaging) {
         setMetricVisible(count => Math.min(count + 20, sortedVideos.length));
       } else {
         void load("video", videoPage + 1);
@@ -650,7 +814,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   useAutoLoadMore({
     scrollRef: scrollContainer,
     sentinelRef: postSentinel,
-    enabled: !postErr && !postLoading && postPage < postPages && !postAutoLoadPaused,
+    enabled: capabilities.posts && !postErr && !postLoading && postPage < postPages && !postAutoLoadPaused,
     watchKey: `${postPage}:${postPages}:${posts.length}`,
     onLoadMore: () => { void load("post", postPage + 1); },
     rootMargin: "300px",
@@ -664,7 +828,11 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           <span className="w-9 h-9 rounded-[12px] bg-pc text-on-pc flex items-center justify-center shrink-0"><TagIcon size={18} /></span>
           <div className="flex-1 min-w-0">
             <h1 className="text-[17px] font-bold text-on leading-tight truncate" title={name}>{name}</h1>
-            <div role="status" className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">{tr("短剧 {0} · 吃瓜 {1}", currentVideos ? videoTotal : 0, currentPosts ? postTotal : 0)}</div>
+            <div role="status" className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">
+              {capabilities.posts
+                ? tr("视频 {0} · 帖子 {1}", currentVideos ? videoTotal : 0, currentPosts ? postTotal : 0)
+                : tr("视频 {0}", currentVideos ? videoTotal : 0)}
+            </div>
           </div>
           <Button onClick={togglePin} aria-pressed={tagPinned} aria-label={tagPinned ? tr("取消置顶此标签") : tr("置顶此标签")}
             title={tagPinned ? tr("取消置顶此标签") : tr("置顶此标签")} className="tag-page-pin">
@@ -672,16 +840,16 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           </Button>
         </div>
       </div>
-      <div ref={scrollContainer} className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={videoLoading || postLoading || !currentVideos || !currentPosts}>
+      <div ref={scrollContainer} className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={videoLoading || (capabilities.posts && (postLoading || !currentPosts)) || !currentVideos}>
         <Surface className="mb-4 rounded-[20px] px-3.5 py-2.5">
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <p className="min-w-0 text-[13px] text-mut">{tagBlocked ? tr("此标签已加入屏蔽列表") : tr("标签筛选偏好")}</p>
-            <div className="flex items-center gap-1.5 ml-auto">
+            <div className="flex items-center gap-2 ml-auto">
               <Button className="inline-flex items-center min-h-10 px-2.5 text-[12.5px] font-medium text-mut hover:text-on"
                 onClick={() => push({ kind: "settings", section: "内容偏好" })}>{tr("管理屏蔽标签")}</Button>
-              <Button style={{ minBlockSize: 40 }} disabled={!tagBlocked && cannotAdd} aria-pressed={tagBlocked}
+              <Button style={{ minBlockSize: 38 }} disabled={!tagBlocked && cannotAdd} aria-pressed={tagBlocked}
                 onClick={() => tagBlocked ? unblockTag(name) : blockTags([name])}
-                className={`inline-flex items-center justify-center min-h-10 rounded-(--r-ctl) px-3.5 text-[13px] font-semibold ${tagBlocked ? "bg-pc text-on-pc" : "bg-s3 text-primary"}`}>{tagBlocked ? tr("取消屏蔽此标签") : tr("屏蔽此标签")}</Button>
+                className={`inline-flex items-center justify-center rounded-(--r-ctl) px-3.5 text-[13px] font-semibold border ${tagBlocked ? "bg-pc text-on-pc border-transparent" : "bg-s1 text-on border-[var(--ios-edge)] shadow-xs"}`}>{tagBlocked ? tr("取消屏蔽此标签") : tr("屏蔽此标签")}</Button>
             </div>
           </div>
           {preferences.paused && <p role="status" className="mt-2 text-[12px] text-mut">{tr("屏蔽已暂停，新增标签会保存，恢复后生效。")}</p>}
@@ -689,36 +857,37 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           {storageError && <p role="alert" className="mt-2 text-[13px] text-danger">{storageError}</p>}
         </Surface>
         {videoLoading && !visibleVideos.length && <div className="flex justify-center py-8"><Loader className="w-7 h-7 spinner" /></div>}
-        {videoErr && !visibleVideos.length && <Empty icon={<TagIcon size={26} />} title={tr("短剧加载失败")} sub={videoErr} action={tr("重试")} onAction={() => void (metricSort === "default" ? load("video", 1, true) : loadMetricVideos(metricSort))} />}
+        {videoErr && !visibleVideos.length && <Empty icon={<TagIcon size={26} />} title={tr("视频加载失败")} sub={videoErr} action={tr("重试")} onAction={() => void (localPaging ? loadAllVideos() : load("video", 1, true))} />}
         {visibleVideos.length > 0 && <section className="mb-6">
           <div className="mb-3 flex items-center gap-2">
-            <h2 className="text-[15px] font-bold text-on">{tr("短剧")}</h2>
-            <span className="text-[12px] text-mut tabular-nums">{videoTotal}</span>
+            <TagStatusMenu total={videoTotal} status={workStatus} counts={statusCounts} onChange={changeWorkStatus} />
             <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
           </div>
-          <Masonry videos={visibleVideos} scopeKey={`tag-video:${tag}:${metricSort}:${metricDirection}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: name })} />
+          <Masonry videos={visibleVideos} scopeKey={`tag-video:${tag}:${metricSort}:${metricDirection}:${workStatus}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: name })} />
         </section>}
         <div ref={videoSentinel} className="h-2" aria-hidden="true" />
-        {videoErr && visibleVideos.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("短剧加载失败：{0}", videoErr)}</span><Button onClick={() => void (metricSort === "default" ? load("video", videoPage + 1) : loadMetricVideos(metricSort))} className="px-3 text-primary">{tr("重试")}</Button></div>}
+        {videoErr && visibleVideos.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("视频加载失败：{0}", videoErr)}</span><Button onClick={() => void (localPaging ? loadAllVideos() : load("video", videoPage + 1))} className="px-3 text-primary">{tr("重试")}</Button></div>}
         {videoLoading && visibleVideos.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6 spinner" /></div>}
-        {metricSort === "default" && !videoLoading && !videoErr && videoPage < videoPages && videoAutoLoadPaused && <Button onClick={() => { setVideoEmptyStreak(0); void load("video", videoPage + 1); }} className="my-2 px-4 text-primary">{tr("加载更多短剧")}</Button>}
+        {metricSort === "default" && workStatus === "all" && !allVideosLoaded && !videoLoading && !videoErr && videoPage < videoPages && videoAutoLoadPaused && <Button variant="secondary" onClick={() => { setVideoEmptyStreak(0); void load("video", videoPage + 1); }} className="my-2 text-[13px]">{tr("加载更多视频")}</Button>}
 
-        {postLoading && !visiblePosts.length && <div className="flex justify-center py-8"><Loader className="w-7 h-7 spinner" /></div>}
-        {postErr && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("吃瓜帖子加载失败")} sub={postErr} action={tr("重试")} onAction={() => void load("post", 1, true)} />}
-        {visiblePosts.length > 0 && <section className="mb-6">
-          <div className="mb-3 flex items-baseline gap-2">
-            <h2 className="text-[15px] font-bold text-on">{tr("吃瓜")}</h2>
-            <span className="text-[12px] text-mut tabular-nums">{postTotal}</span>
-          </div>
-          <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-            {shownPosts.map(post => <MediaCard key={post.id} title={post.title} cover={post.cover} subtitle={post.tags?.slice(0, 2).join(" · ")} onOpen={() => push({ kind: "post", id: post.id })} />)}
-          </div>}</FilteredContent>
-        </section>}
-        <div ref={postSentinel} className="h-2" aria-hidden="true" />
-        {postErr && visiblePosts.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("吃瓜加载失败：{0}", postErr)}</span><Button onClick={() => void load("post", postPage + 1)} className="px-3 text-primary">{tr("重试")}</Button></div>}
-        {postLoading && visiblePosts.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6 spinner" /></div>}
-        {!postLoading && !postErr && postPage < postPages && postAutoLoadPaused && <Button onClick={() => { setPostEmptyStreak(0); void load("post", postPage + 1); }} className="my-2 px-4 text-primary">{tr("加载更多吃瓜")}</Button>}
-        {!videoLoading && !postLoading && !videoErr && !postErr && !visibleVideos.length && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("该标签下暂无内容")} />}
+        {capabilities.posts && <>
+          {postLoading && !visiblePosts.length && <div className="flex justify-center py-8"><Loader className="w-7 h-7 spinner" /></div>}
+          {postErr && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("帖子加载失败")} sub={postErr} action={tr("重试")} onAction={() => void load("post", 1, true)} />}
+          {visiblePosts.length > 0 && <section className="mb-6">
+            <div className="mb-3 flex items-baseline gap-2">
+              <h2 className="text-[15px] font-bold text-on">{tr("帖子")}</h2>
+              <span className="text-[12px] text-mut tabular-nums">{postTotal}</span>
+            </div>
+            <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
+              {shownPosts.map(post => <MediaCard key={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} subtitle={post.tags?.slice(0, 2).join(" · ")} onOpen={() => push({ kind: "post", id: post.id })} />)}
+            </div>}</FilteredContent>
+          </section>}
+          <div ref={postSentinel} className="h-2" aria-hidden="true" />
+          {postErr && visiblePosts.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("帖子加载失败：{0}", postErr)}</span><Button onClick={() => void load("post", postPage + 1)} className="px-3 text-primary">{tr("重试")}</Button></div>}
+          {postLoading && visiblePosts.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6 spinner" /></div>}
+          {!postLoading && !postErr && postPage < postPages && postAutoLoadPaused && <Button variant="secondary" onClick={() => { setPostEmptyStreak(0); void load("post", postPage + 1); }} className="my-2 text-[13px]">{tr("加载更多帖子")}</Button>}
+        </>}
+        {!videoLoading && (!capabilities.posts || !postLoading) && !videoErr && (!capabilities.posts || !postErr) && !visibleVideos.length && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("该标签下暂无内容")} />}
       </div>
     </div>
   );

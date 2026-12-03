@@ -7,10 +7,10 @@ use std::future::Future;
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak};
 
 /// AES Key / 分片：拖进度条时同一 key、同一片会被反复拉，缓存住省一次往返。
-static KEY_CACHE: Lazy<Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-static SEG_CACHE: Lazy<Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static KEY_CACHE: Lazy<Mutex<crate::cache::LruCache<(String, Arc<Vec<u8>>)>>> =
+    Lazy::new(|| Mutex::new(crate::cache::LruCache::new(KEY_CACHE_MAX, KEY_CACHE_MAX_BYTES)));
+static SEG_CACHE: Lazy<Mutex<crate::cache::LruCache<(String, Arc<Vec<u8>>)>>> =
+    Lazy::new(|| Mutex::new(crate::cache::LruCache::new(SEG_CACHE_MAX, SEG_CACHE_TOTAL_BYTES)));
 static SEG_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 type SegmentResult = Result<(Option<String>, Arc<Vec<u8>>), String>;
 type SegmentLoad = tokio::sync::OnceCell<SegmentResult>;
@@ -20,8 +20,9 @@ static SEG_LOADING: Lazy<Mutex<HashMap<String, Weak<SegmentLoad>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 const KEY_CACHE_MAX: usize = 120;
+const KEY_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const SEG_CACHE_MAX: usize = 36;
-const SEG_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SEG_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SegmentScope {
@@ -47,10 +48,10 @@ fn segment_cache_key(scope: SegmentScope, url: &str) -> String {
 
 fn cached_segment(scope: SegmentScope, url: &str) -> Option<(String, Arc<Vec<u8>>)> {
     let key = segment_cache_key(scope, url);
-    if let Some(hit) = KEY_CACHE.lock().unwrap().get(&key).cloned() {
+    if let Some(hit) = KEY_CACHE.lock().unwrap().get(&key) {
         return Some(hit);
     }
-    SEG_CACHE.lock().unwrap().get(&key).cloned()
+    SEG_CACHE.lock().unwrap().get(&key)
 }
 
 /// Discard a response that belongs to a superseded transport or cache epoch.
@@ -82,34 +83,25 @@ where
     if scope != current {
         return false;
     }
-    if len > SEG_CACHE_MAX_BYTES {
+    if len > crate::cache::max_segment_item_bytes() {
         return true;
     }
     let key = segment_cache_key(scope, url);
-    let (cache, max) = if len <= 65536 {
-        (&KEY_CACHE, KEY_CACHE_MAX)
-    } else {
-        (&SEG_CACHE, SEG_CACHE_MAX)
-    };
+    let cache = if len <= 65536 { &KEY_CACHE } else { &SEG_CACHE };
     let mut cache = cache.lock().unwrap();
     // clear_caches advances the epoch before clearing maps. Recheck while
     // holding the map lock so a late writer can never insert after that clear.
     if current_scope() != scope {
         return false;
     }
-    if cache.len() >= max {
-        if let Some(oldest) = cache.keys().next().cloned() {
-            cache.remove(&oldest);
-        }
-    }
-    cache.insert(key, (mime, bytes));
+    cache.insert(key, (mime, bytes), len);
     true
 }
 
 /// Run one in-progress request per key. Every waiter clones the same result,
 /// including an error. Failed cells are removed immediately so a later request
 /// can retry instead of inheriting a short-lived failed flight.
-async fn coalesce<T, F, Fut>(
+pub(super) async fn coalesce<T, F, Fut>(
     registry: &Mutex<HashMap<String, Weak<tokio::sync::OnceCell<Result<T, String>>>>>,
     key: String,
     fetch: F,
@@ -145,8 +137,15 @@ where
     result
 }
 
-/// 分片 / AES Key 带内存缓存：拖动进度条时避免重复拉取同一片造成卡顿。
+pub(crate) fn is_cached_segment(url: &str) -> bool { cached_segment(segment_scope(), url).is_some() }
+
+/// 分片 / AES Key 带内存缓存：拖动进度条时避免重复拉取同一片造成卡顿；同时触发滑窗并发预读。
 pub async fn load_segment(url: &str) -> SegmentResult {
+    crate::media_prefetch::on_segment_access(url);
+    load_segment_raw(url).await
+}
+
+pub(crate) async fn load_segment_raw(url: &str) -> SegmentResult {
     let scope = segment_scope();
     if let Some((ctype, hit)) = cached_segment(scope, url) {
         return Ok((Some(ctype), hit));
@@ -187,15 +186,20 @@ async fn download_segment(url: &str, scope: SegmentScope) -> SegmentResult {
 
 pub(super) fn clear_cache() {
     SEG_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut g) = KEY_CACHE.lock() {
-        g.clear();
-    }
-    if let Ok(mut g) = SEG_CACHE.lock() {
-        g.clear();
-    }
-    if let Ok(mut g) = SEG_LOADING.lock() {
-        g.clear();
-    }
+    if let Ok(mut g) = KEY_CACHE.lock() { g.clear(); }
+    if let Ok(mut g) = SEG_CACHE.lock() { g.clear(); }
+    if let Ok(mut g) = SEG_LOADING.lock() { g.clear(); }
+}
+
+pub(super) fn stats() -> (usize, usize, usize) {
+    let (kc, kb, kl) = KEY_CACHE.lock().map(|g| g.stats()).unwrap_or((0, 0, KEY_CACHE_MAX_BYTES));
+    let (sc, sb, sl) = SEG_CACHE.lock().map(|g| g.stats()).unwrap_or((0, 0, SEG_CACHE_TOTAL_BYTES));
+    (kc + sc, kb + sb, kl + sl)
+}
+
+pub(super) fn set_limits(l: &crate::cache::CacheBucketLimits) {
+    if let Ok(mut g) = KEY_CACHE.lock() { g.set_limits(l.key_items, l.key_bytes); }
+    if let Ok(mut g) = SEG_CACHE.lock() { g.set_limits(l.seg_items, l.seg_bytes); }
 }
 
 #[cfg(test)]

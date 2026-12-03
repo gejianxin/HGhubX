@@ -1,14 +1,15 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, platform as envPlatform } from "../api/api";
+import { api, platform as envPlatform, type InstalledSourceSummary, type SourceStateSnapshot } from "../api/api";
 import { exitDocumentFullscreen, getFullscreenElement } from "../lib/fullscreen";
 import { setSiteOrigin } from "../lib/html";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "../lib/securityMode";
 import type { User } from "../api/types";
 import { readStorage, STORAGE_KEYS } from "../storage/storage";
 import { pickGuestData, useAccountData, type GuestData } from "./accountData";
+import { runSilentSourceUpdate } from "./sourceAutoUpdate";
 import { tr } from "../i18n";
 
-export type Platform = "android" | "ios" | "windows" | "macos" | "linux";
+export type Platform = "android" | "ios" | "windows" | "macos" | "linux" | "harmony";
 export type Theme = "dark" | "light";
 export type ThemePreference = Theme | "system";
 export type Tab = "home" | "search" | "category" | "profile";
@@ -38,6 +39,7 @@ export type Page =
   | { kind: "topic"; key: string; slug: string; name: string }
   | { kind: "tags"; key: string }
   | { kind: "tag"; key: string; tag: string; name: string }
+  | { kind: "authors"; key: string }
   | { kind: "following"; key: string }
   | { kind: "user"; key: string; id: number; name?: string };
 
@@ -52,8 +54,34 @@ export type PageInput =
   | { kind: "topic"; slug: string; name: string }
   | { kind: "tags" }
   | { kind: "tag"; tag: string; name: string }
+  | { kind: "authors" }
   | { kind: "following" }
   | { kind: "user"; id: number; name?: string };
+
+/** Player picture-enhancement mode. CAS only sharpens; detail is the FSRCNNX 2x path. */
+export type EnhanceMode = "off" | "fsr" | "cas" | "detail";
+
+/** Production strength presets for the AI detail path. */
+export const ENHANCE_STRENGTHS = ["standard", "strong", "extreme"] as const;
+export type EnhanceStrength = (typeof ENHANCE_STRENGTHS)[number];
+
+/** Test-only output scale override; "auto" keeps the normal display-driven sizing. */
+export type SuperResolutionTestScale = "auto" | "1x" | "2x";
+
+/** Test-only gain for the FSRCNNX detail composite. */
+export type SuperResolutionTestDetailGain = 1 | 1.5 | 2 | 3;
+
+/** Test-only mid-frequency contrast for skin and facial detail. */
+export type SuperResolutionTestPortraitContrast = 0 | 0.2 | 0.3 | 0.4 | 0.6 | 0.8;
+
+/** Test-only edge-preserving deblock strength for compressed sources. */
+export type SuperResolutionTestDeblock = 0 | 0.2 | 0.4;
+
+/** Test-only film-grain amplitude for synthetic faces. */
+export type SuperResolutionTestGrain = 0 | 0.03 | 0.06 | 0.08;
+
+/** Test-only soft skin-tone mask strength for portrait contrast. */
+export type SuperResolutionTestFaceMask = 0 | 0.5 | 1;
 
 export type Toast = {
   id: number;
@@ -65,6 +93,9 @@ export type Toast = {
   tag?: string;
 };
 
+/** Shared slot for transient action and playback hints; same-tag toasts replace in place. */
+export const ACTION_TOAST_SLOT = "playback-hint";
+
 /** 观看记录：看到第几集、第几秒（`dur` 用来判断是否已看完） */
 export type WatchProgress = { id: number; ep: number; t: number; dur: number; at: number };
 
@@ -73,26 +104,64 @@ type Persist = GuestData & {
   muteOnStartup: boolean;
   volume: number;
   searchHist: string[];
-  /** 上下划切集：多集短剧上下滑就换集，而不是换下一部 */
+  /** 上下划切集：多集视频上下滑就换集，而不是换下一部 */
   swipeEp: boolean;
   /** 优先高清：有 HEVC 就用 HEVC，播不了自动回退标准 */
   preferHevc: boolean;
   /** App-level volume leveling: compress peaks and use slow AGC to level sources. */
   balanceVolume: boolean;
-  /** 移动全屏控件无操作自动隐藏秒数：0=不自动隐藏（#146-3） */
+  /** 播放控件开始淡化的闲置秒数；沿用原全屏设置键，0=关闭。 */
   fsIdleSecs: number;
+  idleControlsTransparency: number;
   /** 启动时打开的页面：默认首页；选非首页可避免开机自动播放污染观看历史（#180-1） */
   startupTab: Tab;
   /** Ambient light around the player, sampled from the current frame. */
   ambientGlow: boolean;
+  /** Experimental picture enhancement for the player; "detail" is the FSRCNNX 2x path. */
+  enhanceMode: EnhanceMode;
+  /** Strength preset used when the picture-enhancement switch is on. */
+  enhanceStrength: EnhanceStrength;
+  /** Seconds to skip at video start (0 = off, max 600). */
+  skipIntroSecs: number;
+  /** Seconds before episode end to auto-advance to next episode (0 = off, max 600). */
+  skipOutroSecs: number;
+  /** Mobile long-press left-half slow motion (0.5x); default false = whole-screen fast hold. */
+  holdSlowEnabled: boolean;
+  /** OLED burn-in protection: pixel shift on static UI and dimming when paused/idle. */
+  oledGuard: boolean;
 };
 
 const LS = STORAGE_KEYS.app;
 const DEFAULTS: Persist = {
   likes: [], favs: [], history: [], follows: [],
-  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: false,
-  balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: true,
+  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
+  balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard",
+  idleControlsTransparency: 60,
+  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false,
 };
+
+function clampSkipSecs(raw: unknown): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.min(600, Math.round(n)) : 0;
+}
+
+function normalizeIdleControlsTransparency(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw)
+    ? Math.max(10, Math.min(90, Math.round(raw))) : DEFAULTS.idleControlsTransparency;
+}
+
+function normalizeEnhanceMode(raw: unknown): EnhanceMode | null {
+  // The four experimental modes are collapsed into the single production
+  // switch; legacy FSR/CAS values migrate to the AI detail preset.
+  if (raw === "fsr" || raw === "cas" || raw === "detail") return "detail";
+  return raw === "off" ? "off" : null;
+}
+
+function normalizeEnhanceStrength(raw: unknown): EnhanceStrength | null {
+  return typeof raw === "string" && (ENHANCE_STRENGTHS as readonly string[]).includes(raw)
+    ? raw as EnhanceStrength
+    : null;
+}
 
 /** 旧版本 history 是 number[]，读出来时升级成带进度的结构 */
 function normalizeHistory(raw: unknown): WatchProgress[] {
@@ -135,7 +204,14 @@ function loadPersist(): Persist {
     const startupTab: Tab = (["home", "search", "category", "profile"] as Tab[]).includes(p.startupTab) ? p.startupTab : "home";
     const ambientGlow = p.ambientGlow !== false;
     const balanceVolume = p.balanceVolume === true;
-    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, balanceVolume, fsIdleSecs, startupTab, ambientGlow, history: normalizeHistory(p.history) };
+    const enhanceMode = normalizeEnhanceMode(p.enhanceMode) ?? "off";
+    const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
+    const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
+    const skipOutroSecs = clampSkipSecs(p.skipOutroSecs);
+    const holdSlowEnabled = p.holdSlowEnabled === true;
+    const oledGuard = p.oledGuard === true;
+    const idleControlsTransparency = normalizeIdleControlsTransparency(p.idleControlsTransparency);
+    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, balanceVolume, fsIdleSecs, idleControlsTransparency, startupTab, ambientGlow, enhanceMode, enhanceStrength, skipIntroSecs, skipOutroSecs, holdSlowEnabled, oledGuard, history: normalizeHistory(p.history) };
   } catch {
     return DEFAULTS;
   }
@@ -203,6 +279,7 @@ type Store = {
   addHistory: (id: number, ep?: number, t?: number, dur?: number) => void;
   clearHistory: () => Promise<void>;
   removeHistory: (ids: number[]) => Promise<void>;
+  mergePeerLibrary: (incoming: { favs?: readonly number[]; postFavs?: readonly number[]; history?: readonly WatchProgress[] }) => { addedFavs: number; addedPostFavs: number; updatedHistory: number };
   toggleFollowLocal: (uid: number) => boolean;
   theater: boolean; setTheater: (v: boolean | ((p: boolean) => boolean)) => void;
   fs: boolean; setFs: (v: boolean | ((p: boolean) => boolean)) => void;
@@ -216,15 +293,103 @@ type Store = {
   preferHevc: boolean; setPreferHevc: (on: boolean) => void;
   balanceVolume: boolean; setBalanceVolume: (on: boolean) => void;
   fsIdleSecs: number; setFsIdleSecs: (s: number) => void;
+  idleControlsTransparency: number; setIdleControlsTransparency: (percent: number) => void;
   startupTab: Tab; setStartupTab: (t: Tab) => void;
   ambientGlow: boolean; setAmbientGlow: (on: boolean) => void;
+  enhanceMode: EnhanceMode; setEnhanceMode: (mode: EnhanceMode) => void;
+  enhanceStrength: EnhanceStrength; setEnhanceStrength: (strength: EnhanceStrength) => void;
+  skipIntroSecs: number; setSkipIntroSecs: (secs: number) => void;
+  skipOutroSecs: number; setSkipOutroSecs: (secs: number) => void;
+  holdSlowEnabled: boolean; setHoldSlowEnabled: (on: boolean) => void;
+  oledGuard: boolean; setOledGuard: (on: boolean) => void;
+  /** Test-only override for the super-resolution canvas size. */
+  srTestScale: SuperResolutionTestScale; setSrTestScale: (scale: SuperResolutionTestScale) => void;
+  /** Test-only gain for the FSRCNNX detail composite. */
+  srTestDetailGain: SuperResolutionTestDetailGain; setSrTestDetailGain: (gain: SuperResolutionTestDetailGain) => void;
+  /** Test-only mid-frequency contrast for skin and facial detail. */
+  srTestPortraitContrast: SuperResolutionTestPortraitContrast; setSrTestPortraitContrast: (contrast: SuperResolutionTestPortraitContrast) => void;
+  /** Test-only edge-preserving deblock strength for compressed sources. */
+  srTestDeblock: SuperResolutionTestDeblock; setSrTestDeblock: (strength: SuperResolutionTestDeblock) => void;
+  /** Test-only film-grain amplitude for synthetic faces. */
+  srTestGrain: SuperResolutionTestGrain; setSrTestGrain: (grain: SuperResolutionTestGrain) => void;
+  /** Test-only soft skin-tone mask strength for portrait contrast. */
+  srTestFaceMask: SuperResolutionTestFaceMask; setSrTestFaceMask: (mask: SuperResolutionTestFaceMask) => void;
   volume: number; setVolume: (v: number) => void;
   searchHist: string[]; addSearch: (q: string) => void; removeSearch: (q: string) => void; clearSearchHist: () => void;
   strictSecurity: boolean; strictSecurityReady: boolean; securityPending: boolean; cliRelaxed: boolean; setStrictSecurity: (on: boolean) => Promise<void>;
   toasts: Toast[]; toast: (msg: string, icon?: Toast["icon"], tag?: string) => void;
   /** 线路切换计数：变了就让列表页重挂载，重新拉一遍数据 */
   lineEpoch: number;
+  sourceState: SourceStateSnapshot | null | "unsupported";
+  sourceStateStatus: "loading" | "ready" | "unsupported";
+  activeSource: InstalledSourceSummary | null;
+  capabilities: ResolvedSourceCapabilities;
+  refreshSourceState: () => void;
 };
+
+export type ResolvedSourceCapabilities = {
+  home: boolean;
+  search: boolean;
+  catalog: { categories: boolean; topics: boolean; tags: boolean; rankings: boolean; authors: boolean };
+  detail: { episodes: boolean; related: boolean; comments: boolean };
+  playback: { hls: boolean; mp4: boolean; subtitles: boolean };
+  posts: boolean;
+  account: boolean;
+  lines: boolean;
+};
+
+const ALL_CAPABILITIES: ResolvedSourceCapabilities = {
+  home: true,
+  search: true,
+  catalog: { categories: true, topics: true, tags: true, rankings: true, authors: true },
+  detail: { episodes: true, related: true, comments: true },
+  playback: { hls: true, mp4: true, subtitles: true },
+  posts: true,
+  account: true,
+  lines: true,
+};
+
+const NO_CAPABILITIES: ResolvedSourceCapabilities = {
+  home: false,
+  search: false,
+  catalog: { categories: false, topics: false, tags: false, rankings: false, authors: false },
+  detail: { episodes: false, related: false, comments: false },
+  playback: { hls: false, mp4: false, subtitles: false },
+  posts: false,
+  account: false,
+  lines: false,
+};
+
+/** Test-only query override used by the playback fixture; defaults to the standard gain. */
+function readTestDetailGain(): SuperResolutionTestDetailGain {
+  if (typeof window === "undefined") return 1;
+  const raw = new URLSearchParams(window.location.search).get("srgain");
+  return raw === "2" ? 2 : raw === "1.5" ? 1.5 : 1;
+}
+
+function readTestPortraitContrast(): SuperResolutionTestPortraitContrast {
+  if (typeof window === "undefined") return 0;
+  const raw = new URLSearchParams(window.location.search).get("srcontrast");
+  return raw === "0.4" ? 0.4 : raw === "0.3" ? 0.3 : raw === "0.2" ? 0.2 : 0;
+}
+
+function readTestDeblock(): SuperResolutionTestDeblock {
+  if (typeof window === "undefined") return 0;
+  const raw = new URLSearchParams(window.location.search).get("srdeblock");
+  return raw === "0.4" ? 0.4 : raw === "0.2" ? 0.2 : 0;
+}
+
+function readTestGrain(): SuperResolutionTestGrain {
+  if (typeof window === "undefined") return 0;
+  const raw = new URLSearchParams(window.location.search).get("srgrain");
+  return raw === "0.06" ? 0.06 : raw === "0.03" ? 0.03 : 0;
+}
+
+function readTestFaceMask(): SuperResolutionTestFaceMask {
+  if (typeof window === "undefined") return 0;
+  const raw = new URLSearchParams(window.location.search).get("srmask");
+  return raw === "1" ? 1 : raw === "0.5" ? 0.5 : 0;
+}
 
 const Ctx = createContext<Store>(null as unknown as Store);
 export const useStore = () => useContext(Ctx);
@@ -326,6 +491,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(() => resolveTheme(readThemePreference()));
   const themeRef = useRef(theme);
   const [tab, setTabRaw] = useState<Tab>(p.startupTab);
+  const [srTestScale, setSrTestScale] = useState<SuperResolutionTestScale>("auto");
+  const [srTestDetailGain, setSrTestDetailGain] = useState<SuperResolutionTestDetailGain>(readTestDetailGain);
+  const [srTestPortraitContrast, setSrTestPortraitContrast] = useState<SuperResolutionTestPortraitContrast>(readTestPortraitContrast);
+  const [srTestDeblock, setSrTestDeblock] = useState<SuperResolutionTestDeblock>(readTestDeblock);
+  const [srTestGrain, setSrTestGrain] = useState<SuperResolutionTestGrain>(readTestGrain);
+  const [srTestFaceMask, setSrTestFaceMask] = useState<SuperResolutionTestFaceMask>(readTestFaceMask);
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const [stack, setStack] = useState<Page[]>([]);
@@ -347,6 +518,138 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [cliRelaxed, setCliRelaxed] = useState(false);
   const [strictSecurityReady, setStrictSecurityReady] = useState(false);
   const [securityPending, setSecurityPending] = useState(false);
+  const [sourceState, setSourceState] = useState<SourceStateSnapshot | null | "unsupported">(null);
+  const sourceReqRef = useRef(0);
+  const loadedSourceIdRef = useRef<string | null | undefined>(undefined);
+  const pendingEpochBumpRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const loadSourceState = useCallback((bumpEpoch = false) => {
+    if (bumpEpoch === true) pendingEpochBumpRef.current = true;
+    const req = ++sourceReqRef.current;
+    void api.sourceState()
+      .then((snap) => {
+        if (!mountedRef.current || req !== sourceReqRef.current) return;
+        if (snap && typeof snap === "object" && Array.isArray(snap.sources)) {
+          const nextSourceId =
+            snap.sources.find((s) => s.active)?.id ??
+            snap.activeSourceId ??
+            null;
+          const prevSourceId = loadedSourceIdRef.current;
+          loadedSourceIdRef.current = nextSourceId;
+          const sourceChanged = prevSourceId !== undefined && prevSourceId !== nextSourceId;
+          const shouldBump = pendingEpochBumpRef.current || sourceChanged;
+          pendingEpochBumpRef.current = false;
+          setSourceState(snap);
+          if (shouldBump) {
+            setLineEpoch((n) => n + 1);
+          }
+        } else {
+          pendingEpochBumpRef.current = false;
+          setSourceState("unsupported");
+        }
+      })
+      .catch(() => {
+        if (!mountedRef.current || req !== sourceReqRef.current) return;
+        pendingEpochBumpRef.current = false;
+        setSourceState("unsupported");
+      });
+  }, []);
+
+  const refreshSourceState = useCallback(() => loadSourceState(false), [loadSourceState]);
+
+  useEffect(() => {
+    loadSourceState(false);
+    const onSourceChanged = () => loadSourceState(true);
+    window.addEventListener("hg:source-changed", onSourceChanged);
+    return () => window.removeEventListener("hg:source-changed", onSourceChanged);
+  }, [loadSourceState]);
+
+  const sourceStateRef = useRef(sourceState);
+  sourceStateRef.current = sourceState;
+  const sourceReady = sourceState !== null && sourceState !== "unsupported";
+
+  useEffect(() => {
+    if (!sourceReady) return;
+    const timer = window.setTimeout(() => {
+      void runSilentSourceUpdate(sourceStateRef.current, { force: true });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [sourceReady]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void runSilentSourceUpdate(sourceStateRef.current);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
+  const sourceStateStatus: "loading" | "ready" | "unsupported" =
+    sourceState === null ? "loading" : sourceState === "unsupported" ? "unsupported" : "ready";
+
+  const activeSource = useMemo<InstalledSourceSummary | null>(() => {
+    if (!sourceState || sourceState === "unsupported") return null;
+    return (
+      sourceState.sources.find((s) => s.active) ??
+      (sourceState.activeSourceId
+        ? sourceState.sources.find((s) => s.id === sourceState.activeSourceId) ?? null
+        : null)
+    );
+  }, [sourceState]);
+
+  const capabilities = useMemo<ResolvedSourceCapabilities>(() => {
+    if (sourceState === null || sourceState === "unsupported") return ALL_CAPABILITIES;
+    if (!activeSource) return NO_CAPABILITIES;
+    const c = activeSource.capabilities;
+    return {
+      home: !!c.home,
+      search: !!c.search,
+      catalog: {
+        categories: !!c.catalog?.categories,
+        topics: c.catalog?.topics ?? !!c.catalog?.categories,
+        tags: !!c.catalog?.tags,
+        rankings: !!c.catalog?.rankings,
+        authors: !!c.catalog?.authors,
+      },
+      detail: {
+        episodes: !!c.detail?.episodes,
+        related: !!c.detail?.related,
+        comments: !!c.detail?.comments,
+      },
+      playback: {
+        hls: !!c.playback?.hls,
+        mp4: !!c.playback?.mp4,
+        subtitles: !!c.playback?.subtitles,
+      },
+      posts: !!c.posts,
+      account: !!c.account,
+      lines: !!c.lines,
+    };
+  }, [sourceState, activeSource]);
+
+  const prevSourceIdRef = useRef<string | null | undefined>(undefined);
+  const readBootRef = useRef<() => void>(() => {});
+  useLayoutEffect(() => {
+    accountRef.current.setGuestSource(activeSource?.id ?? null);
+  }, [activeSource?.id]);
+  useEffect(() => {
+    if (sourceState === null) return;
+    const nextId = activeSource?.id ?? null;
+    if (prevSourceIdRef.current !== undefined && prevSourceIdRef.current !== nextId) {
+      setStack([]);
+      // Run app_boot AFTER useLayoutEffect has updated guestSourceId & generation,
+      // so setGuestSource cannot invalidate restoreSession when switching back to a logged-in source.
+      readBootRef.current();
+    }
+    prevSourceIdRef.current = nextId;
+  }, [sourceState, activeSource?.id]);
 
   useEffect(() => {
     const media = matchMedia("(prefers-color-scheme: dark)");
@@ -398,14 +701,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setCliRelaxed(!!r.cli_relaxed);
       }).catch(() => { /* 离线也能用 */ });
     };
+    readBootRef.current = readBoot;
     readBoot();
     // 切线/代理变化后由 boot 决定会话：可信线路间后端保留登录（rebase），
     // 不再先 setUser(null) 闪退；不可信/自定义切线后端已清会话，boot 返回 null 正常登出。
+    // 切源后的 boot 由上方 activeSource?.id effect 在 setGuestSource 完成后触发，避免 generation 竞态丢会话。
     const changed = () => { readBoot(); };
     window.addEventListener("hg:line-changed", changed);
     window.addEventListener("hg:proxy-changed", changed);
     return () => {
       active = false;
+      readBootRef.current = () => {};
       window.removeEventListener("hg:line-changed", changed);
       window.removeEventListener("hg:proxy-changed", changed);
     };
@@ -436,7 +742,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("hg:line", onLine);
     return () => window.removeEventListener("hg:line", onLine);
   }, []);
-  /** 自动选线：主站和发布页上的镜像全都不通。
+  /** 自动选线：默认线路与备选线路全都不通。
    *
    * 只说一次（60s 节流）——巡检本身 10s 一轮，不节流会一直弹。
    * 以前这种情况会悄悄切到 `.ai`（接口全 404），用户只看到「加载失败」，
@@ -462,9 +768,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const bump = () => setLineEpoch((n) => n + 1);
     window.addEventListener("hg:line-changed", bump);
     window.addEventListener("hg:proxy-changed", bump);
+    window.addEventListener("hg:source-changed", bump);
     return () => {
       window.removeEventListener("hg:line-changed", bump);
       window.removeEventListener("hg:proxy-changed", bump);
+      window.removeEventListener("hg:source-changed", bump);
     };
   }, []);
 
@@ -574,11 +882,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setFsIdleSecs = useCallback((secs: number) => {
     setP((s) => ({ ...s, fsIdleSecs: [0, 3, 5, 10].includes(secs) ? secs : 3 }));
   }, []);
+  const setIdleControlsTransparency = useCallback((percent: number) => {
+    setP((s) => ({ ...s, idleControlsTransparency: normalizeIdleControlsTransparency(percent) }));
+  }, []);
   const setStartupTab = useCallback((t: Tab) => {
     setP((s) => ({ ...s, startupTab: (["home", "search", "category", "profile"] as Tab[]).includes(t) ? t : "home" }));
   }, []);
   const setAmbientGlow = useCallback((on: boolean) => {
     setP((s) => ({ ...s, ambientGlow: on }));
+  }, []);
+  const setEnhanceMode = useCallback((mode: EnhanceMode) => {
+    setP((s) => ({ ...s, enhanceMode: normalizeEnhanceMode(mode) ?? "off" }));
+  }, []);
+  const setEnhanceStrength = useCallback((strength: EnhanceStrength) => {
+    setP((s) => ({ ...s, enhanceStrength: normalizeEnhanceStrength(strength) ?? "standard" }));
+  }, []);
+  const setSkipIntroSecs = useCallback((secs: number) => {
+    setP((s) => ({ ...s, skipIntroSecs: clampSkipSecs(secs) }));
+  }, []);
+  const setSkipOutroSecs = useCallback((secs: number) => {
+    setP((s) => ({ ...s, skipOutroSecs: clampSkipSecs(secs) }));
+  }, []);
+  const setHoldSlowEnabled = useCallback((on: boolean) => {
+    setP((s) => ({ ...s, holdSlowEnabled: on }));
+  }, []);
+  const setOledGuard = useCallback((on: boolean) => {
+    setP((s) => ({ ...s, oledGuard: on }));
   }, []);
   const setVolume = useCallback((v: number) => {
     const volume = Math.max(0, Math.min(1, v));
@@ -598,22 +927,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     isLiked: account.isLiked, isFav: account.isFav,
     setCollected: account.setCollected, setLiked: account.setLiked, setFollowing: account.setFollowing, actionPending: account.actionPending,
     toggleLikeLocal: account.toggleLikeLocal, toggleFavLocal: account.toggleFavLocal, toggleFollowLocal: account.toggleFollowLocal,
-    addHistory: account.addHistory, clearHistory: account.clearHistory, removeHistory: account.removeHistory,
+    addHistory: account.addHistory, clearHistory: account.clearHistory, removeHistory: account.removeHistory, mergePeerLibrary: account.mergePeerLibrary,
     muted: p.muted, setMuted, volume: p.volume, setVolume, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked,
     muteOnStartup: p.muteOnStartup, setMuteOnStartup,
     swipeEp: p.swipeEp, setSwipeEp,
     preferHevc: p.preferHevc, setPreferHevc,
     balanceVolume: p.balanceVolume, setBalanceVolume,
     fsIdleSecs: p.fsIdleSecs, setFsIdleSecs,
+    idleControlsTransparency: p.idleControlsTransparency, setIdleControlsTransparency,
     startupTab: p.startupTab, setStartupTab,
     ambientGlow: p.ambientGlow, setAmbientGlow,
+    enhanceMode: p.enhanceMode, setEnhanceMode,
+    enhanceStrength: p.enhanceStrength, setEnhanceStrength,
+    skipIntroSecs: p.skipIntroSecs, setSkipIntroSecs,
+    skipOutroSecs: p.skipOutroSecs, setSkipOutroSecs,
+    holdSlowEnabled: p.holdSlowEnabled, setHoldSlowEnabled,
+    oledGuard: p.oledGuard, setOledGuard,
+    srTestScale, setSrTestScale,
+    srTestDetailGain, setSrTestDetailGain,
+    srTestPortraitContrast, setSrTestPortraitContrast,
+    srTestDeblock, setSrTestDeblock,
+    srTestGrain, setSrTestGrain,
+    srTestFaceMask, setSrTestFaceMask,
     searchHist: p.searchHist, addSearch, removeSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     get toasts() { return toastList; }, toast, lineEpoch,
+    sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState,
   }), [theme, themePreference, setTheme, tab, setTab, stack, push, openRootPage, pop, user, loginOpen, logout,
-    p, account,
-    setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
-    toast, lineEpoch, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked]);
+    p, account, setIdleControlsTransparency,
+    setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setEnhanceMode, setEnhanceStrength, setSkipIntroSecs, setSkipOutroSecs, setHoldSlowEnabled, setOledGuard, srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
+    toast, lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

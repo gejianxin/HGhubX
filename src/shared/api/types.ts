@@ -4,6 +4,7 @@ export type VideoCard = {
   id: number;
   title: string;
   cover: string;
+  cover_fallbacks?: string[];
   description?: string;
   tags: string[];
   score: number;
@@ -33,6 +34,7 @@ export type Detail = {
   title: string;
   description: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   tag_links?: { name: string; url: string }[];
   score: number;
@@ -40,6 +42,7 @@ export type Detail = {
   total_episodes: number;
   episodes: Episode[];
   counts: { collect: number; comment: number; hot: number; like: number };
+  comment_count?: number | string;
   author: Author & { is_following?: boolean; following?: number; like_count?: number };
   interaction?: { collected: boolean; liked: boolean; liked_ep?: number };
   video_url?: string;
@@ -71,6 +74,7 @@ export type RankItem = {
   video_id: number;
   title: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   score: number;
   cate_name: string;
@@ -113,14 +117,19 @@ export type Post = {
   desc?: string;
   content?: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   hot: number;
   video_url?: string;
   video_id?: number;
   author?: { id: number; name: string; avatar?: string; is_following?: boolean };
   counts?: { like: number; comment: number; collect: number; share?: number; hot?: number };
-  created_at?: string;
-  publish_time?: string;
+  comment_count?: number | string;
+  created_at?: string | number;
+  publish_time?: string | number;
+  published_at?: string | number;
+  updated_at?: string | number;
+  time?: string | number;
 };
 
 export type TopicCard = {
@@ -128,6 +137,7 @@ export type TopicCard = {
   title: string;
   slug: string;
   cover: string;
+  cover_fallbacks?: string[];
   intro?: string;
   video_count?: number;
 };
@@ -148,6 +158,7 @@ export type TagItem = {
   is_hot?: boolean;
   sort?: number;
   trend?: number;
+  video_count?: number;
 };
 
 export type TagGroup = {
@@ -158,10 +169,10 @@ export type TagGroup = {
   tags: TagItem[];
 };
 
-/** 官网首页的热门标签列表；按官网展示顺序返回。 */
+/** 首页展示的热门标签列表；按视频源返回顺序展示。 */
 export type HotTagItem = { name: string; slug: string };
 
-/** 官网搜索页的影片热搜榜；plays 保留上游的播放量单位。 */
+/** 搜索页热门影片榜；plays 保留视频源返回的展示文本。 */
 export type HotSearchVideo = { video_id: number; title: string; plays: string };
 
 export type PostCategory = { id: number; name: string; route: string; intro?: string; sort?: number };
@@ -177,6 +188,8 @@ export type UserProfile = {
   user_type?: string;
   counts?: Record<string, number>;
 };
+
+export type UserDirectory = { items: UserProfile[]; pagination?: Pagination; supported?: boolean };
 
 export type User = {
   id: number;

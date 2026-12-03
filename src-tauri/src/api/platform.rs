@@ -58,7 +58,14 @@ pub async fn security_set(strict: bool) -> Result<bool, String> {
 
 /* ───────────────────────── 本地缓存 ───────────────────────── */
 
-pub async fn cache_clear() -> Result<crate::cache::CacheClearReport, String> {
-    crate::media::clear_caches();
-    crate::cache::clear_web_cache().await
+pub async fn cache_stats(ctx: &AppContext) -> Result<crate::cache::CacheStatsReport, String> {
+    Ok(crate::cache::cache_stats(&ctx.data_dir))
+}
+
+pub async fn cache_clear(ctx: &AppContext) -> Result<crate::cache::CacheClearReport, String> {
+    crate::cache::clear_all(&ctx.data_dir).await
+}
+
+pub async fn cache_set_limit(ctx: &AppContext, limit_mb: u64) -> Result<crate::cache::CacheStatsReport, String> {
+    crate::cache::set_limit_mb(&ctx.data_dir, limit_mb)
 }

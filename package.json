@@ -1,7 +1,7 @@
 {
   "name": "hghubx",
   "private": true,
-  "version": "2.2.10",
+  "version": "3.3.2",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
@@ -17,19 +17,24 @@
     "test:line-selection": "node scripts/test-line-selection.mjs",
     "test:network-settings": "node scripts/test-network-settings.mjs",
     "test:ui-feedback": "node scripts/test-ui-feedback.mjs",
+    "test:home-refresh-toast": "node scripts/test-home-refresh-toast.mjs",
     "test:favorite-status": "node scripts/test-favorite-status-counts.mjs",
+    "test:haptic-tap": "node scripts/test-haptic-tap.mjs",
     "test:home-controls": "node tests/test-home-controls.mjs",
     "test:post-flicker": "node scripts/test-post-flicker.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
     "test:i18n": "node scripts/test-i18n.mjs",
     "test:smoke": "node scripts/test-smoke.mjs",
-    "app:dev": "cargo run -- --port 17650 --no-open",
-    "app:build": "pnpm build && cargo build --release"
+    "app:dev": "cargo run",
+    "app:build": "pnpm build && cargo build --release",
+    "test:posts-tabs": "node scripts/test-posts-tabs.mjs",
+    "test:category-hitbox": "node scripts/test-category-hitbox.mjs"
   },
   "dependencies": {
     "clsx": "2.1.1",
     "dompurify": "3.4.17",
     "hls.js": "1.6.19",
+    "jsqr": "^1.4.0",
     "pinyin-pro": "3.29.5",
     "react": "19.2.6",
     "react-dom": "19.2.6",

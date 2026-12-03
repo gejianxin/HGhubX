@@ -127,6 +127,13 @@ export function getCurrentWindow() {
   };
 }
 
+export async function readText(): Promise<string> {
+  if (navigator.clipboard?.readText) {
+    return await navigator.clipboard.readText();
+  }
+  return "";
+}
+
 export async function writeText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);

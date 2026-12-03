@@ -13,7 +13,8 @@
 ## 事实来源
 
 - 键与迁移：[`src/shared/storage/storage.ts`](../../src/shared/storage/storage.ts) 的 `STORAGE_KEYS`（`app`、`swipeEp`、
-  `theme`、`autoLine`、`locale`）、`LEGACY_KEYS`、`StorageKey`、`readStorage()`。
+  `theme`、`autoLine`、`locale`、`haptic`、`homePages`、`tagsCache`、`systemFont`、`sourceOrganization`）、`LEGACY_KEYS`、`StorageKey`、`readStorage()`；
+  系统字体切换见 [`src/shared/ui/systemFont.ts`](../../src/shared/ui/systemFont.ts)（`SYSTEM_FONT_CLASS`、`initSystemFont()`、`setSystemFont()`、`useSystemFont()`）。
 - 界面多语言：[`src/shared/i18n/index.ts`](../../src/shared/i18n/index.ts) 的 `Locale`、`DEFAULT_LOCALE`（`zh-CN`）、
   `LOCALE_OPTIONS`、`tr()`、`N_()`、`initLocale()`、`setLocale()`、`useLocale()`；按需加载词典
   [`src/shared/i18n/locales/zh-TW.ts`](../../src/shared/i18n/locales/zh-TW.ts)、
@@ -33,13 +34,16 @@
 - 应用偏好：[`src/shared/model/store.tsx`](../../src/shared/model/store.tsx) 的 `Persist`、`DEFAULTS`、
   `normalizeHistory()`、`loadPersist()`、`readThemePreference()`、`LS`、
   `STORAGE_KEYS.theme`/`autoLine`。
+- 视频源整理：[`src/features/settings/sourceOrganization.ts`](../../src/features/settings/sourceOrganization.ts)
+  处理标准版「视频源」面板的本地置顶、个人备注和分组，由
+  [`src/features/settings/SourceManager.tsx`](../../src/features/settings/SourceManager.tsx) 读取和编辑。
 - 会话：[`src-tauri/src/session.rs`](../../src-tauri/src/session.rs) 的 `Session`、
   `SessionStore`、`bind()`、`token()`、`snapshot()`、`stored_origin()`、`rebase_if_trusted()`、
   `rebase_or_clear()`、`reconcile_on_boot()`、
   `set_if_revision()`、`is_current()`、`update_user_if_current()`、`clear_if_current()`、`persist()`。
-- 清缓存：[`src-tauri/src/api/platform.rs`](../../src-tauri/src/api/platform.rs) 的
-  `cache_clear`；[`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的
-  `CacheClearReport`、`clear_web_cache()`、`safe_cache_types()`。
+- 清缓存与缓存统计：[`src-tauri/src/api/platform.rs`](../../src-tauri/src/api/platform.rs) 的
+  `cache_stats`、`cache_clear`、`cache_set_limit`；[`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的
+  `LruCache`、`CacheStatsReport`、`CacheClearReport`、`bind()`、`set_limit_mb()`、`cache_stats()`、`clear_all()`、`safe_cache_types()`。
 - 账号同步与批量收藏回归：[`scripts/test-account-sync-empty-state.mjs`](../../scripts/test-account-sync-empty-state.mjs)，
   由 `scripts/test-smoke.mjs` 的最后一项 `account-sync` 调用；界面未知态见
   [`src/features/account/Profile.tsx`](../../src/features/account/Profile.tsx) 的 `favoriteStateUnknown`。
@@ -50,22 +54,33 @@
 
 | 运行期键 | 旧键 | 内容 |
 | --- | --- | --- |
-| `hghubx_app_v1` | `hghub_app_v1` | 游客偏好、收藏、关注、观看记录、收藏已知集数基线（`favEpCounts`）、搜索历史、音量、`muteOnStartup`、`swipeEp`、`preferHevc`、`balanceVolume`、`fsIdleSecs`、`startupTab`、`ambientGlow` |
+| `hghubx_app_v1` | `hghub_app_v1` | 游客偏好、收藏、关注、观看记录、收藏已知集数基线（`favEpCounts`）、搜索历史、音量、`muteOnStartup`、`swipeEp`、`preferHevc`、`balanceVolume`、`fsIdleSecs`、`idleControlsTransparency`、`startupTab`、`ambientGlow`、画面增强和强度（`enhanceMode`／`enhanceStrength`）、`skipIntroSecs`、`skipOutroSecs`、`holdSlowEnabled`（旧版慢放偏好，仅保留兼容）、`oledGuard` |
 | `hghubx_swipe_ep_v2` | `hghub_swipe_ep_v2` | 上下划切集的一次性迁移标记 |
 | `hghubx_theme` | `hghub_theme` | `light`/`dark`/`system` |
 | `hghubx_locale` | — | 界面语言偏好（`zh-CN`/`zh-TW`/`en`，默认 `zh-CN`） |
+| `hghubx_system_font` | — | 是否使用系统默认字体（`"1"` 为开启，默认关闭；启动脚本与标准版/TV 端同步切换 `html.use-system-font` 覆写 `--font-sans`） |
+| `hghubx_haptic_v1` | — | 移动端按键与手势震动反馈强度（`off`/`light`/`medium`/`strong`，默认 `medium`） |
+| `hghubx_home_pages_v1` | — | 首页默认流与置顶标签按源记录的已知总页数（供跨页随机采样使用；原值损坏时保留不覆盖） |
+| `hghubx_tags_cache_v1` | — | 全部标签页按 `${sourceId}:${lineEpoch}` 缓存的已过滤非空标签目录（点击刷新强制重探；原值损坏时保留不覆盖） |
+| `hghubx_source_library_v1` | — | 游客态按 `sourceId` 分桶隔离的本地喜欢、收藏、关注与观看历史（`version:1`；首次激活带旧游客数据时单次认领，不向其他源复制） |
+| `hghubx_source_organization_v1` | — | 标准版按 `sourceId` 保存置顶、个人备注和分组归属，以及本机的自定义分组（`version:1`） |
+| `hghubx_source_checks_v1` | — | 标准版按源 ID、版本和安装时间记录最近一次检测时间、结果、耗时及条目数（`version:1`） |
 | `hghubx_auto_line` | `hg.autoLine` | 自动选线开关 |
 | `hghubx_usage_agreement` | — | 使用协议版本与签署时间 |
-| `hghubx_mobile_hold_guide_v1` | — | 移动端首次长按倍速教程已读标记 |
+| `hghubx_mobile_hold_guide_v2` | — | 移动端「播放手势」引导已读标记；更新长按调速说明仍沿用本标记，已读用户不再弹出。旧版 `hghubx_mobile_hold_guide_v1` 原样保留，不作为本版已读 |
 | `hghubx_tv_display_v1` | `hghubx.tv.display.v1` | TV 端缩放、过扫描与减少动效设置 |
-| `hghubx_tv_playback_v1` | `hghubx-tv-playback-v1` | TV 端连播、倍速与编码偏好 |
+| `hghubx_tv_playback_v1` | `hghubx-tv-playback-v1` | TV 端连播、倍速、编码、画面增强（`pictureEnhancement`，旧记录默认关闭）、跳过片头／片尾（`skipIntroSecs`／`skipOutroSecs`，`0–600` 秒）与 OLED 防烧屏（`oledGuard`）偏好 |
 | `hghubx_tv_pin_v1` | — | TV 端 4 位启动解锁 PIN 码开关与盐值摘要（不存明文密码） |
 | `CONTENT_PREFERENCES_KEY` | — | 屏蔽标签、暂停过滤、隐藏无标签内容 |
 | `ACCOUNT_KEY` | — | 按 `[origin, user.id]` 分桶的账号本地副本 |
 | `CREDENTIAL_KEY`（`hghubx_credential_v1`） | — | 登录/注册成功时保存的 `{username, password, userId, origin}`，仅用于同账号 401 后的静默重登；无归属的旧值不用于重登 |
 
+移动端按钮的默认触觉由 [`src/shared/lib/haptics.ts`](../../src/shared/lib/haptics.ts) 的
+`initMobileHaptics()` 统一处理：只在按钮的 `click` 完成时触发一次 `tap`；滚动、拖拽、长按
+或控件自己通过手势触发的反馈不会重复叠加，避免列表上下滑、底栏轻触和长按作者时误震。
+
 应用数据目录还保存 `session.json`（会话）、`line.json`（v2 线路）、`proxy.json`（代理）、
-`security.json`（严格模式）和可选的 `playback-diagnostics.json`（诊断开关）；它们由 Rust
+`security.json`（严格模式）、`cache.json`（缓存上限档位，默认 `128` MB，`0` 表示无上限）和可选的 `playback-diagnostics.json`（诊断开关）；它们由 Rust
 对应的 `bind()`/`set()` 管理，不经过 `localStorage`。
 
 1. `readStorage(key)` 先读新键。新键存在时尝试删除对应旧键；删除失败只留到下次启动重试，不影响
@@ -76,12 +91,18 @@
    观看记录。`swipeEp` 有一个一次性迁移：旧配置的 `false` 是旧默认，不视为用户显式关闭；
    迁移标记写入 `STORAGE_KEYS.swipeEp` 后才不再改用户后来选择的 `false`。`startupTab`
    只接受 `home`/`search`/`category`/`profile`，缺失或非法回退 `home`；启动时以它初始化
-   当前标签页，修改后下次启动生效（#180-1）。
+   当前标签页，修改后下次启动生效（#180-1）。「设置 → 通用 → 启动时打开的页面」只显示标题
+   与视频源支持的页面选项（「首页／搜索／分类／我的」），不另加副标题。
+   `fsIdleSecs` 继续沿用原键，应用于全屏与非全屏播放控件；
+   `idleControlsTransparency` 保存淡化阶段的整数透明百分比（10–90，默认 60），旧记录缺字段时取默认。
 3. 主题偏好单独存 `STORAGE_KEYS.theme`（`light`/`dark`/`system`）。启动时先应用已保存主题，
    再根据 `prefers-color-scheme` 解析 `system`；解析结果不覆盖偏好本身。写主题失败只忽略，
    不阻塞界面。界面语言单独存 `STORAGE_KEYS.locale`（`zh-CN`/`zh-TW`/`en`），未保存或词典加载失败时
    回退默认 `zh-CN`（不跟随系统语言）；切换到 `zh-TW` 或 `en` 时先按需加载对应词典 chunk，成功后才写
-   `localStorage`、同步 `<html lang>` 并触发界面重绘。
+   `localStorage`、同步 `<html lang>` 并触发界面重绘。系统字体偏好单独存 `STORAGE_KEYS.systemFont`
+   （`"1"` 开启，默认关闭），由 `index.html` 首帧脚本与 `initSystemFont()` 同步切换 `html.use-system-font`
+   将 `--font-sans` 切为纯系统泛型族 `system-ui, -apple-system, BlinkMacSystemFont, sans-serif`（含 Emoji 回退）；
+   写入失败仍保留当前内存态与类名，并返回 `false` 提示重试。
 4. 内容偏好存在 `CONTENT_PREFERENCES_KEY`，结构是
    `{blockedTags, pinnedTags, paused, hideUntagged}`。`normalizeTag()` 只做 trim、压缩空白和小写化，
    不做模糊匹配；屏蔽标签最多 200 个、置顶标签最多 24 个、单个标签 64 字符。读取失败/JSON 损坏 → 全空偏好；写入失败 →
@@ -91,7 +112,7 @@
    播放和动作 key 都使用它。`favoritesKnown` 独立于 `favs`：只有远端返回了
    `favorite_video_ids` 数组才置 true；缺字段或读取失败保持 false，UI 显示“收藏状态未知”，
    不能显示“还没有收藏”。
-6. 游客数据由 `store.tsx` 的 `saveGuest` 写入 `STORAGE_KEYS.app`；登录用户的数据写
+6. 游客数据在无源/兼容模式下由 `store.tsx` 的 `saveGuest` 写入 `STORAGE_KEYS.app`，存在激活视频源时按 `sourceId` 分桶写入 `STORAGE_KEYS.sourceLibrary`（切换视频源时递增 `generation` 并更新 `accountScope` 为 `guest:${sourceId}:${generation}`，避免跨源数字 ID 串号；首次激活存在旧游客数据时仅由该源单次认领，写入失败保留旧值）；登录用户的数据写
    `ACCOUNT_KEY`。登录/退出时 `setUser()` 清空 pending、上传计时器和同步状态，但不清空本地
    收藏/历史对象；账号同步的合并、dirty history、`clearHistory()` 和 `removeHistory()` 的远端删除见
    `accountData.ts`。登录/注册成功另写 `CREDENTIAL_KEY`；显式退出、静默重登被上游拒绝
@@ -99,16 +120,22 @@
 7. `SessionStore` 把 `{origin, token, user, revision}` 写入应用数据目录的 `session.json`。
    旧版本没有 `origin`，反序列化后 `token()`/`snapshot()` 不会把它分配给当前线路，升级后必须
    重新登录。`revision` 是进程内代次，不落盘；同 token 重新登录也会推进 revision。
-8. `cache_clear` 先清 `media::clear_caches()`（封面、播放列表、Key、分片内存缓存），再由
-   `clear_web_cache()` 清平台 WebView 缓存。Linux 只清 `MEMORY_CACHE`、`DISK_CACHE`、
-   `OFFLINE_APPLICATION_CACHE`，明确排除 cookies、localStorage、sessionStorage、IndexedDB、
-   service worker 和 HSTS；其他平台没有选择性 API，只清应用内内存缓存，`webCache=false`。
+8. 媒体内存缓存与磁盘缓存上限由 [`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的 `cache.json`（可选档位 `128 MB`/`256 MB`/`512 MB`/`1 GB`/`无上限`，默认 `128 MB`；`limitMb=0` 时 `LruCache` 不按字节或条数自动淘汰）控制，调低上限时立即按 LRU 淘汰多余条目。`cache_stats` 返回真实内存缓存与各平台纯缓存目录占用（Windows 仅统计 `updates/` 及 `EBWebView/Default/{Cache/Cache_Data,Code Cache,GPUCache}`，不计入也不触碰同目录下的 `Local Storage`、`Cookies` 等）。`cache_clear` 先清空 `media::clear_caches()` 与 `CacheStorage`（及 Android `WebView.clearCache(true)` 原生桥），再按平台选择性清理磁盘与系统 HTTP/媒体缓存（Linux 为 WebKitGTK `MEMORY_CACHE | DISK_CACHE | OFFLINE_APPLICATION_CACHE`，macOS/iOS 为 `NSURLCache` 与 `Library/Caches`，Windows 仅清 WebView2 `Cache_Data`/`Code Cache`/`GPUCache`，Android 跳过实时 `WebView/` 目录交由原生 `clearCache(true)` 处理），返回真实 `freedBytes` 与 `remainingBytes`。视频源剪贴板粘贴经 [`src/shared/lib/clipboard.ts`](../../src/shared/lib/clipboard.ts) 的 `pasteText()` 优先调用 `clipboard-manager:allow-read-text`。每次启动及返回前台（60 秒冷却）时由 [`src/shared/model/sourceAutoUpdate.ts`](../../src/shared/model/sourceAutoUpdate.ts) 静默检查并应用带 `updateUrls` 视频源的新版本。标准版与 TV 端默认开启自动选线与优先高清（`preferHevc: true` / `quality: "hevc"`）。
 
 ## 状态转换
 
 - 旧键 → 新键：读取旧值 → 写新键 → 回读一致 → 删除旧键；写/回读失败 → 保留旧键，继续返回旧值。
 - 偏好：读取 → normalize → 内存快照 + revision；编辑 → 写 localStorage → 成功则更新快照；
   失败则仍更新快照并设置 `storageError`；storage 事件只接受本键或 `key=null`。
+- 视频源整理：置顶仅影响列表顺序，同层保留原顺序及「使用中」标记，不改变启用源或线路。
+  搜索同时匹配备注和组名；可以按「已置顶」「未分组」或自定义组筛选。筛选和编辑分组共用应用内单选面板，
+  手机从底部展开，桌面使用对话框。选项标记当前值，返回或取消不会改值。筛选即时生效，编辑分组只更新草稿，
+  点「保存」才写入。每个源最多属于一个组，
+  删除分组只解除归属，不删除源、置顶或备注。置顶、备注和分组在同一源更新、回滚或移除后重新导入时保留，
+  不上传账号，不随视频源推送到 TV。更新读取当前值并在写入成功后更新界面；读写失败保留原数据并提示。
+- 视频源检测：[`useSourceChecks.ts`](../../src/features/settings/useSourceChecks.ts) 在标准版面板打开后读取最近结果，
+  单次或批次结束时保存完成项。源的版本或安装时间改变后不展示旧结果。只保存结果与计数，不保存检测地址、
+  上游原始错误或样本标题，不同步到其他设备；读写失败时保留本次内存结果并提示。
 - 账号：boot/restoreSession → `setUser()` → generation++ → 读取该 `[origin,id]` 的本地桶 →
   后台同步；失败保留旧数据，`sync.error` 展示错误，下一次 focus/online/visible 重试。
   同步收到账号 401 且本机有同账号凭据时，由 `api_login` 刷新客户端并通过
@@ -153,7 +180,7 @@
   可信镜像时改写 origin（revision 递增并落盘），否则切线路仍 `SessionStore.clear()`。
   旧 `session.json` 没有 origin 时不得猜归属，也不参与 rebase。
 - 清缓存不能调用 `clear_all_browsing_data`；它会连 cookies/localStorage 一起删，导致登录和
-  偏好丢失。非 Linux 平台宁可只清内存缓存，也不做全量清理。
+  偏好丢失。各平台仅清理已知纯缓存类或子目录（Windows 尤其不可清空整个 `%LOCALAPPDATA%` 根目录）。
 - 本地写入失败要可见（偏好提示、账号 `sync.error`），不能静默显示“已保存”。
 - 日志和错误提示不输出 token、账号 ID、收藏内容或完整存储值。
 - `CREDENTIAL_KEY` 保存在本机 WebView，只供静默重登使用。密码仅经 `api_login` 发送到校验过的登录接口，

@@ -1,16 +1,12 @@
-//! Feed, topics, tags, search, posts and user list commands.
+//! Feed, topics, tags, search, posts and user list commands (100% plugin-driven).
 
 use super::Api;
 use serde_json::{json, Value};
 
-/* ───────────────────────── 列表 ───────────────────────── */
-
 pub async fn api_feed(state: &Api, page: u32, size: u32) -> Result<Value, String> {
-    state.get(&format!("/api/videos?page={page}&size={size}")).await
+    state.source_call("home", json!({ "page": page, "size": size })).await
 }
 
-/// 原创频道，返回分页视频卡（结构同 api_feed）。
-/// 优先解析官网 SSR 频道页与网站排序保持一致；解析失败回退 JSON 接口。
 pub async fn api_original_videos(
     state: &Api,
     cate: String,
@@ -19,48 +15,37 @@ pub async fn api_original_videos(
     sort: Option<String>,
     json_only: Option<bool>,
 ) -> Result<Value, String> {
-    if !json_only.unwrap_or(false) {
-        if let Ok(value) = crate::channel_page::fetch_original(&cate, page, size).await {
-            return Ok(value);
-        }
-    }
-    let sort = match sort.as_deref() {
-        Some(s) if !s.trim().is_empty() => format!("&sort={s}"),
-        _ => String::new(),
-    };
-    let path = if cate == "all" {
-        format!("/api/videos?is_original=1&page={page}&size={size}{sort}")
-    } else {
-        format!("/api/videos/category/{cate}?is_original=1&page={page}&size={size}{sort}")
-    };
-    state.get(&path).await
+    state
+        .source_call(
+            "originalVideos",
+            json!({ "cate": cate, "page": page, "size": size, "sort": sort, "jsonOnly": json_only.unwrap_or(false) }),
+        )
+        .await
 }
 
-/* ───────────────────────── 专题 / 标签 ───────────────────────── */
-
-/// 专题列表：`/api/topics` 返回 data.items（标题/封面/简介/收录数）。
 pub async fn api_topics(state: &Api) -> Result<Value, String> {
-    state.get("/api/topics?size=100").await
+    state.source_call("topics", json!({})).await
 }
 
-/// 专题详情：`/api/topics/{slug}` 返回 data = { topic, videos, related }。
-/// `videos` 是分页对象；专题可能有上百部，不能只读第一页。
-pub async fn api_topic(state: &Api, slug: String, page: u32, size: u32) -> Result<Value, String> {
-    let encoded: String = url::form_urlencoded::byte_serialize(slug.as_bytes()).collect();
-    let page = page.max(1);
-    let size = size.clamp(1, 100);
-    state.get(&format!("/api/topics/{encoded}?page={page}&size={size}")).await
+pub async fn api_topic(
+    state: &Api,
+    slug: String,
+    page: u32,
+    size: u32,
+) -> Result<Value, String> {
+    state
+        .source_call("topic", json!({ "slug": slug, "page": page.max(1), "size": size.clamp(1, 100) }))
+        .await
 }
 
-/// 标签分组：`/api/tags` 返回 data.categories[]，每个含 tags[]（name/slug/hot_score）。
 pub async fn api_tags(state: &Api) -> Result<Value, String> {
-    state.get("/api/tags").await
+    state.source_call("tags", json!({})).await
 }
 
-/// 热门标签：解析官网首页服务端渲染的热门标签列表，与官网集合及顺序一致。
-pub async fn api_hot_tags(_state: &Api) -> Result<Value, String> { crate::search_hot::fetch_hot_tags().await }
+pub async fn api_hot_tags(state: &Api) -> Result<Value, String> {
+    state.source_call("hotTags", json!({})).await
+}
 
-/// 按标签取短剧：后端按中文标签名匹配；默认按官网标签页 `latest` 排序，社区标签需使用 api_post_tag。
 pub async fn api_tag_videos(
     state: &Api,
     tag: String,
@@ -68,28 +53,19 @@ pub async fn api_tag_videos(
     size: u32,
     sort: Option<String>,
 ) -> Result<Value, String> {
-    let encoded: String = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect();
-    let sort = match sort.as_deref() {
-        Some("hot") => "hot",
-        _ => "latest",
-    };
     state
-        .get(&format!("/api/videos/tag/{encoded}?page={page}&size={size}&sort={sort}"))
+        .source_call("tagVideos", json!({ "tag": tag, "page": page, "size": size, "sort": sort }))
         .await
 }
 
-/// 按标签取吃瓜帖：`/api/posts/tag/{name}` 按标签名称匹配，不接受网页 slug。
 pub async fn api_post_tag(
     state: &Api,
     tag: String,
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    let encoded: String = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect();
-    let page = page.max(1);
-    let size = size.clamp(1, 100);
     state
-        .get(&format!("/api/posts/tag/{encoded}?page={page}&size={size}"))
+        .source_call("postTag", json!({ "tag": tag, "page": page.max(1), "size": size.clamp(1, 100) }))
         .await
 }
 
@@ -101,34 +77,18 @@ pub async fn api_category(
     sort: Option<String>,
     json_only: Option<bool>,
 ) -> Result<Value, String> {
-    if !json_only.unwrap_or(false) {
-        if let Ok(value) = crate::channel_page::fetch_category(&cate, page, size, sort.as_deref()).await {
-            return Ok(value);
-        }
-    }
-    let q = sort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(String::new, |s| format!("&sort={s}"));
-    let path = match cate.as_str() {
-        "newest" => format!("/api/videos?page={page}&size={size}&sort=new"),
-        "recommend" => format!("/api/videos?page={page}&size={size}&sort=hot"),
-        _ => format!("/api/videos/category/{cate}?page={page}&size={size}{q}"),
-    };
-    state.get(&path).await
+    state
+        .source_call(
+            "category",
+            json!({ "cate": cate, "page": page, "size": size, "sort": sort, "jsonOnly": json_only.unwrap_or(false) }),
+        )
+        .await
 }
 
 pub async fn api_rank(state: &Api, kind: String) -> Result<Value, String> {
-    if !matches!(kind.as_str(), "recommend" | "potential") {
-        if let Ok(rank) = crate::channel_page::fetch_hot_rank().await {
-            return Ok(rank);
-        }
-        return state.get("/api/ranks/hot").await;
-    }
-    state.get(&format!("/api/ranks/{kind}")).await
+    state.source_call("rank", json!({ "kind": kind })).await
 }
 
-/// 全站搜索：`/api/search?q=...&type=video|post`。
-///
-/// `type` 省略时后端默认只搜短剧；吃瓜帖必须显式传 `type=post`，
-/// 否则搜「吃瓜频道关键词」永远是空结果（issue #34）。
 pub async fn api_search(
     state: &Api,
     q: String,
@@ -136,20 +96,13 @@ pub async fn api_search(
     size: u32,
     kind: Option<String>,
 ) -> Result<Value, String> {
-    let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let scope = match kind.as_deref() {
-        Some("post") => "&type=post",
-        Some("video") => "&type=video",
-        _ => "",
-    };
     state
-        .get(&format!("/api/search?q={encoded}&page={page}&size={size}{scope}"))
+        .source_call("search", json!({ "q": q, "page": page, "size": size, "kind": kind }))
         .await
 }
 
-/// 热搜榜：解析官网搜索页服务端渲染的热搜影片列表。
-pub async fn api_search_hot(_state: &Api) -> Result<Value, String> {
-    crate::search_hot::fetch().await
+pub async fn api_search_hot(state: &Api) -> Result<Value, String> {
+    state.source_call("searchHot", json!({})).await
 }
 
 pub async fn api_posts(
@@ -158,36 +111,23 @@ pub async fn api_posts(
     size: u32,
     sort: Option<String>,
 ) -> Result<Value, String> {
-    let sort = match sort.as_deref() {
-        Some(s) if !s.trim().is_empty() => format!("&sort={s}"),
-        _ => String::new(),
-    };
     state
-        .get(&format!("/api/posts?page={page}&size={size}{sort}"))
+        .source_call("posts", json!({ "page": page, "size": size, "sort": sort }))
         .await
 }
 
 pub async fn api_post(state: &Api, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/posts/{id}")).await
+    state.source_call("post", json!({ "id": id })).await
 }
 
-/// 吃瓜帖视频：`POST /api/posts/{id}/playback` → `data.videos[].url`（mode=1 为明文 m3u8）。
-///
-/// 帖详情里的 `video_url` / `video_api` 恒为空，视频地址只由这个接口下发；
-/// 不调它的话吃瓜页永远只有图文（issue #11）。无视频时接口返回 status=0
-/// 「视频不存在或不可播放」，经 `edge()` 转换后就是 Err，前端按「无视频」处理。
 pub async fn api_post_playback(state: &Api, id: i64) -> Result<Value, String> {
-    state
-        .post(&format!("/api/posts/{id}/playback"), Some(json!({})))
-        .await
+    state.source_call("postPlayback", json!({ "id": id })).await
 }
 
-/// 吃瓜分类：`/api/site/categories/post` 返回 data.items（name/route）。
 pub async fn api_post_categories(state: &Api) -> Result<Value, String> {
-    state.get("/api/site/categories/post").await
+    state.source_call("postCategories", json!({})).await
 }
 
-/// 按分类取吃瓜帖：`remen-chigua` 最新口径优先同步官网 SSR `/blog/gossip/`，其余走 `/api/posts/category/{route}`。
 pub async fn api_post_category(
     state: &Api,
     route: String,
@@ -195,43 +135,29 @@ pub async fn api_post_category(
     size: u32,
     sort: Option<String>,
 ) -> Result<Value, String> {
-    if route == "remen-chigua" && matches!(sort.as_deref().map(str::trim), Some("latest") | Some("new")) {
-        if let Ok(posts) = crate::channel_page::fetch_gossip_posts(page, size).await {
-            return Ok(posts);
-        }
-    }
-    let encoded: String = url::form_urlencoded::byte_serialize(route.as_bytes()).collect();
-    let q = sort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(String::new, |s| format!("&sort={s}"));
-    state.get(&format!("/api/posts/category/{encoded}?page={page}&size={size}{q}")).await
-}
-
-/// 相关推荐：`/api/videos/{id}/related` 返回 data.items。
-pub async fn api_related(state: &Api, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/videos/{id}/related")).await
-}
-
-/// 关注流：`/api/videos/following`（需登录）。
-pub async fn api_following(
-    state: &Api,
-    page: u32,
-    size: u32,
-) -> Result<Value, String> {
     state
-        .account_request("GET", &format!("/api/videos/following?page={page}&size={size}"), None, None, None)
+        .source_call("postCategory", json!({ "route": route, "page": page, "size": size, "sort": sort }))
         .await
 }
 
-/// 用户主页：`/api/users/{id}`。
+pub async fn api_related(state: &Api, id: i64) -> Result<Value, String> {
+    state.source_call("related", json!({ "id": id })).await
+}
+
+pub async fn api_following(state: &Api, page: u32, size: u32) -> Result<Value, String> {
+    state
+        .account_source_call("following", json!({ "page": page, "size": size }), None, None)
+        .await
+}
+
 pub async fn api_user(state: &Api, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/users/{id}")).await
+    state.source_call("user", json!({ "id": id })).await
 }
 
-/// 用户统计：`/api/users/{id}/stats`。
 pub async fn api_user_stats(state: &Api, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/users/{id}/stats")).await
+    state.source_call("userStats", json!({ "id": id })).await
 }
 
-/// 用户作品：`/api/videos/user/{id}`。
 pub async fn api_user_videos(
     state: &Api,
     id: i64,
@@ -239,6 +165,6 @@ pub async fn api_user_videos(
     size: u32,
 ) -> Result<Value, String> {
     state
-        .get(&format!("/api/videos/user/{id}?page={page}&size={size}"))
+        .source_call("userVideos", json!({ "id": id, "page": page, "size": size }))
         .await
 }

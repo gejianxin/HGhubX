@@ -1,7 +1,7 @@
 import { Button, Image, Surface } from "./ios/controls";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { cover, platform } from "../api/api";
+import { coverCandidates, platform } from "../api/api";
 import { getFullscreenElement, onFullscreenChange } from "../lib/fullscreen";
 export { Sheet, Modal } from "./ios/overlays";
 import { useToasts } from "../model/store";
@@ -13,15 +13,17 @@ import { tr } from "../i18n";
 export function Avatar({ hue = 250, icon, name, size = 40, ring = false, className = "" }: {
   hue?: number; icon?: React.ReactNode; name?: string; size?: number; ring?: boolean; className?: string;
 }) {
+  const safeHue = Number.isFinite(hue) ? hue : 250;
+  const monogram = ((name || "").trim().replace(/^@+/, "")[0] || "H").toUpperCase();
   const inner = (
     <div className="w-full h-full rounded-full flex items-center justify-center overflow-hidden font-semibold"
-      style={{ background: `hsl(${hue} 22% 30%)`, color: `hsl(${hue} 70% 88%)` }}>
-      {icon ?? <span style={{ fontSize: size * 0.42 }} className="leading-none">{(name || "H").replace(/^@/, "")[0].toUpperCase()}</span>}
+      style={{ background: `hsl(${safeHue} 22% 30%)`, color: `hsl(${safeHue} 70% 88%)` }}>
+      {icon ?? <span style={{ fontSize: size * 0.42 }} className="leading-none">{monogram}</span>}
     </div>
   );
   return (
     <div className={`shrink-0 ${className}`} style={{ width: size, height: size }}>
-      {ring ? <div className="w-full h-full rounded-full p-[2px] bg-primary"><div className="w-full h-full rounded-full bg-bg p-[2px]">{inner}</div></div> : inner}
+      {ring ? <div className="w-full h-full rounded-full p-[2px]" style={{ background: "linear-gradient(135deg, var(--p-accent), color-mix(in srgb, var(--p-accent) 36%, var(--ios-edge)))" }}><div className="w-full h-full rounded-full bg-bg p-[2px]">{inner}</div></div> : inner}
     </div>
   );
 }
@@ -150,23 +152,32 @@ export function ToastHost() {
 }
 
 /* ——— 图片（骨架 + 渐显，自动走本地解密协议） ——— */
-export function Img({ src, alt = "", className = "", eager = false, raw = false, loadingIndicator = false }: {
-  src: string; alt?: string; className?: string; eager?: boolean; raw?: boolean; loadingIndicator?: boolean;
+export function Img({ src, fallbacks, alt = "", className = "", eager = false, raw = false, loadingIndicator = false }: {
+  src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; raw?: boolean; loadingIndicator?: boolean;
 }) {
-  const url = raw ? src : cover(src);
-  // 每个地址独立持有状态，避免换图后的 effect 把缓存命中的 onLoad 重置掉。
-  return <ImageLoad key={url} url={url} alt={alt} className={className} eager={eager} raw={raw} loadingIndicator={loadingIndicator} />;
+  const urls = coverCandidates(src, fallbacks, raw);
+  // 每个候选列表独立持有状态，避免换图后的 effect 把缓存命中的 onLoad 重置掉。
+  return <ImageLoad key={urls.join("\n")} urls={urls} alt={alt} className={className} eager={eager} raw={raw} loadingIndicator={loadingIndicator} />;
 }
 
-function ImageLoad({ url, alt, className, eager, raw, loadingIndicator }: {
-  url: string; alt: string; className: string; eager: boolean; raw: boolean; loadingIndicator: boolean;
+function ImageLoad({ urls, alt, className, eager, raw, loadingIndicator }: {
+  urls: string[]; alt: string; className: string; eager: boolean; raw: boolean; loadingIndicator: boolean;
 }) {
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
+  const [index, setIndex] = useState(0);
   const [attempt, setAttempt] = useState(0);
-  /* 封面走本地解密代理，网络抖动会偶发失败：同地址重试两次再落到占位。
+  const url = urls[index] ?? "";
+  const isLast = index >= urls.length - 1;
+  const maxRetries = !raw && isLast ? (urls.length > 1 ? 1 : 2) : 0;
+  /* 封面走本地解密代理，网络抖动会偶发失败：主地址失败时依次切换备选地址，无更多备选后按上限重试再落到占位。
      代理入口只读 `u`，多余查询参数会被忽略，用它做重试的缓存戳。 */
   const retryUrl = !url || raw || attempt === 0 ? url : `${url}${url.includes("?") ? "&" : "?"}r=${attempt}`;
+  const handleError = () => {
+    if (!isLast) { setIndex(index + 1); setAttempt(0); return; }
+    if (attempt < maxRetries) { setAttempt(attempt + 1); return; }
+    setErr(true);
+  };
   return (
     <div className={`ios-image absolute inset-0 overflow-hidden ${className}`} data-ui="image-frame">
       {!ok && !err && <div className="absolute inset-0 shimmer" />}
@@ -174,7 +185,7 @@ function ImageLoad({ url, alt, className, eager, raw, loadingIndicator }: {
       {err && !loadingIndicator && <div className="ios-image-error" role="img" aria-label={alt || tr("封面暂不可用")}>HG</div>}
       {url && <Image src={retryUrl} alt={alt} loading={eager ? "eager" : "lazy"}
         onLoad={() => { setOk(true); setErr(false); }}
-        onError={() => { if (!raw && attempt < 2) setAttempt(attempt + 1); else setErr(true); }}
+        onError={handleError}
         className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />}
     </div>
   );

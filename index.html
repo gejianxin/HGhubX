@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#071218" />
-    <title>HGhubX · 短剧</title>
+    <title>HGhubX</title>
     <script>
       try {
         // 旧主题仅用于首次升级的首帧；React 启动后会迁移并清理旧键。
@@ -14,6 +14,7 @@
         var dark = preference === "dark" || (preference !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
         if (!dark) document.documentElement.classList.add("theme-light");
         document.documentElement.style.colorScheme = dark ? "dark" : "light";
+        if (localStorage.getItem("hghubx_system_font") === "1") document.documentElement.classList.add("use-system-font");
       } catch (e) {}
     </script>
     <script>

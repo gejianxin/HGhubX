@@ -1,6 +1,6 @@
 [package]
 name = "hghubx"
-version = "2.2.10"
+version = "3.3.2"
 description = "HGhubX pure-Rust client"
 authors = ["HGhubX"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -24,23 +24,26 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dom_query = { version = "=0.28.0", default-features = false }
 time = { version = "0.3", features = ["formatting"] }
-# 纯 Rust TLS + 加密：使用 rustls-rustcrypto 与 RustCrypto (p256/hkdf/aes-gcm/sha2) 替代 ring，零 C/C++ 依赖。
+# 纯 Rust TLS + 加密 + JS 沙箱：彻底零 C/C++ 依赖
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls-webpki-roots-no-provider",
+  "http2",
   "system-proxy",
   "socks",
   "gzip",
-  "brotli",
   "json",
-  "charset",
 ] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"
 aes = "0.8"
 aes-gcm = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 hkdf = "0.12"
+hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdh"] }
 sha2 = "0.10"
+boa_engine = "0.22"
+flate2 = "1.1"
 base64 = "0.22"
 percent-encoding = "2"
 once_cell = "1"

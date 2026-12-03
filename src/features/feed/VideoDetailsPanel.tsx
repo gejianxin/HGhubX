@@ -6,11 +6,12 @@ import { Avatar, Img } from "../../shared/ui/ui";
 import { ContentTags } from "../../shared/ui/ContentTags";
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { RowCard } from "../../shared/ui/cards";
+import { useStore } from "../../shared/model/store";
 import "../../styles/video-details.css";
 import { tr } from "../../shared/i18n";
 
 type VideoMeta = {
-  title: string; cover: string; score: number; like: number; collect: number; comment: number;
+  title: string; cover: string; cover_fallbacks?: readonly string[]; score: number; like: number; collect: number; comment: number;
   author: string; authorId: number; tags: readonly string[]; desc: string;
 };
 
@@ -25,6 +26,7 @@ export default function VideoDetailsPanel({ meta, videoId, episodeCount, related
   onBlockTag?: (tag: string) => void;
   onAuthor: () => void; onRelated: (video: VideoCard, visible: VideoCard[]) => void; onClose?: () => void;
 }) {
+  const { capabilities } = useStore();
   return <div className="video-details-panel" data-video-details>
     {onClose && <div className="video-details-heading">
       <h2>{tr("视频详情")}</h2>
@@ -32,7 +34,7 @@ export default function VideoDetailsPanel({ meta, videoId, episodeCount, related
     </div>}
     <div className="video-details-scroll scroll-y">
       <div className="video-details-overview">
-        <Surface className="video-details-cover"><Img src={meta.cover} eager loadingIndicator alt={meta.title} /></Surface>
+        <Surface className="video-details-cover"><Img src={meta.cover} fallbacks={meta.cover_fallbacks} eager loadingIndicator alt={meta.title} /></Surface>
         <div className="video-details-copy">
           <h3>{meta.title}</h3>
           <div className="video-details-stats">
@@ -61,27 +63,39 @@ export default function VideoDetailsPanel({ meta, videoId, episodeCount, related
       )}
 
       <section className="video-details-section" aria-label={tr("标签导航")}>
-        <div className="video-details-section-heading"><h3>{tr("标签 · 点击查看同类{0}", onBlockTag ? tr(" · 长按屏蔽") : "")}</h3></div>
+        <div className="video-details-section-heading">
+          <h3>{tr("标签")}</h3>
+          {meta.tags.length > 0 && <span>{onBlockTag ? tr("点按查看同类 · 长按屏蔽") : tr("点按查看同类")}</span>}
+        </div>
         <ContentTags tags={meta.tags} onOpen={onTag} onBlock={onBlockTag} />
       </section>
 
-      <Surface className="video-details-author">
-        <Button onClick={onAuthor} disabled={meta.authorId <= 0} className="video-details-author-link">
-          <Avatar size={36} name={meta.author} hue={220} />
-          <span className="min-w-0"><span className="block text-[14px] font-semibold truncate">{meta.author}</span><span className="text-[12px] text-mut">{tr("作者主页")}</span></span>
-        </Button>
-        {meta.authorId > 0 && <Button onClick={onFollow} disabled={followPending} aria-busy={followPending} aria-pressed={following}
-          className={`video-details-follow ${following ? "bg-s3 text-mut" : "bg-primary text-on-primary"}`}>
-          {followPending ? tr("处理中…") : following ? tr("已关注") : tr("+ 关注")}
-        </Button>}
-      </Surface>
+      {(meta.author || (capabilities.catalog.authors && meta.authorId > 0)) && (
+        <Surface className="video-details-author">
+          {capabilities.catalog.authors && meta.authorId > 0 ? (
+            <Button onClick={onAuthor} className="video-details-author-link" title={meta.author}>
+              <Avatar size={36} name={meta.author} hue={220} />
+              <span className="flex-1 min-w-0"><span className="block text-[14px] font-semibold truncate">{meta.author}</span><span className="text-[12px] text-mut">{tr("作者主页")}</span></span>
+            </Button>
+          ) : (
+            <div className="video-details-author-link" title={meta.author}>
+              <Avatar size={36} name={meta.author} hue={220} />
+              <span className="flex-1 min-w-0"><span className="block text-[14px] font-semibold leading-snug line-clamp-2 break-words">{meta.author}</span></span>
+            </div>
+          )}
+          {capabilities.catalog.authors && meta.authorId > 0 && <Button onClick={onFollow} disabled={followPending} aria-busy={followPending} aria-pressed={following}
+            className={`video-details-follow ${following ? "bg-s3 text-mut" : "bg-primary text-on-primary"}`}>
+            {followPending ? tr("处理中…") : following ? tr("已关注") : tr("+ 关注")}
+          </Button>}
+        </Surface>
+      )}
 
       <section className="video-details-section">
         <h3 className="video-details-section-heading">{tr("简介")}</h3>
         <p className="video-details-description">{meta.desc || tr("暂无简介")}</p>
       </section>
 
-      {related.length > 0 && <section className="video-details-section">
+      {capabilities.detail.related && related.length > 0 && <section className="video-details-section">
         <h3 className="video-details-section-heading">{tr("相关推荐")}</h3>
         <FilteredContent items={related.slice(0, 12)} scopeKey={videoId}>{visible => <div className="scroll-x flex gap-2.5 snap-x">
           {visible.map(video => <RowCard key={video.id} v={video} onOpen={() => onRelated(video, visible)} />)}

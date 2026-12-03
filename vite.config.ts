@@ -22,18 +22,25 @@ export default defineConfig(({ mode }) => {
   const appVersion = edition === "tv" ? (tvVersion || standardVersion) : standardVersion;
   return {
     resolve: {
-      alias: {
-        "@edition-bootstrap": fileURLToPath(
-          new URL(
-            edition === "tv" ? "./src/tv/bootstrap.tsx" : "./src/main.tsx",
-            import.meta.url,
+      alias: [
+        {
+          find: "@edition-bootstrap",
+          replacement: fileURLToPath(
+            new URL(
+              edition === "tv" ? "./src/tv/bootstrap.tsx" : "./src/main.tsx",
+              import.meta.url,
+            ),
           ),
-        ),
-        "@tauri-apps/api/core": fileURLToPath(new URL("./src/bridge.ts", import.meta.url)),
-        "@tauri-apps/api/event": fileURLToPath(new URL("./src/bridge.ts", import.meta.url)),
-        "@tauri-apps/api/window": fileURLToPath(new URL("./src/bridge.ts", import.meta.url)),
-        "@tauri-apps/plugin-clipboard-manager": fileURLToPath(new URL("./src/bridge.ts", import.meta.url)),
-      },
+        },
+        {
+          find: /^hls\.js$/,
+          replacement: "hls.js/dist/hls.light.mjs",
+        },
+        {
+          find: /^@tauri-apps\/.*$/,
+          replacement: fileURLToPath(new URL("./src/bridge.ts", import.meta.url)),
+        },
+      ],
     },
     // optimize:false 让 Tailwind 不做本地 lightningcss 优化，兼容性变换统一交给 legacyCss。
     plugins: [react(), tailwindcss({ optimize: false }), legacyCss()],
@@ -49,8 +56,8 @@ export default defineConfig(({ mode }) => {
       hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
       watch: { ignored: ["**/src-tauri/**"] },
       proxy: {
-        "/api": "http://127.0.0.1:17650",
-        "/hg": "http://127.0.0.1:17650",
+        "/api": "http://127.0.0.1:17660",
+        "/hg": "http://127.0.0.1:17660",
       },
     },
     envPrefix: ["VITE_", "TAURI_ENV_*"],

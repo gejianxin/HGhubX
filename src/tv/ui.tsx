@@ -1,20 +1,44 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
-import { cover } from "../shared/api/api";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { coverCandidates } from "../shared/api/api";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import { contentKey, type TvContent } from "./model";
 import { focusElement, focusables, useRemoteScope } from "./remote";
+
+function TvCoverImageLoad({ urls, alt, loading, fallback }: {
+  urls: string[]; alt: string; loading?: "lazy" | "eager"; fallback?: ReactNode;
+}) {
+  const [index, setIndex] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const url = urls[index] ?? "";
+  if (!url || failed) return <>{fallback ?? null}</>;
+  return (
+    <img src={url} alt={alt} loading={loading} onError={() => {
+      if (index < urls.length - 1) setIndex(index + 1);
+      else setFailed(true);
+    }} />
+  );
+}
+
+/** 渲染 TV 端封面，主地址加载失败时按顺序尝试源声明的备选封面。 */
+export function TvCoverImg({ src, fallbacks, alt = "", loading, fallback }: {
+  src: string; fallbacks?: readonly string[]; alt?: string; loading?: "lazy" | "eager"; fallback?: ReactNode;
+}) {
+  const urls = coverCandidates(src, fallbacks);
+  if (!urls.length) return <>{fallback ?? null}</>;
+  return <TvCoverImageLoad key={urls.join("\n")} urls={urls} alt={alt} loading={loading} fallback={fallback} />;
+}
 
 export function TvCard({ content, onOpen, placeholder = false }: { content: TvContent; onOpen: (content: TvContent) => void; placeholder?: boolean }) {
   const { blockReason } = useContentPreferences();
   const blocked = blockReason(content.tags);
   if (blocked && !placeholder) return null;
   return <button className={`tv-card ${content.kind === "post" ? "tv-card-wide" : ""}`} data-tv-focus={contentKey(content)} onClick={() => onOpen(content)} aria-label={blocked ? "已屏蔽的内容" : content.title}>
-    <div className="tv-card-art">{blocked ? <span className="tv-neutral">已屏蔽</span> : content.cover ? <img src={cover(content.cover)} alt="" loading="lazy" /> : <span className="tv-neutral">HGhubX</span>}
+    <div className="tv-card-art">{blocked ? <span className="tv-neutral">已屏蔽</span> : <TvCoverImg src={content.cover} fallbacks={content.coverFallbacks} loading="lazy" fallback={<span className="tv-neutral">暂无封面</span>} />}
       {!blocked && !!content.score && <span className="tv-score">{content.score.toFixed(1)}</span>}</div>
-    <strong>{blocked ? "已屏蔽的内容" : content.title}</strong><small>{blocked ? "记录已保留" : content.kind === "post" ? "吃瓜视频" : content.episodeCount ? `${content.episodeCount} 集` : "查看详情"}</small>
+    <strong>{blocked ? "已屏蔽的内容" : content.title}</strong><small>{blocked ? "记录已保留" : content.kind === "post" ? "帖子" : content.episodeCount ? `${content.episodeCount} 集` : "查看详情"}</small>
   </button>;
 }
-export function TvModal({ id, title, onClose, children }: { id: string; title: string; onClose: () => void; children: ReactNode }) {
+export function TvModal({ id, title, onClose, hideClose = false, compact = false, children }: { id: string; title: string; onClose: () => void; hideClose?: boolean; compact?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const trigger = document.activeElement as HTMLElement;
@@ -26,8 +50,8 @@ export function TvModal({ id, title, onClose, children }: { id: string; title: s
     return () => { requestAnimationFrame(() => { if (trigger?.isConnected) focusElement(trigger); }); };
   }, []);
   useRemoteScope({ id, priority: 100, onKey: key => { if (key === "back") { onClose(); return true; } } });
-  return <div className="tv-modal-backdrop"><div ref={ref} data-tv-modal={id} className="tv-modal" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`}>
-    <header data-tv-region={`${id}-header`}><h2 id={`${id}-title`}>{title}</h2><button data-tv-focus={`${id}-close`} onClick={onClose}>关闭</button></header>{children}
+  return <div className="tv-modal-backdrop"><div ref={ref} data-tv-modal={id} className={compact ? "tv-modal tv-modal-compact" : "tv-modal"} role="dialog" aria-modal="true" aria-labelledby={`${id}-title`}>
+    <header data-tv-region={`${id}-header`}><h2 id={`${id}-title`}>{title}</h2>{!hideClose && <button data-tv-focus={`${id}-close`} onClick={onClose}>关闭</button>}</header>{children}
   </div></div>;
 }
 export function TvStatus({ busy, error, onRetry, empty }: { busy?: boolean; error?: string; onRetry?: () => void; empty?: string }) {

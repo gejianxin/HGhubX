@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Button } from "../../shared/ui/ios/controls";
 import { useStore, type Tab } from "../../shared/model/store";
 import { APP_VERSION } from "../../shared/api/api";
 import { Avatar } from "../../shared/ui/ui";
+import AppUpdateDot from "../../shared/ui/AppUpdateDot";
 import DownloadSheet from "../../shared/ui/DownloadSheet";
 import { useDownloads } from "../../downloads";
 import {
@@ -12,7 +13,7 @@ import {
 import { tr } from "../../shared/i18n";
 
 export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
-  const { theme, setTheme, setTab, theater, setTheater } = useStore();
+  const { theme, setTheme, setTab, platform, theater, setTheater, capabilities } = useStore();
   const [downloadOpen, setDownloadOpen] = useState(false);
 
   return (
@@ -33,9 +34,11 @@ export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; o
       <Button className="win-caption-tool" aria-label={tr("切换外观")} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
         {theme === "dark" ? <ISun size={17} strokeWidth={1.7} /> : <IMoon size={17} strokeWidth={1.7} />}
       </Button>
-      <Button className="win-caption-tool" aria-label={tr("搜索")} onClick={() => setTab("search")}>
-        <ISearch size={17} strokeWidth={1.7} />
-      </Button>
+      {capabilities.search && theater && (
+        <Button className="win-caption-tool" aria-label={tr("搜索")} onClick={() => setTab("search")}>
+          <ISearch size={17} strokeWidth={1.7} />
+        </Button>
+      )}
     </header>
     <DownloadSheet open={downloadOpen} onClose={() => setDownloadOpen(false)} />
     </>
@@ -43,7 +46,8 @@ export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; o
 }
 
 export function DesktopRail({ collapsed }: { collapsed: boolean }) {
-  const { tab, setTab, user, setLoginOpen, openRootPage, platform, stack } = useStore();
+  const updateDescription = useId();
+  const { tab, setTab, user, setLoginOpen, openRootPage, platform, stack, capabilities, activeSource } = useStore();
   const [downloadOpen, setDownloadOpen] = useState(false);
   const { tasks: downloadTasks } = useDownloads();
   const activeDownloads = downloadTasks.filter((t) => t.status === "queued" || t.status === "downloading").length;
@@ -52,52 +56,68 @@ export function DesktopRail({ collapsed }: { collapsed: boolean }) {
   const railPage: "ranks" | "settings" | null =
     root?.kind === "settings" ? "settings" : root?.kind === "ranks" ? "ranks" : null;
   const onTab = (key: Tab | "search") => !stack.length && tab === key;
+  const onOriginTab = (key: Tab | "search") => stack.length > 0 && railPage === null && tab === key;
+  const canCategory = capabilities.catalog.categories || capabilities.catalog.tags || capabilities.catalog.rankings || capabilities.catalog.authors || capabilities.posts || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
   const items: { key: Tab; label: string; Icon: typeof IHome; Filled: typeof IHomeF }[] = [
-    { key: "home", label: tr("首页"), Icon: IHome, Filled: IHomeF },
-    { key: "category", label: tr("分类"), Icon: IGrid, Filled: IGridF },
+    ...(capabilities.home ? [{ key: "home" as const, label: tr("首页"), Icon: IHome, Filled: IHomeF }] : []),
+    ...(canCategory ? [{ key: "category" as const, label: tr("分类"), Icon: IGrid, Filled: IGridF }] : []),
     { key: "profile", label: tr("我的"), Icon: IUser, Filled: IUserF },
   ];
   return (
     <>
     <nav className={`win-sidebar ${collapsed ? "is-compact" : ""}`} aria-label={tr("主导航")}>
       <div className="win-sidebar-inner">
-        <Button className={`win-search-launch ${onTab("search") ? "is-selected" : ""}`}
-          onClick={() => setTab("search")} aria-label={tr("搜索")}>
-          <span className="win-nav-symbol"><ISearch size={19} strokeWidth={1.7} /></span>
-          <span className="win-nav-copy">{tr("搜索")}</span>
-          <kbd className="win-nav-key">/</kbd>
-        </Button>
-        <div className="win-nav-items">
-          {items.map(({ key, label, Icon, Filled }) => (
-            <Button key={key} aria-label={label} aria-current={onTab(key) ? "page" : undefined}
-              className={`win-nav-item ${onTab(key) ? "is-selected" : ""}`}
-              onClick={() => setTab(key)}>
-              <span className="win-nav-symbol">{onTab(key) ? <Filled size={21} /> : <Icon size={21} strokeWidth={1.7} />}</span>
-              <span className="win-nav-copy">{label}</span>
-            </Button>
-          ))}
-          <Button aria-label={tr("排行榜")} className={`win-nav-item ${railPage === "ranks" ? "is-selected" : ""}`}
-            aria-current={railPage === "ranks" ? "page" : undefined}
-            onClick={() => { if (railPage !== "ranks" || stack.length > 1) openRootPage({ kind: "ranks" }); }}>
-            <span className="win-nav-symbol"><ITrophy size={21} strokeWidth={1.7} /></span>
-            <span className="win-nav-copy">{tr("排行榜")}</span>
+        {capabilities.search && (
+          <Button className={`win-search-launch ${onTab("search") ? "is-selected" : onOriginTab("search") ? "is-ancestor" : ""}`}
+            onClick={() => setTab("search")} aria-label={tr("搜索")}>
+            <span className="win-nav-symbol"><ISearch size={18} strokeWidth={1.7} /></span>
+            <span className="win-nav-copy">{tr("搜索")}</span>
+            <kbd className="win-nav-key">/</kbd>
           </Button>
+        )}
+        <div className="win-nav-items">
+          {items.map(({ key, label, Icon, Filled }) => {
+            const selected = onTab(key);
+            const ancestor = onOriginTab(key);
+            return (
+              <Button key={key} aria-label={label} aria-current={selected ? "page" : undefined}
+                className={`win-nav-item ${selected ? "is-selected" : ancestor ? "is-ancestor" : ""}`}
+                onClick={() => {
+                  if (selected && key === "home") {
+                    window.dispatchEvent(new Event("hg:home-refresh"));
+                    return;
+                  }
+                  setTab(key);
+                }}>
+                <span className="win-nav-symbol">{selected || ancestor ? <Filled size={20} /> : <Icon size={20} strokeWidth={1.7} />}</span>
+                <span className="win-nav-copy">{label}</span>
+              </Button>
+            );
+          })}
+          {capabilities.catalog.rankings && (
+            <Button aria-label={tr("排行榜")} className={`win-nav-item ${railPage === "ranks" ? "is-selected" : ""}`}
+              aria-current={railPage === "ranks" ? "page" : undefined}
+              onClick={() => { if (railPage !== "ranks" || stack.length > 1) openRootPage({ kind: "ranks" }); }}>
+              <span className="win-nav-symbol"><ITrophy size={21} strokeWidth={1.7} /></span>
+              <span className="win-nav-copy">{tr("排行榜")}</span>
+            </Button>
+          )}
           <Button aria-label={tr("下载管理")} className="win-nav-item" onClick={() => setDownloadOpen(true)}>
             <span className="win-nav-symbol"><IDownload size={20} strokeWidth={1.7} /></span>
             <span className="win-nav-copy">{activeDownloads > 0 ? `${tr("下载")} (${activeDownloads})` : tr("下载")}</span>
           </Button>
-          <Button aria-label={tr("设置")} className={`win-nav-item ${railPage === "settings" ? "is-selected" : ""}`}
+          <Button aria-label={tr("设置")} aria-describedby={updateDescription} className={`win-nav-item ${railPage === "settings" ? "is-selected" : ""}`}
             aria-current={railPage === "settings" ? "page" : undefined}
             onClick={() => { if (railPage !== "settings" || stack.length > 1) openRootPage({ kind: "settings" }); }}>
-            <span className="win-nav-symbol"><ISettings size={21} strokeWidth={1.7} /></span>
+            <span className="win-nav-symbol relative"><ISettings size={21} strokeWidth={1.7} /><AppUpdateDot descriptionId={updateDescription} /></span>
             <span className="win-nav-copy">{tr("设置")}</span>
           </Button>
         </div>
         <div className="win-sidebar-bottom">
-          <Button aria-label={tr("账号与个人中心")} className="win-account" onClick={() => { setTab("profile"); if (!user) setLoginOpen(true); }}>
+          <Button aria-label={capabilities.account ? tr("账号与个人中心") : tr("本机片库")} className="win-account" onClick={() => { setTab("profile"); if (capabilities.account && !user) setLoginOpen(true); }}>
             <Avatar size={34} hue={220} name={user?.nickname} icon={user ? undefined : <IUser size={17} />} />
             <span className="win-account-copy">
-              <strong>{user?.nickname || tr("登录 HGhubX")}</strong>
+              <strong>{capabilities.account ? (user?.nickname || tr("登录 HGhubX")) : tr("本机片库")}</strong>
             </span>
           </Button>
           <span className="win-sidebar-version">HGhubX for {platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"} {APP_VERSION}</span>

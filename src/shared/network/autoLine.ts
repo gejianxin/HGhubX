@@ -87,6 +87,9 @@ export async function pickLine(reason: string, force = false): Promise<boolean> 
       const candidates = result.pick.candidates
         .map((candidate) => `${candidate.tier}:${candidate.ok ? "ok" : candidate.reachable ? "reachable" : "down"}/${candidate.ms}ms`)
         .join(",");
+      if (result.pick.reason === "no-source") {
+        return false;
+      }
       if (result.pick.reason === "all-down") {
         down = true;
         logLine(`[line] auto(${reason}) all-down, keep ${hostOf(result.base)} | ${candidates}`);
@@ -151,10 +154,14 @@ async function check(reason: string): Promise<void> {
       schedule(HEALTH_STEPS[step]);
       return;
     }
+    if (!health.base) {
+      return;
+    }
     if (health.ok) {
       downStreak = 0;
       step = Math.min(step + 1, HEALTH_STEPS.length - 1);
-      if (hostOf(health.base) !== "huangguoai.com") await tryMain(reason);
+      const ls = await api.lineState().catch(() => null);
+      if (ls?.default && health.base && hostOf(health.base) !== hostOf(ls.default)) await tryMain(reason);
       schedule(HEALTH_STEPS[step]);
       return;
     }
@@ -209,6 +216,14 @@ function attach() {
     step = 0;
     lastPickAt = null;
     schedule(RECHECK_MS);
+  });
+  window.addEventListener("hg:source-changed", () => {
+    if (!autoLineEnabled()) return;
+    failStreak = 0;
+    downStreak = 0;
+    step = 0;
+    lastPickAt = null;
+    void pickLine("source-changed", true);
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") stopTimer();

@@ -53,7 +53,7 @@ let state: TvUpdaterSnapshot = {
   error: "",
 };
 
-let bootChecked = false;
+let pendingCheck: Promise<boolean> | null = null;
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => {
   listeners.add(fn);
@@ -83,14 +83,14 @@ export function summarizeReleaseNotes(notes?: string): string[] {
 
 const snap = () => state;
 
-export async function checkTvUpdate(manual = true): Promise<void> {
-  if (snap().status === "checking" || snap().status === "downloading") return;
-  if (manual) {
+export function checkTvUpdate(manual = true): Promise<boolean> {
+  if (snap().status === "downloading") return Promise.resolve(false);
+  if (manual && snap().status !== "checking") {
     emit({ status: "checking", error: "", installerMessage: "" });
   }
-  try {
-    const info = await api.checkUpdate({ edition: "tv", currentVersion: APP_VERSION });
-    if (snap().status === "downloading") return;
+  if (pendingCheck) return pendingCheck;
+  pendingCheck = api.checkUpdate({ edition: "tv", currentVersion: APP_VERSION }).then(info => {
+    if (snap().status === "downloading") return false;
     const keepDownloaded =
       Boolean(info.has_update && info.asset?.url && snap().downloadedUrl === info.asset.url) &&
       window.HGhubXTvInstaller?.hasCachedUpdate?.() !== false;
@@ -99,27 +99,22 @@ export async function checkTvUpdate(manual = true): Promise<void> {
       status: keepDownloaded ? "downloaded" : info.has_update ? "available" : "up-to-date",
       error: "",
     });
-  } catch (e) {
-    if (!manual || snap().status === "downloading") return;
-    const msg = e instanceof Error ? e.message : String(e);
-    emit({
-      status: snap().info?.has_update ? "available" : "error",
-      error: msg,
-    });
-  }
-}
-
-export function bootCheckTvUpdate(): void {
-  if (bootChecked) return;
-  bootChecked = true;
-  void checkTvUpdate(false);
+    return true;
+  }).catch((e: unknown) => {
+    if (snap().status === "checking") {
+      const msg = e instanceof Error ? e.message : String(e);
+      emit({ status: snap().info?.has_update ? "available" : "error", error: msg });
+    }
+    return false;
+  }).finally(() => { pendingCheck = null; });
+  return pendingCheck;
 }
 
 export function installCachedTvUpdate(): string {
   const bridge = window.HGhubXTvInstaller;
   if (!bridge) {
     emit({
-      installerMessage: "更新包已下载并通过 SHA-256 校验（当前非 Android TV 原生宿主，请在电视设备上完成安装）。",
+      installerMessage: "更新包已就绪，请在电视上完成安装。",
       error: "",
     });
     return "unsupported";
@@ -133,7 +128,7 @@ export function installCachedTvUpdate(): string {
   if (outcome === "launched") {
     emit({
       status: "downloaded",
-      installerMessage: `已通过完整性校验（下载源：${state.downloadedSource || "GitHub"}），系统安装界面已拉起，请按遥控器确认覆盖安装。`,
+      installerMessage: "已打开系统安装界面，请按遥控器确认安装。",
       error: "",
     });
   } else if (outcome === "permission_requested") {

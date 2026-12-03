@@ -16,10 +16,9 @@ import { registerOverlayBack } from "../../shared/lib/back";
 import { tr } from "../../shared/i18n";
 
 /** 栏目内搜索保持自身范围；与全局搜索共用请求、缓存和失败恢复逻辑。 */
-export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpenVideo, onOpenPost, onClose, wide }: {
+export function InplaceSearch({ kind, postLabel = tr("帖子"), onOpenVideo, onOpenPost, onClose, wide }: {
   kind: "video" | "post";
   postLabel?: string;
-  scope?: "original";
   onOpenVideo?: (v: VideoCard, list: VideoCard[], keyword: string) => void;
   onOpenPost?: (p: Post) => void;
   onClose: () => void;
@@ -34,7 +33,7 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
   const sentinelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
-  const results = useSearchResults(scope);
+  const results = useSearchResults();
   const { result, request, loading, error } = results;
   useAutoLoadMore({
     scrollRef,
@@ -47,14 +46,13 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
   const items = result?.kind === "video" ? result.items as VideoCard[] : [];
   const posts = result?.kind === "post" ? result.items as Post[] : [];
   const count = result?.items.length ?? 0;
-  const videoLabel = scope === "original" ? tr("原创") : tr("短剧");
-  const label = kind === "post" ? postLabel : videoLabel;
+  const label = kind === "post" ? postLabel : tr("视频");
   useDialogFocusTrap(true, rootRef, onClose);
   const submit = (keyword: string) => {
     const trimmed = keyword.trim();
     if (!trimmed) return;
     setQ(trimmed); setSubmitted(trimmed);
-    if (!scope) addSearch(trimmed);
+    addSearch(trimmed);
     results.search(trimmed, kind);
   };
 
@@ -65,6 +63,9 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
     if (!root || root.closest("[inert]")) return false;
     closeRef.current();
     return true;
+  }, () => {
+    const root = rootRef.current;
+    return !!root && !root.closest("[inert]");
   }), []);
 
   return (
@@ -74,7 +75,7 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
       <div className="ios-subpage-header shrink-0" style={{ paddingTop: "var(--sat, 0px)" }}>
         <div className="ios-subpage-bar">
           <Button onClick={onClose} className="ios-nav-btn" aria-label={tr("退出搜索")}><IBack size={20} /></Button>
-          <Form className="flex-1 min-w-0 flex items-center gap-2 h-11 rounded-(--r-ctl) bg-s3 px-3.5 focus-within:bg-s4 transition-colors"
+          <Form className="ios-search-form flex-1 min-w-0 flex items-center gap-2"
             onSubmit={(e) => { e.preventDefault(); submit(q); }}>
             <ISearch size={17} className="text-mut shrink-0" />
             <Input ref={inputRef} data-autofocus aria-label={tr("{0}搜索关键词", label)} value={q}
@@ -92,7 +93,7 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
 
       <div ref={scrollRef} className="flex-1 scroll-y pt-3.5 pb-8">
         {!submitted ? (
-          !scope && searchHist.length > 0 ? (
+          searchHist.length > 0 ? (
             <div className="mt-1 a-rise">
               <SearchHistory items={searchHist} onPick={submit} onRemove={removeSearch} onClear={clearSearchHist} />
             </div>
@@ -109,12 +110,12 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
           <section aria-label={tr("栏目搜索结果")} aria-busy={loading}>
             {result && count > 0 ? <>
               {kind === "post" ? (
-                <FilteredContent items={posts} scopeKey={JSON.stringify([submitted, kind, scope, result.keyword, result.kind])}>{visible => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
+                <FilteredContent items={posts} scopeKey={JSON.stringify([submitted, kind, result.keyword, result.kind])}>{visible => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
                   {visible.map((post) => (
-                    <MediaCard key={post.id} title={post.title} cover={post.cover} subtitle={tr("{0} 次浏览", fmt(post.hot))} onOpen={() => onOpenPost?.(post)} />
+                    <MediaCard key={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} subtitle={tr("{0} 次浏览", fmt(post.hot))} onOpen={() => onOpenPost?.(post)} />
                   ))}
                 </div>}</FilteredContent>
-              ) : <Masonry videos={items} scopeKey={JSON.stringify([submitted, kind, scope, result.keyword, result.kind])} wide={wide} onOpen={(v, visible) => onOpenVideo?.(v, visible, result.keyword)} />}
+              ) : <Masonry videos={items} scopeKey={JSON.stringify([submitted, kind, result.keyword, result.kind])} wide={wide} onOpen={(v, visible) => onOpenVideo?.(v, visible, result.keyword)} />}
             </> : loading ? <div className="flex justify-center py-12"><Loader label={tr("正在搜索")} className="w-8 h-8 spinner" /></div>
               : !error && <Empty icon={<ISearch size={26} />}
                 title={result && result.page < result.pages ? tr("已加载页面没有匹配内容") : tr("没有找到相关内容")}
@@ -123,7 +124,7 @@ export function InplaceSearch({ kind, postLabel = tr("吃瓜帖"), scope, onOpen
             {result && <div className="flex justify-center py-4">
               {loading && count > 0 ? <Loader label={tr("搜索结果更新中")} className="w-6 h-6 spinner" />
                 : !loading && !error && result.keyword === submitted && (result.page < result.pages
-                  ? (results.autoLoadPaused && <Button onClick={() => results.loadMore(true)} className="px-5 h-9 rounded-(--r-ctl) bg-s3 text-[13px] text-on/85 pressable">{tr("加载更多")}</Button>)
+                  ? (results.autoLoadPaused && <Button variant="secondary" onClick={() => results.loadMore(true)} className="text-[13px]">{tr("加载更多")}</Button>)
                   : count > 0 && <span className="text-[12px] text-dim">{tr("— 已经到底啦 —")}</span>)}
             </div>}
           </section>

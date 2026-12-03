@@ -1,23 +1,23 @@
 mod api;
 mod app_context;
 mod apple_proxy;
+mod authors;
 mod cache;
-mod channel_page;
 mod download;
-mod edge_crypto;
 mod env;
 mod lines;
 mod logging;
 mod media;
 mod media_dns;
+mod media_prefetch;
+mod media_stats;
 mod net;
 mod net_diag;
 mod network_policy;
 mod playback_log;
 mod proxy;
-mod publish_parser;
-mod search_hot;
 mod session;
+mod source;
 mod updater;
 
 use api::Api;
@@ -77,10 +77,22 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
     match cmd {
         "app_boot" => api::platform::app_boot(api).await,
         "media_http_origin" => Err("纯 Rust HTTP 模式下媒体已同源代理".into()),
+        "media_rx_bytes" => Ok(json!(media_stats::media_rx_bytes())),
         "playback_log_status" => to_json(playback_log::playback_log_status()),
         "playback_log_set" => to_json(playback_log::playback_log_set(arg(&body, "enabled", "enabled")?)),
         "playback_log_write" => to_json(playback_log::playback_log_write(arg(&body, "entries", "entries")?)),
         "playback_log_read" => to_json(playback_log::playback_log_read()),
+        "playback_log_export_full" => to_json(
+            playback_log::playback_log_export_full(
+                &ctx,
+                opt_arg(&body, "reveal", "reveal")?,
+                opt_arg(&body, "title", "title")?,
+            )
+            .await,
+        ),
+        "playback_log_reveal_export" => {
+            to_json(playback_log::playback_log_reveal_export(opt_arg(&body, "title", "title")?).await)
+        }
         "security_set" => to_json(api::platform::security_set(arg(&body, "strict", "strict")?).await),
         "debug_log" => to_json(api::platform::debug_log(&ctx, arg(&body, "msg", "msg")?).await),
         "net_diag" => api::platform::net_diag().await,
@@ -117,8 +129,26 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             api::update::cancel_tv_update();
             Ok(Value::Null)
         }
+        "download_android_update" => {
+            updater::download_android_update(arg(&body, "expectedTag", "expected_tag")?).await
+        }
+        "cancel_android_update" => {
+            updater::cancel_android_update();
+            Ok(Value::Null)
+        }
+        "desktop_update_capability" => Ok(updater::desktop_update_capability().await.unwrap_or(Value::Null)),
+        "reserve_desktop_update" => updater::reserve_desktop_update(),
+        "install_desktop_update" => {
+            updater::install_desktop_update(
+                arg(&body, "expectedTag", "expected_tag")?,
+                arg(&body, "attemptId", "attempt_id")?,
+            )
+            .await
+        }
+        "cancel_desktop_update" => Ok(json!(updater::cancel_desktop_update(arg(&body, "attemptId", "attempt_id")?))),
         "open_url" => to_json(api::update::open_url(arg(&body, "url", "url")?).await),
         "set_orientation" => to_json(api::platform::set_orientation(arg(&body, "landscape", "landscape")?).await),
+        "sync_ios_layout" => Ok(Value::Null),
         "set_text_interaction" => to_json(api::platform::set_text_interaction(arg(&body, "enabled", "enabled")?)),
         "api_login" => {
             api::account::api_login(
@@ -251,7 +281,11 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await
         }
         "api_search_hot" => api::feed::api_search_hot(api).await,
-        "cache_clear" => to_json(api::platform::cache_clear().await),
+        "cache_stats" => to_json(api::platform::cache_stats(&ctx).await),
+        "cache_clear" => to_json(api::platform::cache_clear(&ctx).await),
+        "cache_set_limit" => to_json(
+            api::platform::cache_set_limit(&ctx, arg(&body, "limitMb", "limit_mb")?).await,
+        ),
         "api_posts" => {
             api::feed::api_posts(
                 api,
@@ -316,6 +350,14 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             )
             .await
         }
+        "api_popular_authors" => {
+            authors::api_popular_authors(
+                api,
+                arg(&body, "page", "page")?,
+                arg(&body, "size", "size")?,
+            )
+            .await
+        }
         "api_video" => api::video::api_video(api, arg(&body, "id", "id")?).await,
         "api_play" => api::video::api_play(api, arg(&body, "id", "id")?, arg(&body, "ep", "ep")?).await,
         "api_comments" => {
@@ -369,6 +411,111 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             )
             .await
         }
+        "source_state" => to_json(source::commands::source_state().await),
+        "source_import" => to_json(
+            source::commands::source_import(
+                arg(&body, "input", "input")?,
+                opt_arg(&body, "activate", "activate")?,
+            )
+            .await,
+        ),
+        "source_resolve_import" => to_json(
+            source::commands::source_resolve_import(
+                arg(&body, "input", "input")?,
+                opt_arg(&body, "activate", "activate")?,
+            )
+            .await,
+        ),
+        "source_import_subscription" => to_json(
+            source::commands::source_import_subscription(
+                arg(&body, "items", "items")?,
+                opt_arg(&body, "activateFirst", "activate_first")?,
+            )
+            .await,
+        ),
+        "source_probe_subscription" => to_json(
+            source::commands::source_probe_subscription(arg(&body, "items", "items")?).await,
+        ),
+        "source_activate" => to_json(
+            source::commands::source_activate(opt_arg(&body, "id", "id")?).await,
+        ),
+        "source_rollback" => to_json(
+            source::commands::source_rollback(arg(&body, "id", "id")?).await,
+        ),
+        "source_remove" => to_json(
+            source::commands::source_remove(arg(&body, "id", "id")?).await,
+        ),
+        "source_remove_many" => to_json(
+            source::commands::source_remove_many(arg(&body, "ids", "ids")?).await,
+        ),
+        "source_set_allow_untrusted" => to_json(
+            source::commands::source_set_allow_untrusted(arg(&body, "allow", "allow")?).await,
+        ),
+        "source_export_share_code" => to_json(
+            source::commands::source_export_share_code(arg(&body, "id", "id")?).await,
+        ),
+        "source_check_update" => to_json(
+            source::commands::source_check_update(arg(&body, "id", "id")?).await,
+        ),
+        "source_test" => to_json(
+            source::commands::source_test(
+                arg(&body, "id", "id")?,
+                opt_arg(&body, "query", "query")?,
+            )
+            .await,
+        ),
+        "source_take_deep_link" => Ok(json!(source::commands::source_take_deep_link())),
+        "source_lan_push_start" => to_json(source::lan_push::source_lan_push_start(ctx).await),
+        "source_lan_push_stop" => to_json(source::lan_push::source_lan_push_stop()),
+        "source_lan_push_status" => to_json(source::lan_push::source_lan_push_status()),
+        "source_lan_push_to_tv" => to_json(
+            source::lan_push::source_lan_push_to_tv(
+                arg(&body, "targetUrl", "target_url")?,
+                arg(&body, "sourceId", "source_id")?,
+                opt_arg(&body, "pin", "pin")?,
+            )
+            .await,
+        ),
+        "tv_peer_start" => to_json(
+            source::lan_push::tv_peer_start(ctx, opt_arg(&body, "deviceName", "device_name")?)
+                .await,
+        ),
+        "tv_peer_update_snapshot" => to_json(source::lan_push::tv_peer_update_snapshot(
+            arg(&body, "snapshot", "snapshot")?,
+        )),
+        "tv_peer_discover" => to_json(source::lan_push::tv_peer_discover().await),
+        "tv_peer_list" => Ok(json!(source::lan_push::tv_peer_list())),
+        "tv_peer_remove" => to_json(source::lan_push::tv_peer_remove(arg(&body, "pairId", "pair_id")?)),
+        "tv_peer_pair_qr" => to_json(
+            source::lan_push::tv_peer_pair_qr(
+                arg(&body, "targetUrl", "target_url")?,
+                arg(&body, "phoneName", "phone_name")?,
+                arg(&body, "includeSource", "include_source")?,
+                opt_arg(&body, "sync", "sync")?,
+            )
+            .await,
+        ),
+        "tv_peer_pair_code" => to_json(
+            source::lan_push::tv_peer_pair_code(
+                arg(&body, "ip", "ip")?,
+                arg(&body, "port", "port")?,
+                arg(&body, "code", "code")?,
+                arg(&body, "phoneName", "phone_name")?,
+                arg(&body, "includeSource", "include_source")?,
+                opt_arg(&body, "sync", "sync")?,
+            )
+            .await,
+        ),
+        "tv_peer_sync" => to_json(
+            source::lan_push::tv_peer_sync(
+                arg(&body, "pairId", "pair_id")?,
+                opt_arg(&body, "ipOverride", "ip_override")?,
+                opt_arg(&body, "portOverride", "port_override")?,
+                arg(&body, "includeSource", "include_source")?,
+                opt_arg(&body, "sync", "sync")?,
+            )
+            .await,
+        ),
         "download_start" => to_json(
             download::download_start(
                 ctx,
@@ -535,7 +682,9 @@ pub fn run() {
         let data_dir = default_data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         net::bind_base(&data_dir);
+        cache::bind(&data_dir);
         playback_log::bind(&data_dir);
+        source::bind(&data_dir);
 
         let api = Arc::new(Api::new());
         api.session.bind(data_dir.clone());

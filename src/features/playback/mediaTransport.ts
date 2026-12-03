@@ -1,4 +1,6 @@
-import { LOCAL, playlist } from "../../shared/api/api";
+import { invoke } from "@tauri-apps/api/core";
+import { LOCAL, platform, playlist } from "../../shared/api/api";
+import { tr } from "../../shared/i18n";
 
 type PlaybackSource = { engine: "hls.js" | "native"; url: string; route: string };
 
@@ -7,13 +9,11 @@ export function playbackSource(src: string, hlsSupported: boolean): PlaybackSour
   let route = "";
   let direct = false;
   try {
-    const source = new URL(src);
-    if (source.href.startsWith(`${LOCAL}/`)) {
-      const sub = source.pathname.replace(/^\/hg/, "");
-      if (sub === "/hls" || sub === "/seg") {
-        route = `${sub}${source.search}${source.hash}`;
-        direct = sub === "/seg";
-      }
+    const source = new URL(src, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+    const sub = source.pathname.startsWith(`${LOCAL}/`) ? source.pathname.slice(LOCAL.length) : source.pathname;
+    if ((source.pathname.startsWith(`${LOCAL}/`) || source.href.startsWith(`${LOCAL}/`)) && (sub === "/hls" || sub === "/seg")) {
+      route = `${sub}${source.search}${source.hash}`;
+      direct = sub === "/seg";
     }
   } catch { /* An unwrapped source is passed intact to the playlist route. */ }
   const url = route ? `${LOCAL}${route}` : playlist(src);
@@ -21,6 +21,7 @@ export function playbackSource(src: string, hlsSupported: boolean): PlaybackSour
   return { engine: hlsSupported && !direct ? "hls.js" : "native", url, route };
 }
 
+/** Native AVFoundation cannot fetch WKURLSchemeHandler's hg:// resources. */
 export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSource, callbacks: {
   isCurrent: () => boolean;
   onReady: () => void;
@@ -34,10 +35,25 @@ export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSour
     video.load();
   };
   clear();
-  if (current()) {
-    video.src = source.url;
+  const attach = (url: string) => {
+    if (!current()) return;
+    video.src = url;
     callbacks.onReady();
-  }
+  };
+  if (platform === "ios") {
+    // Ask only when native playback needs it. Each attempt can retry a failed server start.
+    void invoke<string>("media_http_origin").then(origin => {
+      if (!current()) return;
+      const parsed = new URL(origin);
+      if (!parsed.port || !parsed.href.startsWith(`http://127.0.0.1:${parsed.port}/`)
+        || parsed.pathname === "/" || parsed.search || parsed.hash) {
+        throw new Error("Invalid local media origin");
+      }
+      attach(`${origin.replace(/\/$/, "")}${source.route}`);
+    }).catch(() => {
+      if (current()) callbacks.onError(tr("本地媒体服务启动失败，请切换视频或重试"));
+    });
+  } else attach(source.url);
   return () => {
     disposed = true;
     clear();
