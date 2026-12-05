@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_LIMIT_MB: u64 = 128;
 const MIN_FINITE_LIMIT_MB: u64 = 32;
@@ -128,66 +128,134 @@ fn persist_limit_mb(limit_mb: u64) -> Result<(), String> {
     })
 }
 
-pub fn set_limit_mb(cache_dir: &Path, limit_mb: u64) -> Result<CacheStatsReport, String> {
+pub fn set_limit_mb(app: &crate::app_context::AppContext, limit_mb: u64) -> Result<CacheStatsReport, String> {
     let valid = normalize_limit_mb(limit_mb)
         .ok_or_else(|| "缓存上限须为 0（无上限）或 32–65536 MB".to_string())?;
     persist_limit_mb(valid)?;
     CACHE_LIMIT_MB.store(valid, Ordering::Release);
     crate::media::apply_cache_limits(&bucket_limits(valid));
-    Ok(cache_stats(cache_dir))
+    Ok(cache_stats(app))
 }
 
-/// Bounded or unlimited in-memory cache with automatic LRU eviction when capped.
+struct LruNode<V> {
+    key: Arc<str>,
+    value: V,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded or unlimited in-memory cache with automatic O(1) LRU eviction when capped.
 pub struct LruCache<V> {
-    entries: HashMap<String, (V, usize, u64)>,
+    index: HashMap<Arc<str>, usize>,
+    nodes: Vec<Option<LruNode<V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     total_bytes: usize,
     max_items: Option<usize>,
     max_bytes: Option<usize>,
-    clock: u64,
 }
 
 impl<V> LruCache<V> {
     pub fn new(max_items: usize, max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             total_bytes: 0,
             max_items: Some(max_items),
             max_bytes: Some(max_bytes),
-            clock: 0,
         }
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let Some(node) = self.nodes[idx].as_mut() else {
+                return;
+            };
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes[p].as_mut() {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(next_node) = self.nodes[n].as_mut() {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        match old_head {
+            Some(h) => {
+                if let Some(head_node) = self.nodes[h].as_mut() {
+                    head_node.prev = Some(idx);
+                }
+            }
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front(idx);
+    }
+
+    fn pop_lru(&mut self) -> bool {
+        let Some(idx) = self.tail else {
+            return false;
+        };
+        self.detach(idx);
+        if let Some(node) = self.nodes[idx].take() {
+            self.index.remove(&node.key);
+            self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+        }
+        self.free.push(idx);
+        true
     }
 
     pub fn set_limits(&mut self, max_items: Option<usize>, max_bytes: Option<usize>) {
         self.max_items = max_items;
         self.max_bytes = max_bytes;
         self.evict_excess(false, 0);
+        if self.index.is_empty() {
+            self.nodes.clear();
+            self.free.clear();
+        }
     }
 
     fn evict_excess(&mut self, reserve_slot: bool, incoming_bytes: usize) {
         let slot = usize::from(reserve_slot);
-        while !self.entries.is_empty()
+        while !self.index.is_empty()
             && (self
                 .max_items
-                .is_some_and(|m| self.entries.len().saturating_add(slot) > m)
+                .is_some_and(|m| self.index.len().saturating_add(slot) > m)
                 || self
                     .max_bytes
                     .is_some_and(|m| self.total_bytes.saturating_add(incoming_bytes) > m))
         {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, _, ts))| *ts)
-                .map(|(k, _)| k.clone())
-            else {
+            if !self.pop_lru() {
                 break;
-            };
-            if let Some((_, evicted_bytes, _)) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
             }
         }
     }
@@ -196,40 +264,67 @@ impl<V> LruCache<V> {
     where
         V: Clone,
     {
-        let next = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.2 = next;
-        Some(entry.0.clone())
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|node| node.value.clone())
     }
 
     pub fn insert(&mut self, key: String, value: V, bytes: usize) {
         if self.max_items == Some(0) || self.max_bytes.is_some_and(|m| bytes > m) {
             return;
         }
-        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        if let Some(old_idx) = self.index.remove(key.as_str()) {
+            self.detach(old_idx);
+            if let Some(old) = self.nodes[old_idx].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+            self.free.push(old_idx);
         }
         self.evict_excess(true, bytes);
-        let ts = self.tick();
-        self.entries.insert(key, (value, bytes, ts));
+        let key_arc: Arc<str> = Arc::from(key);
+        let node = LruNode {
+            key: Arc::clone(&key_arc),
+            value,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_front(idx);
+        self.index.insert(key_arc, idx);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
 
     #[cfg(test)]
     pub fn remove(&mut self, key: &str) {
-        if let Some((_, bytes, _)) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        if let Some(idx) = self.index.remove(key) {
+            self.detach(idx);
+            if let Some(node) = self.nodes[idx].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+            }
+            self.free.push(idx);
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.total_bytes = 0;
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
         (
-            self.entries.len(),
+            self.index.len(),
             self.total_bytes,
             self.max_bytes.unwrap_or(0),
         )
@@ -274,6 +369,13 @@ fn dir_bytes_recursive(dir: &Path, depth: usize) -> u64 {
     total
 }
 
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "android"
+))]
 fn remove_dir_contents_best_effort(dir: &Path, skip_top_names: &[&str]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -301,14 +403,17 @@ fn remove_dir_contents_best_effort(dir: &Path, skip_top_names: &[&str]) {
     }
 }
 
-fn disk_cache_bytes(cache_dir: &Path) -> u64 {
-    dir_bytes_recursive(&cache_dir.join("updates"), 0)
+fn disk_cache_bytes(app: &crate::app_context::AppContext) -> u64 {
+    let cache_dir = dirs::cache_dir()
+        .map(|d| d.join("com.hghubx.app"))
+        .unwrap_or_else(|| app.data_dir.join("cache"));
+    dir_bytes_recursive(&cache_dir, 0)
 }
 
-pub fn cache_stats(cache_dir: &Path) -> CacheStatsReport {
+pub fn cache_stats(app: &crate::app_context::AppContext) -> CacheStatsReport {
     let (image_count, segment_count, playlist_count, mem_used, _mem_limit) =
         crate::media::cache_stats();
-    let disk_used = disk_cache_bytes(cache_dir);
+    let disk_used = disk_cache_bytes(app);
     let limit_mb = current_limit_mb();
     let unlimited = limit_mb == 0;
     let limit_bytes = if unlimited {
@@ -339,18 +444,41 @@ pub struct CacheClearReport {
     pub remaining_bytes: u64,
 }
 
-pub async fn clear_all(cache_dir: &Path) -> Result<CacheClearReport, String> {
-    let before = cache_stats(cache_dir).used_bytes;
+pub async fn clear_all(app: &crate::app_context::AppContext) -> Result<CacheClearReport, String> {
+    let before = cache_stats(app).used_bytes;
     crate::media::clear_caches();
-    crate::updater::cleanup_tv_updates(cache_dir);
-    let after = cache_stats(cache_dir).used_bytes;
+    let cache_dir = dirs::cache_dir()
+        .map(|d| d.join("com.hghubx.app"))
+        .unwrap_or_else(|| app.data_dir.join("cache"));
+    crate::updater::cleanup_tv_updates(&cache_dir);
+    let web_cache = false;
+
+    let after = cache_stats(app).used_bytes;
     Ok(CacheClearReport {
-        web_cache: false,
+        web_cache,
         platform: std::env::consts::OS,
         freed_bytes: before.saturating_sub(after),
         remaining_bytes: after,
     })
 }
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    pub(super) fn clear() {
+        if let Some(cls) = AnyClass::get(c"NSURLCache") {
+            let shared: Option<Retained<AnyObject>> = unsafe { msg_send![cls, sharedURLCache] };
+            if let Some(cache) = shared {
+                let _: () = unsafe { msg_send![&*cache, removeAllCachedResponses] };
+            }
+        }
+    }
+}
+
+
 
 #[cfg(test)]
 mod tests {

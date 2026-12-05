@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { LOCAL } from "../../shared/api/api";
+import { useStore } from "../../shared/model/store";
 import { playbackSource } from "./mediaTransport";
 import type { PlaybackClock } from "./playbackClock";
 
@@ -16,6 +17,11 @@ export function shouldPreheatNext(time: number, duration: number): boolean {
 
 function isAllowedLocalMediaUrl(candidate: string, localOrigin: string): boolean {
   return candidate.startsWith(`${localOrigin}/seg?`) || candidate.startsWith(`${localOrigin}/hls?`);
+}
+
+function withPreheatQuery(url: string): string {
+  if (/[?&]preheat=1(?:&|$)/.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}preheat=1`;
 }
 
 function extractQuotedUri(line: string): string | null {
@@ -80,20 +86,20 @@ export function extractHlsPreheatTargets(
  * through the local Rust media proxy cache (`PL_CACHE` / `KEY_CACHE` / `SEG_CACHE`).
  * Never fetches non-local URLs and skips direct `/seg` MP4 pass-through sources.
  */
-export async function preheatHlsStart(rawUrl: string, signal: AbortSignal): Promise<boolean> {
+export async function preheatHlsStart(rawUrl: string, signal: AbortSignal, preferDirect = false): Promise<boolean> {
   if (!rawUrl || signal.aborted) return false;
-  const source = playbackSource(rawUrl, true);
+  const source = playbackSource(rawUrl, true, preferDirect);
   if (!source.route.startsWith("/hls") || !source.url.startsWith(`${LOCAL}/`)) return false;
 
   try {
-    const playlistResp = await fetch(source.url, { signal });
+    const playlistResp = await fetch(withPreheatQuery(source.url), { signal });
     if (!playlistResp.ok || signal.aborted) return false;
     const text = await playlistResp.text();
     if (signal.aborted) return false;
 
     let { variantUrl, assetUrls } = extractHlsPreheatTargets(text, LOCAL);
     if (variantUrl) {
-      const variantResp = await fetch(variantUrl, { signal });
+      const variantResp = await fetch(withPreheatQuery(variantUrl), { signal });
       if (!variantResp.ok || signal.aborted) return false;
       const variantText = await variantResp.text();
       if (signal.aborted) return false;
@@ -104,9 +110,11 @@ export async function preheatHlsStart(rawUrl: string, signal: AbortSignal): Prom
     const settled = await Promise.all(
       assetUrls.map(async (assetUrl) => {
         if (signal.aborted) return false;
-        const resp = await fetch(assetUrl, { signal });
+        const resp = await fetch(withPreheatQuery(assetUrl), { signal });
         if (!resp.ok || signal.aborted) return false;
-        await resp.arrayBuffer();
+        if (resp.status !== 204) {
+          await resp.arrayBuffer();
+        }
         return !signal.aborted;
       }),
     );
@@ -142,6 +150,8 @@ export function useNextEpisodePreheat(opts: {
     enabled, clock, duration, nextUrl, scopeKey,
     nextFeedEnabled = false, nextFeedUrl = "", nextFeedScopeKey = "",
   } = opts;
+  const store = useStore();
+  const preferDirect = Boolean(store?.capabilities?.playback.mp4 && !store?.capabilities?.playback.hls);
   const attemptedRef = useRef(new Set<string>());
   const flightRef = useRef<{ key: string; controller: AbortController } | null>(null);
 
@@ -166,7 +176,7 @@ export function useNextEpisodePreheat(opts: {
       cancelFlight();
       const controller = new AbortController();
       flightRef.current = { key, controller };
-      void preheatHlsStart(url, controller.signal).finally(() => {
+      void preheatHlsStart(url, controller.signal, preferDirect).finally(() => {
         if (flightRef.current?.controller === controller) flightRef.current = null;
         if (!controller.signal.aborted) rememberAttemptedKey(attemptedRef.current, key);
       });
@@ -189,5 +199,5 @@ export function useNextEpisodePreheat(opts: {
       unsub();
       if (flightRef.current && (flightRef.current.key === epKey || flightRef.current.key === feedKey)) cancelFlight();
     };
-  }, [enabled, clock, duration, nextUrl, scopeKey, nextFeedEnabled, nextFeedUrl, nextFeedScopeKey]);
+  }, [enabled, clock, duration, nextUrl, scopeKey, nextFeedEnabled, nextFeedUrl, nextFeedScopeKey, preferDirect]);
 }

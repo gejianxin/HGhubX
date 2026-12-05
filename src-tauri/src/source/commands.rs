@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 
 static PENDING_DEEP_LINK: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
+#[cfg(all(desktop, not(target_env = "ohos")))]
 pub(crate) fn set_pending_deep_link(url: String) {
     if let Ok(mut guard) = PENDING_DEEP_LINK.lock() {
         *guard = Some(url);
@@ -158,12 +159,12 @@ pub(crate) async fn import_source_raw(
     if parse_subscription(&raw, &HashSet::new())?.is_some() {
         return Err("这是订阅清单，暂不支持在此直接导入；请在手机/电脑端「视频源管理」中导入订阅后，再推送或同步到电视".into());
     }
-    let pkg = decode_package_input(&raw)?;
+    let pkg = Arc::new(decode_package_input(&raw)?);
     validate_package(&pkg)?;
     let store = store_arc();
     let sig_info = verify_package(&pkg, store.allow_untrusted())?;
     // Smoke-test loading & optional init() inside QuickJS before installing!
-    invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await?;
+    invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
     let summary = store.install(pkg, sig_info, activate)?;
     if activate {
         let _ = store.activate(Some(summary.id.clone()));
@@ -181,7 +182,7 @@ pub async fn source_state() -> Result<SourceStateSnapshot, String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SourceResolveResult {
-    Imported { summary: InstalledSourceSummary },
+    Imported { summary: Box<InstalledSourceSummary> },
     Subscription { preview: SubscriptionPreview },
 }
 
@@ -219,22 +220,22 @@ pub async fn source_resolve_import(
     if let Some(preview) = parse_subscription(&raw, &installed_ids)? {
         return Ok(SourceResolveResult::Subscription { preview });
     }
-    let pkg = decode_package_input(&raw)?;
+    let pkg = Arc::new(decode_package_input(&raw)?);
     validate_package(&pkg)?;
     let store = store_arc();
     let sig_info = verify_package(&pkg, store.allow_untrusted())?;
-    invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await?;
+    invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
     let should_activate = activate.unwrap_or(false);
     let summary = store.install(pkg, sig_info, should_activate)?;
     if should_activate {
         let _ = store.activate(Some(summary.id.clone()));
         sync_active_source_side_effects();
         return Ok(SourceResolveResult::Imported {
-            summary: InstalledSourceSummary { active: true, ..summary },
+            summary: Box::new(InstalledSourceSummary { active: true, ..summary }),
         });
     }
     sync_active_source_side_effects();
-    Ok(SourceResolveResult::Imported { summary })
+    Ok(SourceResolveResult::Imported { summary: Box::new(summary) })
 }
 
 pub async fn source_probe_subscription(
@@ -314,7 +315,7 @@ pub async fn source_import_subscription(
 
     for (_, site, catalog) in probed {
         let pkg = match build_maccms_package(&site, catalog) {
-            Ok(p) => p,
+            Ok(p) => Arc::new(p),
             Err(error) => {
                 failed.push(SubscriptionImportFailure {
                     name: site.name,
@@ -335,7 +336,7 @@ pub async fn source_import_subscription(
                 continue;
             }
         };
-        if let Err(error) = invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await {
+        if let Err(error) = invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await {
             failed.push(SubscriptionImportFailure {
                 name: site.name,
                 api: site.api,
@@ -383,7 +384,7 @@ pub async fn source_import_subscription(
 fn sync_active_source_side_effects() {
     crate::media::clear_caches();
     let origin = active_default_origin();
-    crate::net::sync_base_for_source(&origin);
+    crate::net::sync_base_for_source(&origin, false);
 }
 
 pub async fn source_activate(id: Option<String>) -> Result<SourceStateSnapshot, String> {
@@ -435,7 +436,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
         match resolve_raw_input(url).await {
             Ok(raw) => {
                 let candidate = match decode_package_input(&raw) {
-                    Ok(p) => p,
+                    Ok(p) => Arc::new(p),
                     Err(e) => { last_err = e; continue; }
                 };
                 if candidate.manifest.id != id {
@@ -464,7 +465,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                         summary,
                     });
                 }
-                if let Err(e) = invoke_source(store.clone(), candidate.clone(), "init", json!({}), Some(6)).await {
+                if let Err(e) = invoke_source(store.clone(), Arc::clone(&candidate), "init", json!({}), Some(6)).await {
                     last_err = format!("新版视频源初始化失败，已保留旧版：{e}");
                     continue;
                 }
@@ -474,7 +475,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                 if summary.active {
                     crate::media::clear_caches();
                     if origins_changed || crate::net::base().is_empty() {
-                        crate::net::sync_base_for_source(&active_default_origin());
+                        crate::net::sync_base_for_source(&active_default_origin(), false);
                     }
                 }
                 return Ok(SourceUpdateOutcome {
@@ -539,7 +540,18 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
 pub(crate) fn active_origins() -> Vec<String> {
     store_arc()
         .active_package()
-        .map(|p| p.manifest.network.origins)
+        .map(|p| p.manifest.network.origins.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn active_allowed_origins() -> Vec<String> {
+    store_arc()
+        .active_package()
+        .map(|p| {
+            let mut origins = p.manifest.network.origins.clone();
+            origins.extend(p.manifest.network.publish_origins.iter().cloned());
+            origins
+        })
         .unwrap_or_default()
 }
 
@@ -550,14 +562,91 @@ pub(crate) fn active_default_origin() -> String {
 pub(crate) fn active_source_id() -> String {
     store_arc()
         .active_package()
-        .map(|p| p.manifest.id)
+        .map(|p| p.manifest.id.clone())
         .unwrap_or_default()
+}
+
+pub(crate) fn active_source_id_opt() -> Option<String> {
+    let id = active_source_id();
+    (!id.is_empty()).then_some(id)
+}
+
+pub(crate) fn active_supports_account() -> bool {
+    store_arc()
+        .active_package()
+        .map(|p| p.manifest.capabilities.account)
+        .unwrap_or(true)
+}
+
+pub(crate) struct PersistedLineMatch<'a> {
+    pub(crate) base: &'a str,
+    pub(crate) custom: bool,
+    pub(crate) saved_source_id: Option<&'a str>,
+    pub(crate) active_source_id: &'a str,
+    pub(crate) active_supports_lines: bool,
+    pub(crate) active_origins: &'a [String],
+    pub(crate) inactive_origins: &'a [String],
+    pub(crate) trusted_mirror: bool,
+    pub(crate) boot: bool,
+}
+
+pub(crate) fn persisted_line_matches_source(ctx: &PersistedLineMatch<'_>) -> bool {
+    if ctx.base.is_empty() || ctx.active_source_id.is_empty() {
+        return false;
+    }
+    if let Some(saved) = ctx.saved_source_id {
+        if saved != ctx.active_source_id {
+            return false;
+        }
+    }
+    let is_active_fixed = ctx.active_origins.iter().any(|o| o.eq_ignore_ascii_case(ctx.base));
+    if !ctx.boot {
+        return is_active_fixed || ctx.trusted_mirror;
+    }
+    if ctx.saved_source_id.is_some() || is_active_fixed || ctx.trusted_mirror {
+        return true;
+    }
+    if ctx.inactive_origins.iter().any(|o| o.eq_ignore_ascii_case(ctx.base)) {
+        return false;
+    }
+    ctx.custom || ctx.active_supports_lines
+}
+
+pub(crate) fn accepts_persisted_line(
+    base: &str,
+    custom: bool,
+    saved_source_id: Option<&str>,
+    boot: bool,
+) -> bool {
+    let snap = store_arc().snapshot();
+    let Some(active) = snap.sources.iter().find(|s| s.active) else {
+        return false;
+    };
+    let normalize = |raw: &String| crate::net::normalize_base(raw).unwrap_or_else(|| raw.trim_end_matches('/').to_string());
+    let active_origins: Vec<String> = active.origins.iter().map(normalize).collect();
+    let inactive_origins: Vec<String> = snap
+        .sources
+        .iter()
+        .filter(|s| s.id != active.id)
+        .flat_map(|s| s.origins.iter().map(normalize))
+        .collect();
+    persisted_line_matches_source(&PersistedLineMatch {
+        base,
+        custom,
+        saved_source_id,
+        active_source_id: &active.id,
+        active_supports_lines: active.capabilities.lines,
+        active_origins: &active_origins,
+        inactive_origins: &inactive_origins,
+        trusted_mirror: crate::lines::is_trusted_mirror(base),
+        boot,
+    })
 }
 
 pub(crate) fn active_image_decrypt() -> Option<([u8; 16], [u8; 16])> {
     let pkg = store_arc().active_package()?;
-    let cfg = pkg.manifest.media?.image_decrypt?;
-    super::manifest::parse_image_decrypt_bytes(&cfg).ok()
+    let cfg = pkg.manifest.media.as_ref()?.image_decrypt.as_ref()?;
+    super::manifest::parse_image_decrypt_bytes(cfg).ok()
 }
 
 pub(crate) async fn invoke_active(

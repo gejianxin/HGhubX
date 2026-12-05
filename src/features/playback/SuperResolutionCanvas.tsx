@@ -595,6 +595,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     let frameHandle = 0;
     let fallbackTimer = 0;
     let renderCheck = 0;
+    let pausedRetryTimer = 0;
     let renderFence: WebGLSync | null = null;
     let renderStarted = 0;
     let pendingMediaTime: number | null = null;
@@ -662,6 +663,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       if (frameHandle && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameHandle);
       if (fallbackTimer) window.clearInterval(fallbackTimer);
       if (renderCheck) window.cancelAnimationFrame(renderCheck);
+      if (pausedRetryTimer) window.clearTimeout(pausedRetryTimer);
       resizeObserver?.disconnect();
       if (gl) {
         if (renderFence) gl.deleteSync(renderFence);
@@ -741,12 +743,34 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       const mediaTime = pendingMediaTime;
       pendingMediaTime = null;
       if (mediaTime === null || document.hidden || video.seeking || !frameMatchesClock(mediaTime)) {
-        if (sizeDirty || video.paused) drawOnce();
+        if (sizeDirty || video.paused) {
+          const delay = Math.max(0, retryAfter - performance.now());
+          if (delay > 0) {
+            if (!pausedRetryTimer) {
+              pausedRetryTimer = window.setTimeout(() => {
+                pausedRetryTimer = 0;
+                if (!disposed) drawOnce();
+              }, delay);
+            }
+          } else {
+            drawOnce();
+          }
+        }
+        return;
+      }
+      const wasHidden = canvas.style.display !== "block";
+      if (wasHidden) {
+        canvas.style.display = "block";
+        if (canvas.dataset.active !== "on") canvas.dataset.active = "on";
+        visibleMediaTime = null;
+        slowDetailFrames = 0;
+        // Draw into the visible default framebuffer in this exact rAF compositing cycle
+        // so preserveDrawingBuffer: false never exposes an empty/stale hidden buffer.
+        safeDraw(video.currentTime, true);
         return;
       }
       visibleMediaTime = mediaTime;
       slowDetailFrames = 0;
-      if (canvas.style.display !== "block") canvas.style.display = "block";
       if (canvas.dataset.active !== "on") canvas.dataset.active = "on";
       frames += 1;
       if (reportDiagnostics || frames === 1) canvas.dataset.frames = String(frames);
@@ -820,7 +844,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       const sourceResized = videoTexWidth !== vw || videoTexHeight !== vh;
-      if (!force && video.paused && !sizeDirty && !sourceResized && visibleMediaTime === mediaTime) return;
+      if (!force && video.paused && !sizeDirty && !sourceResized && canvas.style.display === "block" && visibleMediaTime === mediaTime) return;
       if (force || sizeDirty || sourceResized || !measuredSize) {
         measuredSize = outputSize(video, fit, variant, forceScale);
         sizeDirty = false;

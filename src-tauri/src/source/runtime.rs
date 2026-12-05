@@ -553,7 +553,7 @@ const HOST_SHIM_JS: &str = r#"
 /// Execute one method on a QuickJS source package in a bounded, isolated sandbox.
 pub async fn invoke_source(
     store: Arc<SourceStore>,
-    pkg: SourcePackage,
+    pkg: impl Into<Arc<SourcePackage>>,
     method: &str,
     input: Value,
     timeout_secs: Option<u64>,
@@ -563,7 +563,7 @@ pub async fn invoke_source(
 
 pub async fn invoke_source_with_ctx(
     store: Arc<SourceStore>,
-    pkg: SourcePackage,
+    pkg: impl Into<Arc<SourcePackage>>,
     method: &str,
     input: Value,
     auth_token: Option<String>,
@@ -579,7 +579,7 @@ pub async fn invoke_source_with_ctx(
 /// A check belongs to the installed package, not the currently active line.
 pub(super) async fn invoke_source_for_check(
     store: Arc<SourceStore>,
-    pkg: SourcePackage,
+    pkg: impl Into<Arc<SourcePackage>>,
     method: &str,
     input: Value,
 ) -> Result<Value, String> {
@@ -704,12 +704,13 @@ fn host_storage_set_fn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
 
 async fn invoke_source_in_scope(
     store: Arc<SourceStore>,
-    pkg: SourcePackage,
+    pkg: impl Into<Arc<SourcePackage>>,
     method: &str,
     input: Value,
     line_context: Option<(Option<String>, Option<String>)>,
     timeout_secs: Option<u64>,
 ) -> Result<Value, String> {
+    let pkg: Arc<SourcePackage> = pkg.into();
     let method_owned = method.to_string();
     let input_json = serde_json::to_string(&input).map_err(|e| format!("序列化输入失败：{e}"))?;
     let handle = tokio::runtime::Handle::current();

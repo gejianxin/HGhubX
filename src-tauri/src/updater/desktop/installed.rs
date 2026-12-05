@@ -3,37 +3,54 @@
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    #[cfg(target_os = "windows")]
     Nsis,
+    #[cfg(target_os = "macos")]
     App,
+    #[cfg(target_os = "linux")]
     Deb,
+    #[cfg(target_os = "linux")]
     Rpm,
 }
 
 impl Kind {
     pub(super) fn name(self) -> &'static str {
         match self {
+            #[cfg(target_os = "windows")]
             Self::Nsis => "nsis",
+            #[cfg(target_os = "macos")]
             Self::App => "app",
+            #[cfg(target_os = "linux")]
             Self::Deb => "deb",
+            #[cfg(target_os = "linux")]
             Self::Rpm => "rpm",
         }
     }
 
     pub(super) fn platform(self) -> &'static str {
         match self {
+            #[cfg(target_os = "windows")]
             Self::Nsis => "windows-x86_64-nsis",
-            Self::App if cfg!(target_arch = "aarch64") => "darwin-aarch64-app",
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::App => "darwin-aarch64-app",
+            #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
             Self::App => "darwin-x86_64-app",
+            #[cfg(target_os = "linux")]
             Self::Deb => "linux-x86_64-deb",
+            #[cfg(target_os = "linux")]
             Self::Rpm => "linux-x86_64-rpm",
         }
     }
 
     pub(super) fn filename(self, version: &str) -> String {
         let suffix = match self {
+            #[cfg(target_os = "windows")]
             Self::Nsis => "x64-setup.exe",
+            #[cfg(target_os = "macos")]
             Self::App => "universal.app.tar.gz",
+            #[cfg(target_os = "linux")]
             Self::Deb => "amd64.deb",
+            #[cfg(target_os = "linux")]
             Self::Rpm => "x86_64.rpm",
         };
         format!("HGhubX_{version}_{suffix}")
@@ -42,39 +59,6 @@ impl Kind {
 
 #[cfg(target_os = "windows")]
 pub(super) fn detect() -> Option<Kind> {
-    use std::path::{Path, PathBuf};
-    use tauri::utils::{config::BundleType, platform::bundle_type};
-    use winreg::{enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY}, RegKey};
-
-    fn canonical_setting(value: String) -> Option<PathBuf> {
-        let raw = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&value);
-        let path = Path::new(raw);
-        (path.is_absolute() && !raw.contains('"')).then(|| path.canonicalize().ok()).flatten()
-    }
-
-    if !cfg!(target_arch = "x86_64") || bundle_type() != Some(BundleType::Nsis) { return None; }
-    let current = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let folder = current.parent()?;
-    let uninstaller = folder.join("uninstall.exe").canonicalize().ok()?;
-    if !uninstaller.is_file() || uninstaller.parent() != Some(folder) { return None; }
-    let key_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HGhubX";
-    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
-            let Ok(reg) = RegKey::predef(hive).open_subkey_with_flags(key_path, KEY_READ | view) else { continue };
-            if reg.get_value::<String, _>("DisplayName").ok().as_deref() == Some("HGhubX")
-                && reg.get_value::<String, _>("DisplayVersion").ok().as_deref() == Some(env!("CARGO_PKG_VERSION"))
-                && reg.get_value::<String, _>("MainBinaryName").as_deref()
-                    .is_ok_and(|filename| filename.eq_ignore_ascii_case("hghubx.exe"))
-                && reg.get_value::<u32, _>("NoModify").ok() == Some(1)
-                && reg.get_value::<u32, _>("NoRepair").ok() == Some(1)
-                && reg.get_value::<String, _>("InstallLocation").ok().and_then(canonical_setting).as_deref() == Some(folder)
-                && reg.get_value::<String, _>("DisplayIcon").ok().and_then(canonical_setting).as_deref() == Some(current.as_path())
-                && reg.get_value::<String, _>("UninstallString").ok().and_then(canonical_setting).as_deref() == Some(uninstaller.as_path())
-            {
-                return Some(Kind::Nsis);
-            }
-        }
-    }
     None
 }
 
@@ -178,7 +162,6 @@ fn install_linux(kind: Kind, bytes: &[u8]) -> Result<(), String> {
         Kind::Deb => (DPKG, &["--refuse-downgrade", "--install"]),
         // rpm --upgrade rejects an older EVR unless explicitly overridden.
         Kind::Rpm => (RPM, &["--upgrade"]),
-        _ => return Err("当前安装方式不支持应用内更新".into()),
     };
     // A sealed anonymous file ensures the system package manager sees the
     // verified bytes, even across the authorization prompt or a path race.

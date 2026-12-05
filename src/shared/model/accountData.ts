@@ -1,10 +1,38 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../api/api";
 import type { AccountHistoryItem, AccountIdentity, AccountInteractions, User } from "../api/types";
 import type { WatchProgress } from "./store";
 import { autoLineEnabled, pickLine, waitForPendingLinePick } from "../network/autoLine";
 import { STORAGE_KEYS } from "../storage/storage";
+import { clearUserFavoriteSnapshots } from "./favoriteDetailCache";
 import { tr } from "../i18n";
+
+export type SaveGuestOptions = { quiet?: boolean; flush?: boolean };
+
+/** External watch-history store so 5s playback ticks never fan out to monolithic useStore() consumers. */
+let historySnapshot: WatchProgress[] = [];
+let historyStoreActive = false;
+const historyListeners = new Set<() => void>();
+const noopHistorySubscribe = () => () => {};
+const subscribeHistory = (listener: () => void) => {
+  historyListeners.add(listener);
+  return () => { historyListeners.delete(listener); };
+};
+export function getHistorySnapshot(): WatchProgress[] {
+  return historySnapshot;
+}
+export function hasHistoryStore(): boolean {
+  return historyStoreActive;
+}
+function publishHistorySnapshot(next: WatchProgress[], notify = true) {
+  historyStoreActive = true;
+  if (historySnapshot === next) return;
+  historySnapshot = next;
+  if (notify) historyListeners.forEach((listener) => listener());
+}
+export function useHistory(enabled = true): WatchProgress[] {
+  return useSyncExternalStore(enabled ? subscribeHistory : noopHistorySubscribe, getHistorySnapshot);
+}
 
 type Kind = "video" | "post";
 export type GuestData = {
@@ -63,7 +91,14 @@ function sanitize(value: Partial<AccountData> | null | undefined): AccountData {
   };
 }
 const selected = (list: number[], id: number, on: boolean) => on ? [id, ...list.filter(x => x !== id)] : list.filter(x => x !== id);
-const message = (error: unknown) => error instanceof Error ? error.message : tr("账号同步失败，请重试");
+const message = (error: unknown) => error instanceof Error ? error.message : tr("shared.accountSyncFailedPleaseRetry");
+const isSourceUnsupported = (error: unknown) => {
+  const msg = typeof error === "string" ? error : message(error);
+  return /\bSRC_UNSUPPORTED\b/.test(msg) || /当前视频源未实现该方法/.test(msg);
+};
+const FOCUS_REFRESH_DEBOUNCE_MS = 300;
+const AUTO_REFRESH_COOLDOWN_MS = 5_000;
+const HISTORY_PERSIST_DEBOUNCE_MS = 3_000;
 const CREDENTIAL_KEY = "hghubx_credential_v1";
 type SavedCredential = { username: string; password: string; userId: number; origin: string };
 /** 仅用于当前线路账号 401 后的静默重登；不进入日志、IPC 返回值或同步错误文案。 */
@@ -91,7 +126,7 @@ function applyInteractions(data: AccountData, incoming?: AccountInteractions): A
 }
 
 /** Separate guest/account caches. Async responses may commit only to their initiating session. */
-export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestData) => void) {
+export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestData, options?: SaveGuestOptions) => void) {
   const [drawTick, redraw] = useState(0);
   const snapshotRevision = useRef(0);
   const render = () => { snapshotRevision.current++; redraw(n => n + 1); };
@@ -122,6 +157,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
       }
     } catch { /* A damaged per-source cache must not block startup or erase legacy data. */ }
     state.current = { user: null, origin: "", key: "guest", generation: 0, data: guest.current, sync: { busy: false, error: "", authError: false, lastSynced: 0, favoritesKnown: false } };
+    publishHistorySnapshot(guest.current.history, false);
   }
   const saveSourceBuckets = () => {
     const buckets = Object.fromEntries(
@@ -165,47 +201,121 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   const clearing = useRef<number | null>(null);
   const flushTimer = useRef<number | undefined>(undefined);
   const syncTimer = useRef<number | undefined>(undefined);
+  const refreshTimer = useRef<number | undefined>(undefined);
+  const persistTimer = useRef<number | undefined>(undefined);
+  const persistDirty = useRef(false);
+  const accountEnabled = useRef(true);
+  const accountUnsupported = useRef(false);
+  const lastAutoSyncAt = useRef(0);
   const isCurrent = (generation: number) => mounted.current && state.current!.generation === generation;
   const identity = (): AccountIdentity => {
     const s = state.current!;
-    if (!s.user || !s.origin) throw new Error(tr("请先登录当前线路的账号"));
+    if (!s.user || !s.origin) throw new Error(tr("shared.pleaseSignInToYourAccount"));
     return { expectedUserId: s.user.id, expectedOrigin: s.origin };
   };
-  const persist = (data: AccountData, silent = false) => {
+  const writeStorage = (data: AccountData, options?: { quietGuest?: boolean; flushGuest?: boolean }): boolean => {
     const s = state.current!;
-    s.data = data;
     if (!s.user) {
       const sid = guestSourceId.current;
       if (!sid) {
         guest.current = data;
-        snapshotRevision.current++;
-        saveGuestRef.current(pickGuestData(data));
-        return;
+        saveGuestRef.current(pickGuestData(data), { quiet: options?.quietGuest, flush: options?.flushGuest });
+        return false;
       }
       sourceBuckets.current[sid] = data;
-      let storageFailed = false;
-      try { saveSourceBuckets(); storageError.current = ""; }
-      catch { storageError.current = tr("本机账号缓存保存失败，请检查存储空间"); s.sync = { ...s.sync, error: storageError.current }; storageFailed = true; }
-      if (mounted.current && (!silent || storageFailed)) render();
-      else snapshotRevision.current++;
-      return;
+      try {
+        saveSourceBuckets();
+        storageError.current = "";
+        return false;
+      } catch {
+        storageError.current = tr("shared.failedToSaveLocalAccountCache");
+        s.sync = { ...s.sync, error: storageError.current };
+        return true;
+      }
     }
     accounts.current[s.key] = data;
-    let storageFailed = false;
-    try { localStorage.setItem(ACCOUNT_KEY, JSON.stringify({ version: 1, accounts: accounts.current })); storageError.current = ""; }
-    catch { storageError.current = tr("本机账号缓存保存失败，请检查存储空间"); s.sync = { ...s.sync, error: storageError.current }; storageFailed = true; }
-    if (mounted.current && (!silent || storageFailed)) render();
+    try {
+      localStorage.setItem(ACCOUNT_KEY, JSON.stringify({ version: 1, accounts: accounts.current }));
+      storageError.current = "";
+      return false;
+    } catch {
+      storageError.current = tr("shared.failedToSaveLocalAccountCache");
+      s.sync = { ...s.sync, error: storageError.current };
+      return true;
+    }
+  };
+  const flushPendingPersist = () => {
+    if (persistTimer.current !== undefined) {
+      window.clearTimeout(persistTimer.current);
+      persistTimer.current = undefined;
+    }
+    if (!persistDirty.current || !state.current) return;
+    persistDirty.current = false;
+    const storageFailed = writeStorage(state.current.data, { quietGuest: true, flushGuest: true });
+    if (mounted.current && storageFailed) render();
+  };
+  const persist = (
+    data: AccountData,
+    options: boolean | { silent?: boolean; defer?: boolean; historyOnly?: boolean } = false,
+  ) => {
+    const opts = typeof options === "boolean" ? { silent: options } : options;
+    const silent = opts.silent === true;
+    const defer = opts.defer === true;
+    const historyOnly = opts.historyOnly === true;
+    const s = state.current!;
+    s.data = data;
+    publishHistorySnapshot(data.history);
+    if (defer) {
+      if (!s.user) {
+        const sid = guestSourceId.current;
+        if (!sid) {
+          guest.current = data;
+          saveGuestRef.current(pickGuestData(data), { quiet: true, flush: false });
+        } else {
+          sourceBuckets.current[sid] = data;
+        }
+      } else {
+        accounts.current[s.key] = data;
+      }
+      persistDirty.current = true;
+      if (persistTimer.current !== undefined) window.clearTimeout(persistTimer.current);
+      persistTimer.current = window.setTimeout(() => {
+        persistTimer.current = undefined;
+        flushPendingPersist();
+      }, HISTORY_PERSIST_DEBOUNCE_MS);
+      return;
+    }
+    if (persistTimer.current !== undefined) {
+      window.clearTimeout(persistTimer.current);
+      persistTimer.current = undefined;
+    }
+    persistDirty.current = false;
+    const storageFailed = writeStorage(data, { quietGuest: historyOnly, flushGuest: true });
+    if (!s.user && !guestSourceId.current) {
+      if (!historyOnly) snapshotRevision.current++;
+      return;
+    }
+    if (mounted.current && ((!silent && !historyOnly) || storageFailed)) render();
+    else if (!historyOnly) snapshotRevision.current++;
   };
   const flushHistory = async () => {
     const generation = state.current!.generation;
-    if (!state.current!.user || clearing.current === generation) return;
+    if (!state.current!.user || !accountEnabled.current || accountUnsupported.current || clearing.current === generation) return;
     if (upload.current?.generation === generation) return upload.current.promise;
     const auth = identity();
     const run = (async () => {
       for (const [key, row] of Object.entries(state.current!.data.dirtyHistory)) {
         if (!isCurrent(generation) || clearing.current === generation) return;
         const id = Number(key);
-        await api.accountHistoryRecord(auth, id, row.ep);
+        try {
+          await api.accountHistoryRecord(auth, id, row.ep);
+        } catch (error) {
+          if (isCurrent(generation) && isSourceUnsupported(error)) {
+            accountUnsupported.current = true;
+            window.clearTimeout(flushTimer.current); flushTimer.current = undefined;
+          }
+          throw error;
+        }
         if (!isCurrent(generation)) return;
         sentHistory.current.set(id, row.ep);
         const current = state.current!.data;
@@ -219,15 +329,15 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     try {
       await run;
       // A timer firing while an upload was in flight joined that upload. Drain new entries afterwards.
-      if (isCurrent(generation) && Object.keys(state.current!.data.dirtyHistory).length) scheduleUpload(generation);
+      if (isCurrent(generation) && !accountUnsupported.current && Object.keys(state.current!.data.dirtyHistory).length) scheduleUpload(generation);
     } finally { if (upload.current?.promise === run) upload.current = null; }
   };
   function scheduleUpload(generation: number) {
-    if (flushTimer.current || clearing.current === generation) return;
+    if (flushTimer.current || clearing.current === generation || !accountEnabled.current || accountUnsupported.current) return;
     flushTimer.current = window.setTimeout(() => {
       flushTimer.current = undefined;
-      if (isCurrent(generation)) void flushHistory().catch(error => {
-        if (isCurrent(generation)) { state.current!.sync = { ...state.current!.sync, error: tr("观看历史待同步：{0}", message(error)) }; render(); }
+      if (isCurrent(generation) && accountEnabled.current && !accountUnsupported.current) void flushHistory().catch(error => {
+        if (isCurrent(generation)) { state.current!.sync = { ...state.current!.sync, error: tr("shared.watchHistoryPendingSync", message(error)) }; render(); }
       });
     }, 1500);
   }
@@ -236,13 +346,13 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     const seen = new Set<number>();
     for (let page = 1; page <= 200; page++) {
       const result = await api.accountHistory(auth, page, 100);
-      if (!isCurrent(generation)) throw new Error(tr("账号已切换"));
+      if (!isCurrent(generation)) throw new Error(tr("shared.accountSwitched"));
       if (!result || !Array.isArray(result.items) || !result.pagination || result.pagination.page !== page
-        || !Number.isInteger(result.pagination.pages) || result.pagination.pages < 0 || result.pagination.pages > 200) throw new Error(tr("账号历史返回格式异常"));
+        || !Number.isInteger(result.pagination.pages) || result.pagination.pages < 0 || result.pagination.pages > 200) throw new Error(tr("shared.invalidAccountHistoryResponseFormat"));
       for (const row of result.items) if (!seen.has(row.id)) { seen.add(row.id); rows.push(row); }
       if (page >= result.pagination.pages) return rows;
     }
-    throw new Error(tr("账号历史分页过多，请稍后重试"));
+    throw new Error(tr("shared.tooManyAccountHistoryPagesPlease"));
   };
   const authRejected = useRef(false);
   const authRejectedMsg = useRef("");
@@ -250,8 +360,12 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   const syncRef = useRef<() => Promise<void>>(async () => {});
   const syncAccount = useCallback(async (options?: { manual?: boolean }) => {
     const s = state.current!;
-    if (!s.user) return;
-    if (options?.manual) { authRejected.current = false; authRejectedMsg.current = ""; lineRecovered.current = false; }
+    if (!s.user || !accountEnabled.current) return;
+    if (options?.manual) {
+      authRejected.current = false; authRejectedMsg.current = ""; lineRecovered.current = false; accountUnsupported.current = false;
+    } else if (accountUnsupported.current) {
+      return;
+    }
     const generation = s.generation;
     if (synchronizing.current?.generation === generation) return synchronizing.current.promise;
     if (clearing.current === generation) return;
@@ -286,7 +400,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
             if (snapshot.origin !== s.origin || snapshot.user?.id !== state.current!.user?.id) {
               clearCredential();
               reloginPermanentFailure = true;
-              authRejectedMsg.current = tr("当前线路返回的账号与本地登录不一致，请手动重新登录");
+              authRejectedMsg.current = tr("shared.accountReturnedByCurrentLineDoes");
               reloginError = authRejectedMsg.current;
             } else {
               saveCredential(credential.username, credential.password, auth.expectedUserId, auth.expectedOrigin);
@@ -302,11 +416,11 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
             if (/账号与本地登录不一致|密码|账号不存在|用户名/.test(errMsg)) {
               clearCredential();
               reloginPermanentFailure = true;
-              authRejectedMsg.current = tr("自动重新登录失败，请重新登录");
+              authRejectedMsg.current = tr("shared.automaticReLoginFailedPleaseSign");
               reloginError = authRejectedMsg.current;
             } else if (/不适用|缺少账号或线路|登录期间线路已变化/.test(errMsg)) {
               reloginPermanentFailure = true;
-              authRejectedMsg.current = tr("自动重新登录失败，请重新登录");
+              authRejectedMsg.current = tr("shared.automaticReLoginFailedPleaseSign");
               reloginError = authRejectedMsg.current;
             } else {
               // 瞬时网络/线路错误：保留凭据并解除锁死，网络恢复后静默重登。
@@ -325,18 +439,18 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
       let favoritesKnown = state.current!.sync.favoritesKnown;
       const errors: string[] = [];
       let authError = false;
-      const authFallback = reloginError || authRejectedMsg.current || tr("登录已过期，重新登录后继续同步");
+      const authFallback = reloginError || authRejectedMsg.current || tr("account.sessionExpiredSignInAgainTo");
       const unresolvedAuth401 = reloginPermanentFailure || !reloginError || reloginError === authRejectedMsg.current;
       if (profile.status === "fulfilled") {
         const snapshot = profile.value;
         if (snapshot?.origin !== auth.expectedOrigin || snapshot.user?.id !== auth.expectedUserId) {
-          errors.push(tr("账号资料身份不匹配，请重新登录"));
+          errors.push(tr("shared.accountIdentityMismatchPleaseSignIn"));
           authError = true;
         } else if (mutation.current === startMutation && pending.current.size === 0) {
           state.current!.user = snapshot.user;
           current = applyInteractions(current, snapshot.interactions);
           if (Array.isArray(snapshot.interactions?.favorite_video_ids)) favoritesKnown = true;
-          else if (!favoritesKnown) errors.push(tr("账号未返回收藏数据，请重试"));
+          else if (!favoritesKnown) errors.push(tr("shared.serverDidNotReturnFavoritesData"));
         } else if (pending.current.size === 0) needsResync.current = true;
       } else if (is401(profile)) {
         errors.push(authFallback);
@@ -362,7 +476,13 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
         errors.push(authFallback);
         if (unresolvedAuth401) authError = true;
       } else if (remote.status === "rejected") errors.push(message(remote.reason));
-      persist(current);
+      if ((profile.status === "rejected" && isSourceUnsupported(profile.reason))
+        || (remote.status === "rejected" && isSourceUnsupported(remote.reason))) {
+        accountUnsupported.current = true;
+        window.clearTimeout(flushTimer.current); flushTimer.current = undefined;
+        needsResync.current = false;
+      }
+      if (current !== state.current!.data || storageError.current) persist(current, true);
       if (storageError.current) errors.push(storageError.current);
       const uniqueErrors = [...new Set(errors.filter(Boolean))];
       state.current!.sync = { busy: false, error: uniqueErrors.join("；"), authError, lastSynced: uniqueErrors.length ? s.sync.lastSynced : Date.now(), favoritesKnown };
@@ -371,8 +491,9 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     })();
     synchronizing.current = { generation, promise: run };
     try { await run; } finally {
+      if (isCurrent(generation)) lastAutoSyncAt.current = Date.now();
       if (synchronizing.current?.promise === run) synchronizing.current = null;
-      if (isCurrent(generation) && needsResync.current) {
+      if (isCurrent(generation) && needsResync.current && accountEnabled.current && !accountUnsupported.current) {
         needsResync.current = false;
         window.clearTimeout(syncTimer.current);
         syncTimer.current = window.setTimeout(() => { if (isCurrent(generation)) void syncRef.current().catch(() => {}); }, 500);
@@ -381,6 +502,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   }, []);
   syncRef.current = syncAccount;
   const setUser = useCallback((user: User | null, origin?: string) => {
+    flushPendingPersist();
     const s = state.current!;
     const nextOrigin = origin ?? s.origin;
     const next = user && Number.isSafeInteger(user.id) && user.id > 0 ? user : null;
@@ -397,29 +519,49 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     }
     window.clearTimeout(flushTimer.current); flushTimer.current = undefined;
     window.clearTimeout(syncTimer.current);
+    window.clearTimeout(refreshTimer.current); refreshTimer.current = undefined;
     s.generation++; mutation.current++; historyMutation.current++;
     s.user = next; s.origin = nextOrigin; s.key = key;
     s.data = next ? accounts.current[key] || applyInteractions(empty(), next.interactions) : resolveGuestData(guestSourceId.current);
+    publishHistorySnapshot(s.data.history);
     s.sync = { busy: false, error: "", authError: false, lastSynced: 0, favoritesKnown: false };
-    sentHistory.current.clear(); pending.current.clear(); needsResync.current = false; storageError.current = ""; authRejected.current = false; authRejectedMsg.current = ""; lineRecovered.current = false;
+    sentHistory.current.clear(); pending.current.clear(); needsResync.current = false; storageError.current = ""; authRejected.current = false; authRejectedMsg.current = ""; lineRecovered.current = false; accountUnsupported.current = false; lastAutoSyncAt.current = 0;
     render();
-    if (next) void syncRef.current().catch(() => {});
+    if (next && accountEnabled.current) void syncRef.current().catch(() => {});
   }, []);
+  const setAccountEnabled = useCallback((enabled: boolean) => {
+    if (accountEnabled.current === enabled) return;
+    accountEnabled.current = enabled;
+    if (!enabled) {
+      window.clearTimeout(refreshTimer.current); refreshTimer.current = undefined;
+      window.clearTimeout(flushTimer.current); flushTimer.current = undefined;
+      window.clearTimeout(syncTimer.current);
+      if (state.current!.user) setUser(null, state.current!.origin);
+    }
+  }, [setUser]);
   const setGuestSource = useCallback((sourceId: string | null) => {
     const nextId = sourceId?.trim() || null;
     const prevId = guestSourceId.current;
     if (prevId === nextId) return;
-    guestSourceId.current = nextId;
     const s = state.current!;
+    if (!s.user) flushPendingPersist();
+    guestSourceId.current = nextId;
     if (s.user) return;
     const prevData = s.data;
     const nextData = resolveGuestData(nextId);
     s.data = nextData;
+    publishHistorySnapshot(nextData.history);
     // Initial cold-boot hydration from null -> first active source must not churn
-    // accountScope and double-fetch Home when no prior guest data was visible;
-    // any real switch between sources (or replacing non-empty guest data) bumps generation.
-    if (prevId !== null || (hasGuestData(prevData) && prevData !== nextData)) {
+    // generation so an in-flight initial readBoot() is never dropped by isCurrent(),
+    // while real switches between sources (prevId !== null) still bump generation.
+    if (prevId !== null) {
       s.generation++;
+      mutation.current++;
+      historyMutation.current++;
+      s.key = guestKeyFor(nextId);
+      pending.current.clear();
+      storageError.current = "";
+    } else if (hasGuestData(prevData) && prevData !== nextData) {
       mutation.current++;
       historyMutation.current++;
       s.key = guestKeyFor(nextId);
@@ -431,16 +573,20 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   const generation = useCallback(() => state.current!.generation, []);
   const restoreSession = useCallback((user: User | null, origin: string, expectedGeneration: number) => {
     if (!isCurrent(expectedGeneration)) return;
-    if (!user && !state.current!.user) { state.current!.origin = origin; return; }
+    const effectiveUser = accountEnabled.current ? user : null;
+    if (!effectiveUser && !state.current!.user) { state.current!.origin = origin; return; }
     // 同一账号同一线路的重复 boot（切线后 rebase 成功）不重置 generation/同步状态。
     const s = state.current!;
-    if (user && s.user && s.user.id === user.id && s.origin === origin) return;
-    setUser(user, origin);
+    if (effectiveUser && s.user && s.user.id === effectiveUser.id && s.origin === origin) return;
+    setUser(effectiveUser, origin);
   }, [setUser]);
   const logout = useCallback(async () => {
+    flushPendingPersist();
     const version = state.current!.generation;
+    const loggedOutUserId = state.current!.user?.id ?? null;
     await api.logout(state.current!.user ? identity() : undefined);
-    if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+    if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
+    clearUserFavoriteSnapshots(loggedOutUserId);
     setUser(null); clearCredential();
   }, [setUser]);
   const mutate = (key: string, request: (auth: AccountIdentity) => Promise<unknown>, update: (data: AccountData) => AccountData) => {
@@ -450,7 +596,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     mutation.current++;
     const run = (async () => {
       if (s.user) await request(identity());
-      if (!isCurrent(version)) throw new Error(tr("账号已切换，原操作不会影响当前账号"));
+      if (!isCurrent(version)) throw new Error(tr("shared.accountSwitchedPreviousOperationWill"));
       mutation.current++;
       persist(update(state.current!.data));
     })();
@@ -485,7 +631,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
       return { ...data, likeEpisodes, likes: selected(data.likes, id, likeEpisodes.some(row => row.video_id === id)) };
     }), []);
   const setFollowing = useCallback((id: number, on: boolean) => {
-    if (!state.current!.user) return Promise.reject(new Error(tr("请先登录")));
+    if (!state.current!.user) return Promise.reject(new Error(tr("shared.pleaseSignInFirst")));
     return mutate(`follow:${id}`, auth => api.follow(id, on, auth), data => ({ ...data, follows: selected(data.follows, id, on) }));
   }, []);
   const currentGeneration = state.current.generation;
@@ -501,15 +647,20 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     if (!validProgress(row)) return;
     historyMutation.current++;
     let dirtyHistory = s.data.dirtyHistory;
-    if (s.user && time !== undefined && time >= 3 && sentHistory.current.get(id) !== nextEp && dirtyHistory[id]?.ep !== nextEp) {
+    if (s.user && accountEnabled.current && !accountUnsupported.current && time !== undefined && time >= 3 && sentHistory.current.get(id) !== nextEp && dirtyHistory[id]?.ep !== nextEp) {
       dirtyHistory = { ...dirtyHistory, [id]: { ep: nextEp, at: row.at } };
     }
     let favEpCounts = s.data.favEpCounts;
     if (s.data.favs.includes(id) && favEpCounts?.[id] !== undefined && nextEp > favEpCounts[id]) {
       favEpCounts = { ...favEpCounts, [id]: nextEp };
     }
-    persist({ ...s.data, history: [row, ...s.data.history.filter(item => item.id !== id)], dirtyHistory, localHistory: selected(s.data.localHistory, id, true), favEpCounts });
-    if (s.user && Object.keys(dirtyHistory).length) scheduleUpload(currentGeneration);
+    const historyOnly = favEpCounts === s.data.favEpCounts;
+    const isFrequentProgressTick = Boolean(previous && !changed && time !== undefined && historyOnly);
+    persist(
+      { ...s.data, history: [row, ...s.data.history.filter(item => item.id !== id)], dirtyHistory, localHistory: selected(s.data.localHistory, id, true), favEpCounts },
+      { defer: isFrequentProgressTick, historyOnly },
+    );
+    if (s.user && accountEnabled.current && !accountUnsupported.current && Object.keys(dirtyHistory).length) scheduleUpload(currentGeneration);
   }, [currentGeneration, currentClearVersion]);
   const clearHistory = useCallback(async () => {
     const version = state.current!.generation;
@@ -521,15 +672,15 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     try {
       if (state.current!.user) {
         if (upload.current?.generation === version) await upload.current.promise.catch(() => {});
-        if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+        if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
         const auth = identity();
         const rows = await readHistory(auth, version);
-        if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+        if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
         const rowIds = rows.filter(row => row.target_type === "video").map(row => row.id);
         // Empty IDs must never mean an implicit delete-all on the server.
         for (let offset = 0; offset < rowIds.length; offset += 100) {
           await api.accountHistoryDelete(auth, rowIds.slice(offset, offset + 100));
-          if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+          if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
         }
       }
       if (isCurrent(version)) { historyMutation.current++; clearVersion.current++; sentHistory.current.clear(); persist({ ...state.current!.data, history: [], dirtyHistory: {}, localHistory: [] }); }
@@ -539,7 +690,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     const targetIds = new Set(videoIds.filter(id => Number.isSafeInteger(id) && id > 0));
     if (!targetIds.size) return;
     const version = state.current!.generation;
-    if (clearing.current === version) throw new Error(tr("另一项观看记录操作正在进行，请稍后重试"));
+    if (clearing.current === version) throw new Error(tr("shared.anotherWatchHistoryOperationIsIn"));
     clearing.current = version;
     historyMutation.current++; clearVersion.current++;
     render();
@@ -547,15 +698,15 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     try {
       if (state.current!.user) {
         if (synchronizing.current?.generation === version) await synchronizing.current.promise.catch(() => {});
-        if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+        if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
         if (upload.current?.generation === version) await upload.current.promise.catch(() => {});
-        if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+        if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
         const auth = identity();
         const rows = await readHistory(auth, version);
         const rowIds = rows.filter(row => row.target_type === "video" && targetIds.has(row.video_id)).map(row => row.id);
         for (let offset = 0; offset < rowIds.length; offset += 100) {
           await api.accountHistoryDelete(auth, rowIds.slice(offset, offset + 100));
-          if (!isCurrent(version)) throw new Error(tr("账号已切换"));
+          if (!isCurrent(version)) throw new Error(tr("shared.accountSwitched"));
         }
       }
       if (isCurrent(version)) {
@@ -568,7 +719,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
       }
     } finally {
       if (clearing.current === version) clearing.current = null;
-      if (isCurrent(version) && state.current!.user && Object.keys(state.current!.data.dirtyHistory).length) scheduleUpload(version);
+      if (isCurrent(version) && state.current!.user && accountEnabled.current && !accountUnsupported.current && Object.keys(state.current!.data.dirtyHistory).length) scheduleUpload(version);
     }
   }, []);
   const seedFavoriteEpisodes = useCallback((entries: Record<number, number>) => {
@@ -598,22 +749,64 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   }, []);
   useEffect(() => {
     mounted.current = true;
+    if (state.current) publishHistorySnapshot(state.current.data.history);
+    const cancelRefresh = () => {
+      window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = undefined;
+    };
     const refresh = () => {
+      cancelRefresh();
       if (document.visibilityState === "hidden") return;
-      void Promise.resolve().then(() => waitForPendingLinePick()).then(() => {
-        if (mounted.current && document.visibilityState !== "hidden") void syncRef.current().catch(() => {});
-      });
+      if (!state.current?.user || !accountEnabled.current || accountUnsupported.current) return;
+      refreshTimer.current = window.setTimeout(() => {
+        refreshTimer.current = undefined;
+        if (!mounted.current || document.visibilityState === "hidden") return;
+        if (!state.current?.user || !accountEnabled.current || accountUnsupported.current) return;
+        if (Date.now() - lastAutoSyncAt.current < AUTO_REFRESH_COOLDOWN_MS) return;
+        void Promise.resolve().then(() => waitForPendingLinePick()).then(() => {
+          if (mounted.current && document.visibilityState !== "hidden" && accountEnabled.current && !accountUnsupported.current) {
+            void syncRef.current().catch(() => {});
+          }
+        });
+      }, FOCUS_REFRESH_DEBOUNCE_MS);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === "hidden") flushPendingPersist();
+      refresh();
+    };
+    const onPageFlush = () => {
+      flushPendingPersist();
     };
     const onOnline = () => {
+      cancelRefresh();
       lineRecovered.current = false;
       if (document.visibilityState === "hidden") return;
+      if (!state.current?.user || !accountEnabled.current || accountUnsupported.current) return;
       void Promise.resolve()
         .then(() => autoLineEnabled() ? waitForPendingLinePick() : api.lineHealth().then(() => undefined, () => undefined))
-        .then(() => { if (mounted.current && document.visibilityState !== "hidden") void syncRef.current().catch(() => {}); });
+        .then(() => {
+          if (mounted.current && document.visibilityState !== "hidden" && accountEnabled.current && !accountUnsupported.current) {
+            void syncRef.current().catch(() => {});
+          }
+        });
     };
-    window.addEventListener("focus", refresh); window.addEventListener("online", onOnline); document.addEventListener("visibilitychange", refresh);
-    return () => { mounted.current = false; window.clearTimeout(flushTimer.current); window.clearTimeout(syncTimer.current);
-      window.removeEventListener("focus", refresh); window.removeEventListener("online", onOnline); document.removeEventListener("visibilitychange", refresh); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("pagehide", onPageFlush);
+    window.addEventListener("beforeunload", onPageFlush);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      flushPendingPersist();
+      mounted.current = false;
+      cancelRefresh();
+      window.clearTimeout(flushTimer.current);
+      window.clearTimeout(syncTimer.current);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("pagehide", onPageFlush);
+      window.removeEventListener("beforeunload", onPageFlush);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, []);
   const mergePeerLibrary = useCallback((incoming: {
     favs?: readonly number[];
@@ -653,7 +846,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
         histMap.set(raw.id, raw);
         localOnly.add(raw.id);
         updatedHistory++;
-        if (s.user && raw.t >= 3 && sentHistory.current.get(raw.id) !== raw.ep && dirtyHistory[raw.id]?.ep !== raw.ep && dirtyAdded < 20) {
+        if (s.user && accountEnabled.current && !accountUnsupported.current && raw.t >= 3 && sentHistory.current.get(raw.id) !== raw.ep && dirtyHistory[raw.id]?.ep !== raw.ep && dirtyAdded < 20) {
           dirtyHistory[raw.id] = { ep: raw.ep, at: raw.at };
           dirtyAdded++;
         }
@@ -675,7 +868,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
       localHistory: [...localOnly],
     });
 
-    if (s.user) {
+    if (s.user && accountEnabled.current && !accountUnsupported.current) {
       if (dirtyAdded > 0) scheduleUpload(version);
       if (addedVideoFavs.length || addedPostFavs.length) {
         const auth = identity();
@@ -697,7 +890,7 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
   const s = state.current;
   const rev = snapshotRevision.current;
   return useMemo(() => ({
-    user: s.user, setUser, setGuestSource, restoreSession, generation, logout, accountScope: `${s.key}:${s.generation}`, accountSync: s.sync,
+    user: s.user, setUser, setGuestSource, setAccountEnabled, restoreSession, generation, logout, accountScope: `${s.key}:${s.generation}`, accountSync: s.sync,
     syncAccount, likes: s.data.likes, favs: s.data.favs, postLikes: s.data.postLikes, postFavs: s.data.postFavs, follows: s.data.follows, history: s.data.history,
     favEpCounts: s.data.favEpCounts || {}, seedFavoriteEpisodes, ackFavoriteEpisodes,
     isFav: (id: number, kind: Kind = "video") => (kind === "video" ? s.data.favs : s.data.postFavs).includes(id),
@@ -708,5 +901,5 @@ export function useAccountData(initialGuest: GuestData, saveGuest: (data: GuestD
     toggleLikeLocal: (id: number) => localToggle("likes", id),
     toggleFavLocal: (id: number) => localToggle("favs", id),
     toggleFollowLocal: (id: number) => localToggle("follows", id),
-  }), [rev, drawTick, setUser, setGuestSource, restoreSession, generation, logout, syncAccount, seedFavoriteEpisodes, ackFavoriteEpisodes, setCollected, setLiked, setFollowing, addHistory, clearHistory, removeHistory, mergePeerLibrary, localToggle]);
+  }), [rev, drawTick, setUser, setGuestSource, setAccountEnabled, restoreSession, generation, logout, syncAccount, seedFavoriteEpisodes, ackFavoriteEpisodes, setCollected, setLiked, setFollowing, addHistory, clearHistory, removeHistory, mergePeerLibrary, localToggle]);
 }

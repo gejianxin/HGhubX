@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isMobile } from "../api/api";
 import { tr } from "../i18n";
 
 const DEFAULT_DIM_MS = 180_000;
@@ -42,13 +43,22 @@ type Props = {
   /** Idle duration before black-curtain protection activates (ONLY when no video is playing). */
   dimAfterMs?: number;
   edition?: "standard" | "tv";
+  /** Optional external activity source (e.g. TV remote controller that stops keydown propagation). */
+  subscribeActivity?: (onActivity: () => void) => () => void;
+  /** Optional top-level wake interceptor active only while dimmed (e.g. TV remote keys and native Back). */
+  registerWakeInterceptor?: (onWake: () => boolean) => () => void;
 };
 
 export default function OledBurnInGuard({
   enabled,
   dimAfterMs = DEFAULT_DIM_MS,
   edition = "standard",
+  subscribeActivity,
+  registerWakeInterceptor,
 }: Props) {
+  // Desktop standard builds never run OLED pixel-shift or idle dim curtain,
+  // even when a legacy localStorage preference still has oledGuard=true.
+  const active = enabled && (edition === "tv" || isMobile);
   const [dimmed, setDimmed] = useState(false);
   const [hintIdx, setHintIdx] = useState(0);
   const dimmedRef = useRef(false);
@@ -64,7 +74,7 @@ export default function OledBurnInGuard({
 
   const reschedule = useCallback(() => {
     clearTimers();
-    if (!enabled || document.hidden) return;
+    if (!active || document.hidden) return;
 
     if (hasActiveVideoPlayback()) {
       if (dimmedRef.current) setDimmed(false);
@@ -78,7 +88,7 @@ export default function OledBurnInGuard({
         }
       }, dimAfterMs);
     }
-  }, [clearTimers, dimAfterMs, enabled]);
+  }, [active, clearTimers, dimAfterMs]);
 
   const wakeFromDim = useCallback(() => {
     dimmedRef.current = false;
@@ -87,7 +97,7 @@ export default function OledBurnInGuard({
   }, [reschedule]);
 
   useEffect(() => {
-    if (!enabled) {
+    if (!active) {
       clearTimers();
       clearRootOledState();
       setDimmed(false);
@@ -132,9 +142,12 @@ export default function OledBurnInGuard({
       }
     };
 
+    const unsubscribeActivity = subscribeActivity?.(onActivity);
     window.addEventListener("pointerdown", onActivity, { passive: true, capture: true });
     window.addEventListener("touchstart", onActivity, { passive: true, capture: true });
-    window.addEventListener("keydown", onActivity, { passive: true, capture: true });
+    if (!subscribeActivity) {
+      window.addEventListener("keydown", onActivity, { passive: true, capture: true });
+    }
     window.addEventListener("wheel", onActivity, { passive: true, capture: true });
     window.addEventListener("scroll", onActivity, { passive: true, capture: true });
     window.addEventListener("pointermove", onPointerMove, { passive: true });
@@ -149,9 +162,12 @@ export default function OledBurnInGuard({
     return () => {
       window.clearInterval(shiftInterval);
       clearTimers();
+      unsubscribeActivity?.();
       window.removeEventListener("pointerdown", onActivity, true);
       window.removeEventListener("touchstart", onActivity, true);
-      window.removeEventListener("keydown", onActivity, true);
+      if (!subscribeActivity) {
+        window.removeEventListener("keydown", onActivity, true);
+      }
       window.removeEventListener("wheel", onActivity, true);
       window.removeEventListener("scroll", onActivity, true);
       window.removeEventListener("pointermove", onPointerMove);
@@ -162,30 +178,41 @@ export default function OledBurnInGuard({
       document.removeEventListener("visibilitychange", onVisibility);
       clearRootOledState();
     };
-  }, [clearTimers, enabled, reschedule]);
+  }, [active, clearTimers, reschedule, subscribeActivity]);
 
-  // While dimmed, intercept the first key press (including TV remote / Escape) to wake cleanly.
-  useEffect(() => {
+  // While dimmed, intercept the first key press (including TV remote / Escape / native Back) to wake cleanly.
+  useLayoutEffect(() => {
     if (!dimmed) return;
+    const wakeOnce = () => {
+      if (!dimmedRef.current) return false;
+      wakeFromDim();
+      return true;
+    };
+    const unregisterWake = registerWakeInterceptor?.(wakeOnce);
     const onWakeKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      wakeFromDim();
+      wakeOnce();
     };
-    window.addEventListener("keydown", onWakeKey, true);
+    if (!registerWakeInterceptor) {
+      window.addEventListener("keydown", onWakeKey, true);
+    }
     const drift = window.setInterval(() => {
       setHintIdx((prev) => (prev + 1) % HINT_POSITIONS.length);
     }, HINT_DRIFT_MS);
     return () => {
-      window.removeEventListener("keydown", onWakeKey, true);
+      unregisterWake?.();
+      if (!registerWakeInterceptor) {
+        window.removeEventListener("keydown", onWakeKey, true);
+      }
       window.clearInterval(drift);
     };
-  }, [dimmed, wakeFromDim]);
+  }, [dimmed, registerWakeInterceptor, wakeFromDim]);
 
-  if (!enabled || !dimmed) return null;
+  if (!active || !dimmed) return null;
   const [leftPct, topPct] = HINT_POSITIONS[hintIdx % HINT_POSITIONS.length];
-  const title = edition === "tv" ? "OLED 防烧屏保护中" : tr("OLED 防烧屏保护中");
-  const hint = edition === "tv" ? "按任意键唤醒" : tr("轻触或按任意键唤醒");
+  const title = edition === "tv" ? "OLED 防烧屏保护中" : tr("shared.oledBurnInProtection");
+  const hint = edition === "tv" ? "按任意键唤醒" : tr("shared.tapOrPressAnyKeyTo");
 
   return (
     <div

@@ -1,3 +1,5 @@
+export const UPDATE_DISMISSED_KEY = "hghubx_update_dismissed_v1";
+
 export const STORAGE_KEYS = {
   app: "hghubx_app_v1",
   swipeEp: "hghubx_swipe_ep_v2",
@@ -10,7 +12,9 @@ export const STORAGE_KEYS = {
   sourceLibrary: "hghubx_source_library_v1",
   sourceOrganization: "hghubx_source_organization_v1",
   sourceChecks: "hghubx_source_checks_v1",
-  systemFont: "hghubx_system_font",
+  favoriteDetails: "hghubx_favorite_details_v1",
+  updateDismissed: UPDATE_DISMISSED_KEY,
+  localeBarDismissed: "hghubx_locale_bar_dismissed_v1",
 } as const;
 
 type StorageKey = typeof STORAGE_KEYS[keyof typeof STORAGE_KEYS];
@@ -42,5 +46,44 @@ export function readStorage(key: StorageKey): string | null {
     return legacy;
   } catch {
     return null;
+  }
+}
+
+/** 读取用户已选择「此版忽略」的应用更新版本标识；存储不可用时安全返回空串。 */
+export function readDismissedUpdateTag(): string {
+  try {
+    return (localStorage.getItem(UPDATE_DISMISSED_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** 写入已忽略的应用更新版本标识（空串时清除）；存储异常时静默忽略。 */
+export function writeDismissedUpdateTag(tag: string): void {
+  const normalized = tag.trim();
+  try {
+    if (normalized) localStorage.setItem(UPDATE_DISMISSED_KEY, normalized);
+    else localStorage.removeItem(UPDATE_DISMISSED_KEY);
+  } catch {
+    /* 隐私模式或存储受限时保持内存态生效 */
+  }
+}
+
+/** 读取底部语言快捷条收起状态；存储不可用时安全返回 false。 */
+export function readLocaleBarDismissed(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.localeBarDismissed) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** 写入底部语言快捷条收起状态；存储异常时静默忽略。 */
+export function writeLocaleBarDismissed(dismissed: boolean): void {
+  try {
+    if (dismissed) localStorage.setItem(STORAGE_KEYS.localeBarDismissed, "1");
+    else localStorage.removeItem(STORAGE_KEYS.localeBarDismissed);
+  } catch {
+    /* 隐私模式或存储受限时保持内存态生效 */
   }
 }

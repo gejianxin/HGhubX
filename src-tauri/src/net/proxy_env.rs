@@ -41,7 +41,6 @@ fn windows_socks_proxy() -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    // 当系统代理仅配置了 `socks=...`（无 `http=`/`https=`）或直接写了 `socks5://...` 时，显式按 socks5h 走。
     if trimmed.starts_with("socks5://") || trimmed.starts_with("socks5h://") {
         return Some(trimmed.to_string());
     }
@@ -107,7 +106,9 @@ fn format_proxy_url(scheme: &str, host: &str, port: &str) -> String {
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-static GNOME_PROXY_CACHE: once_cell::sync::Lazy<std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>> =
+type GnomeProxyCache = Option<(std::time::Instant, Option<String>)>;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+static GNOME_PROXY_CACHE: once_cell::sync::Lazy<std::sync::Mutex<GnomeProxyCache>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]

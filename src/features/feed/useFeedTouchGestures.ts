@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type Dispatch, type MutableRefObject, type
 import type { PlaybackClock, VideoHandle } from "../playback";
 import type { Toast } from "../../shared/model/store";
 import {
-  clampGestureSeek, getGestureZone, getHoldPoint, moveSpeedHold, startSpeedHold,
+  clampGestureSeek, getGestureZone, getHoldPoint, initialHoldSpeedStep, moveSpeedHold, startSpeedHold,
   DOUBLE_TAP_MS, HOLD_DELAY_MS, HOLD_SPEED_STEPS, TAP_JUMP_SECS,
   type GestureZone, type HoldRect, type HoldRotation, type MobileGestureCue, type SpeedHold,
 } from "./mobileHold";
@@ -18,7 +18,9 @@ type Args = {
   isDesktop: boolean;
   active: boolean;
   controlsLocked: boolean;
+  setControlsLocked: (value: boolean) => void;
   showHoldGuide: boolean;
+  holdEnabled: boolean;
   rate: number;
   rotated: boolean;
   fs: boolean;
@@ -47,13 +49,22 @@ type Args = {
 };
 
 export function useFeedTouchGestures({
-  videoRef, pinchRef, playbackClock, isDesktop, active, controlsLocked, showHoldGuide, rate,
+  videoRef, pinchRef, playbackClock, isDesktop, active, controlsLocked, setControlsLocked, showHoldGuide, holdEnabled, rate,
   rotated, fs, clean, setClean, idle, autoIdle, setIdle, arm, wake, swipeEp, kind, curId, epMap, setEpMap,
   episodesLength, go, duration, playUrl, playKey, setPanel, setTagMenu, toast, episodeToast,
 }: Args) {
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
   const [holdSpeed, setHoldSpeed] = useState(0);
   const [locked, setLocked] = useState<{ playKey: string; rate: number } | null>(null);
   const lockedRate = active && locked?.playKey === playKey ? locked.rate : 0;
+  const lockControls = () => {
+    setPanel(null);
+    setControlsLocked(true);
+    toast(tr("feed.screenLocked"), "info", "playback-hint");
+  };
   const [cue, setCue] = useState<MobileGestureCue | null>(null);
   const cueTimer = useRef<number | undefined>(undefined);
   const [scrub, setScrub] = useState<{ pct: number; target: number } | null>(null);
@@ -63,12 +74,12 @@ export function useFeedTouchGestures({
   const barScrub = useRef(false);
   const [barPct, setBarPct] = useState<number | null>(null);
   const gesture = useRef<{
-    x: number; y: number; startY: number; t: number; timer: number | null;
+    pointerId: number; x: number; y: number; clientX: number; clientY: number; startY: number; t: number; timer: number | null;
     mode: "idle" | "hold" | "scrub" | "pan"; base: number; width: number; playing: boolean;
     revealOnly: boolean;
     zone: GestureZone; hold: SpeedHold | null; rect: HoldRect; rotation: HoldRotation;
   } | null>(null);
-  const lastTapRef = useRef<{ timer: number; clean: boolean; idle: boolean; x: number; y: number; zone: GestureZone } | null>(null);
+  const lastTapRef = useRef<{ timer: number; clean: boolean; idle: boolean; x: number; y: number; clientX: number; clientY: number; zone: GestureZone } | null>(null);
   const clearTap = () => {
     window.clearTimeout(lastTapRef.current?.timer);
     lastTapRef.current = null;
@@ -86,7 +97,13 @@ export function useFeedTouchGestures({
   const updateHold = ({ step, armed }: SpeedHold) => {
     const temporaryRate = HOLD_SPEED_STEPS[step];
     setHoldSpeed(temporaryRate);
-    setCue({ kind: "fast", rate: temporaryRate, armed });
+    setCue({
+      kind: "fast",
+      rate: temporaryRate,
+      armed,
+      canDecrease: step > 0,
+      canIncrease: step < HOLD_SPEED_STEPS.length - 1,
+    });
   };
 
   const stopHold = () => {
@@ -129,7 +146,9 @@ export function useFeedTouchGestures({
     }
     if (!pointersRef.current.has(e.pointerId) && pointersRef.current.size >= 2) return;
     const el = e.currentTarget;
-    const rect = el.getBoundingClientRect();
+    // Measure the stationary rotated stage root so CSS enter-landscape rotation
+    // animations on [data-playback-surface] do not skew tap zones or proximity.
+    const rect = (rotated ? el.closest<HTMLElement>(".player-root") : null)?.getBoundingClientRect() ?? el.getBoundingClientRect();
     const rotation: HoldRotation = rotated ? 90 : 0;
     const point = getHoldPoint(e.clientX, e.clientY, rect, rotation);
     pointersRef.current.set(e.pointerId, { x: point.x, y: point.y });
@@ -148,7 +167,7 @@ export function useFeedTouchGestures({
       if (gesture.current?.timer) window.clearTimeout(gesture.current.timer);
       if (gesture.current?.mode === "scrub") {
         setScrub(null); scrubTarget.current = null;
-        if (gesture.current.playing && active) videoRef.current?.play();
+        if (gesture.current.playing && activeRef.current) videoRef.current?.play();
       }
       if (gesture.current?.hold) stopHold();
       gesture.current = null;
@@ -162,32 +181,38 @@ export function useFeedTouchGestures({
     else arm();
     const width = point.width || 1;
     const zone = getGestureZone(point.x, point.width);
+    const pointerId = e.pointerId;
     const g = {
-      x: point.x, y: point.y, startY: point.y, t: Date.now(), base: videoRef.current?.el()?.currentTime ?? playbackClock.getSnapshot(), width,
-      mode: "idle" as "idle" | "hold" | "scrub" | "pan",
+      pointerId, x: point.x, y: point.y, clientX: e.clientX, clientY: e.clientY, startY: point.y, t: Date.now(), base: videoRef.current?.el()?.currentTime ?? playbackClock.getSnapshot(), width,
+      mode: "idle" as const,
       zone, hold: null as SpeedHold | null, rect, rotation,
       playing: videoRef.current?.el()?.paused === false,
       revealOnly,
-      timer: window.setTimeout(() => {
+      timer: holdEnabled ? window.setTimeout(() => {
         const cur = gesture.current;
-        if (!cur || cur.mode !== "idle") return;
+        if (!cur || cur.pointerId !== pointerId || cur.mode !== "idle" || document.hidden) return;
         const handle = videoRef.current;
         const video = handle?.el();
-        if (!handle || !video || !handle.isActive() || document.hidden || lockedRate || video.paused) return;
+        if (!handle || !video || !handle.isActive() || lockedRate || video.paused) return;
+        const settled = pointersRef.current.get(pointerId);
+        const startPoint = settled ? { ...point, x: settled.x, y: settled.y } : point;
+        cur.x = startPoint.x;
+        cur.y = startPoint.y;
         cur.mode = "hold";
         clearTap();
-        cur.hold = startSpeedHold(point, rate);
+        cur.hold = startSpeedHold(startPoint, initialHoldSpeedStep(rateRef.current));
         window.clearTimeout(cueTimer.current);
         updateHold(cur.hold);
         triggerHaptic("medium");
-      }, HOLD_DELAY_MS),
+      }, HOLD_DELAY_MS) : null,
     };
     gesture.current = g;
   };
 
   const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const g = gesture.current;
-    const point = getHoldPoint(e.clientX, e.clientY, g?.rect ?? e.currentTarget.getBoundingClientRect(), g?.rotation ?? (rotated ? 90 : 0));
+    const fallbackRect = (rotated ? e.currentTarget.closest<HTMLElement>(".player-root") : null)?.getBoundingClientRect() ?? e.currentTarget.getBoundingClientRect();
+    const point = getHoldPoint(e.clientX, e.clientY, g?.rect ?? fallbackRect, g?.rotation ?? (rotated ? 90 : 0));
     if (pointersRef.current.has(e.pointerId)) {
       arm();
       pointersRef.current.set(e.pointerId, { x: point.x, y: point.y });
@@ -202,15 +227,15 @@ export function useFeedTouchGestures({
       setZoom({ s, x: p.x0 + (mx - p.mx0), y: p.y0 + (my - p.my0), g: true });
       return;
     }
-    if (!g || isDesktop) return;
+    if (!g || isDesktop || !pointersRef.current.has(e.pointerId) || g.pointerId !== e.pointerId) return;
     const dx = point.x - g.x, dy = point.y - g.y;
 
     if (g.mode === "hold") {
       if (g.hold) {
         const before = g.hold;
-        const hold = moveSpeedHold(before, point);
+        const hold = moveSpeedHold(before, point, HOLD_SPEED_STEPS.length - 1, true);
         g.hold = hold;
-        if (hold.armed && !before.armed) triggerHaptic("tick");
+        if ((hold.armed && !before.armed) || hold.step !== before.step) triggerHaptic("tick");
         if (hold.step !== before.step || hold.armed !== before.armed) updateHold(hold);
       }
       return;
@@ -263,9 +288,9 @@ export function useFeedTouchGestures({
     window.clearTimeout(g.timer ?? undefined);
     if (cancelled) clearTap();
     if (g.mode === "hold") {
-      if (!cancelled && e && g.hold && active && !controlsLocked && !document.hidden && videoRef.current?.isActive()) {
+      if (!cancelled && e && g.hold && activeRef.current && !controlsLocked && !document.hidden && videoRef.current?.isActive()) {
         const point = getHoldPoint(e.clientX, e.clientY, g.rect, g.rotation);
-        const hold = moveSpeedHold(g.hold, point);
+        const hold = moveSpeedHold(g.hold, point, HOLD_SPEED_STEPS.length - 1, true);
         if (hold.armed) {
           setLocked({ playKey, rate: HOLD_SPEED_STEPS[hold.step] });
           triggerHaptic("medium");
@@ -282,7 +307,7 @@ export function useFeedTouchGestures({
       }
       setScrub(null);
       scrubTarget.current = null;
-      if (g.playing && active) videoRef.current?.play();
+      if (g.playing && activeRef.current) videoRef.current?.play();
       return;
     }
     /* 手机画面由指针手势独占；只有未进入长按的普通纵滑可以在松手时切集或切剧。 */
@@ -303,7 +328,7 @@ export function useFeedTouchGestures({
           if (result) {
             const want = result.target;
             setEpMap((m) => ({ ...m, [curId]: want }));
-            episodeToast(tr("第 {0}集{1}", want, total ? ` / ${total}` : ""));
+            episodeToast(tr("feed.ep2", want, total ? ` / ${total}` : ""));
             triggerHaptic("tick");
             return;
           }
@@ -312,7 +337,7 @@ export function useFeedTouchGestures({
         const want = dir === 1 ? (total > 1 && ep < total ? ep + 1 : 0) : (ep > 1 ? ep - 1 : 0);
         if (swipeEp && kind === "video" && want) {
           setEpMap((m) => ({ ...m, [curId]: want }));
-          episodeToast(tr("第 {0}集{1}", want, total ? ` / ${total}` : ""));
+          episodeToast(tr("feed.ep2", want, total ? ` / ${total}` : ""));
           triggerHaptic("tick");
           return;
         }
@@ -322,7 +347,7 @@ export function useFeedTouchGestures({
     if (!cancelled && g.mode === "idle" && Date.now() - g.t < HOLD_DELAY_MS) {
       const first = lastTapRef.current;
       clearTap();
-      if (first && first.zone === g.zone && Math.hypot(first.x - g.x, first.y - g.y) <= 48) {
+      if (first && first.zone === g.zone && Math.hypot(first.clientX - g.clientX, first.clientY - g.clientY) <= 48) {
         setClean(first.clean);
         if (fs) setIdle(first.idle);
         arm();
@@ -330,7 +355,7 @@ export function useFeedTouchGestures({
         else jump(g.zone);
       } else {
         lastTapRef.current = {
-          clean, idle, x: g.x, y: g.y, zone: g.zone,
+          clean, idle, x: g.x, y: g.y, clientX: g.clientX, clientY: g.clientY, zone: g.zone,
           timer: window.setTimeout(() => { lastTapRef.current = null; }, DOUBLE_TAP_MS),
         };
         if (!g.revealOnly) {
@@ -358,14 +383,28 @@ export function useFeedTouchGestures({
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("orientationchange", cancel);
+    window.addEventListener("blur", cancel);
     return () => {
       cancel();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("orientationchange", cancel);
+      window.removeEventListener("blur", cancel);
     };
     // Cancel in-flight touches when their player or geometry becomes stale.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, controlsLocked, showHoldGuide, playKey, playUrl, rotated, fs]);
+
+  useEffect(() => {
+    if (holdEnabled) return;
+    const g = gesture.current;
+    if (!g) return;
+    window.clearTimeout(g.timer ?? undefined);
+    g.timer = null;
+    if (g.mode === "hold") {
+      gesture.current = null;
+      if (g.hold) stopHold();
+    }
+  }, [holdEnabled]);
 
   useEffect(() => { setLocked(null); }, [playKey, active]);
 
@@ -424,6 +463,7 @@ export function useFeedTouchGestures({
     zoom,
     setZoom,
     holdSpeed, lockedRate, cue, unlockSpeed,
+    lockControls,
     scrub,
     barRef,
     barPct,

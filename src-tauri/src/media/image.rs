@@ -17,16 +17,17 @@ type ImageResult = Result<(String, Arc<Vec<u8>>), String>;
 type ImageLoad = tokio::sync::OnceCell<ImageResult>;
 // 背景、视频 poster 和详情可能同时请求同一张图，共享下载和解密。
 // 弱引用不保留已完成任务/错误；图片重试仍可发起新的请求。
-static IMG_LOADING: Lazy<Mutex<HashMap<(u64, String), Weak<ImageLoad>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+type ImageFlights = HashMap<(u64, String), Weak<ImageLoad>>;
+static IMG_LOADING: Lazy<Mutex<ImageFlights>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static IMG_GENERATION: AtomicU64 = AtomicU64::new(0);
+static IMG_FETCH_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 const IMG_CACHE_MAX: usize = 240;
 const IMG_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 /* ───────────────────────── AES ───────────────────────── */
 
 fn aes_cbc_decrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Option<Vec<u8>> {
-    if data.is_empty() || data.len() % 16 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
         return None;
     }
     let cipher = Aes128::new_from_slice(key).ok()?;
@@ -47,10 +48,10 @@ fn aes_cbc_decrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Option<Vec<u8>
 
 fn strip_padding(mut buf: Vec<u8>) -> Vec<u8> {
     let pad = *buf.last().unwrap_or(&0) as usize;
-    if pad > 0 && pad <= 16 && buf.len() >= pad {
-        if buf[buf.len() - pad..].iter().all(|b| *b as usize == pad) {
-            buf.truncate(buf.len() - pad);
-        }
+    if pad > 0 && pad <= 16 && buf.len() >= pad
+        && buf[buf.len() - pad..].iter().all(|b| *b as usize == pad)
+    {
+        buf.truncate(buf.len() - pad);
     }
     buf
 }
@@ -79,12 +80,12 @@ pub async fn load_image(url: &str) -> ImageResult {
     let req_scope = crate::net::request_scope();
     let generation = IMG_GENERATION.load(Ordering::Acquire);
     let cache_key = format!("{}:{}:{generation}:{url}", u8::from(req_scope.strict), req_scope.generation);
-    if let Some(hit) = IMG_CACHE.lock().unwrap().get(&cache_key) {
+    if let Some(hit) = super::lock(&IMG_CACHE).get(&cache_key) {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
     let loading = {
-        let mut requests = IMG_LOADING.lock().unwrap();
+        let mut requests = super::lock(&IMG_LOADING);
         requests.retain(|_, request| request.strong_count() > 0);
         let key = (generation, cache_key.clone());
         if let Some(request) = requests.get(&key).and_then(Weak::upgrade) {
@@ -100,10 +101,11 @@ pub async fn load_image(url: &str) -> ImageResult {
 
 async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::RequestScope, generation: u64) -> ImageResult {
     // 缓存检查与领取任务之间，另一请求可能已完成。
-    if let Some(hit) = IMG_CACHE.lock().unwrap().get(cache_key) {
+    if let Some(hit) = super::lock(&IMG_CACHE).get(cache_key) {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
     }
+    let _permit = IMG_FETCH_SEM.acquire().await.map_err(|_| "图片请求通道已关闭".to_string())?;
     let (_, bytes) = fetch_bytes(url).await?;
     let plain = if bytes.is_empty() { return Err("封面内容为空".into()); } else if image_kind(&bytes).is_some() {
         bytes
@@ -115,7 +117,7 @@ async fn download_image(url: &str, cache_key: &str, req_scope: crate::net::Reque
     };
     let kind = image_kind(&plain).ok_or_else(|| "封面格式无效".to_string())?.to_string();
     let arc = Arc::new(plain);
-    let mut cache = IMG_CACHE.lock().unwrap();
+    let mut cache = super::lock(&IMG_CACHE);
     // 清缓存或切换配置代次后，旧下载可完成当前显示，但不再把结果写回新一代缓存。
     if IMG_GENERATION.load(Ordering::Acquire) == generation && crate::net::request_scope() == req_scope {
         cache.insert(cache_key.to_string(), arc.clone(), arc.len());

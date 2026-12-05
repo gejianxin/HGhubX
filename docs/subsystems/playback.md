@@ -15,8 +15,12 @@
 ## 事实来源
 
 - Feed 调用方：[`src/features/feed/Feed.tsx`](../../src/features/feed/Feed.tsx) 中的
-  `requestPlay`、`playKey`、`playGuard`、`isCurrentPlayback`、`onTimeTick`、
-  `onDurationTick`、`resumeRef`、`enterFs`/`exitFs`、`keepAlive`。
+  `requestPlay`、`playKey`、`playGuard`；全入口自动续播与进度落盘位于
+  [`src/features/feed/useFeedResume.ts`](../../src/features/feed/useFeedResume.ts)
+  （`useFeedEpisodeState`、`useFeedResume`、`useFeedResumeToast`、`computeAutoResumePlan`、
+  `isCurrentPlayback`、`onTimeTick`、`onDurationTick`、`recordPlayStart`、`pickEp`）；
+  视口全屏与保活状态（`enterFs`/`exitFs`、`keepAlive`）位于
+  [`src/features/feed/useFeedViewport.ts`](../../src/features/feed/useFeedViewport.ts)。
 - Feed 播放内核：[`src/features/playback/VideoSurface.tsx`](../../src/features/playback/VideoSurface.tsx)
   的 `VideoSurface`、`VideoHandle.seek`、`reportSize`、`handleVideoError`。
 - 内嵌播放器：[`src/features/playback/Player.tsx`](../../src/features/playback/Player.tsx)
@@ -31,12 +35,16 @@
   [`mediaTransport.ts`](../../src/features/playback/mediaTransport.ts)、
   [`mediaErrors.ts`](../../src/features/playback/mediaErrors.ts)、
   [`AmbientGlow.tsx`](../../src/features/playback/AmbientGlow.tsx)、
+  [`PictureEnhancementCanvas.tsx`](../../src/features/playback/PictureEnhancementCanvas.tsx)、
+  [`PictureEnhanceSetting.tsx`](../../src/features/playback/PictureEnhanceSetting.tsx)、
+  [`SuperResolutionCanvas.tsx`](../../src/features/playback/SuperResolutionCanvas.tsx)、
   [`balanceVolume.ts`](../../src/features/playback/balanceVolume.ts)、
   [`nextEpisodePreheat.ts`](../../src/features/playback/nextEpisodePreheat.ts)、
   [`useNextEpisodePrefetch.ts`](../../src/features/feed/useNextEpisodePrefetch.ts)。
 - 后端传输：[`src-tauri/src/ios_media_http.rs`](../../src-tauri/src/ios_media_http.rs)、
   [`src-tauri/src/linux_http.rs`](../../src-tauri/src/linux_http.rs)、
   [`src-tauri/src/media/mod.rs`](../../src-tauri/src/media/mod.rs)、
+  [`src-tauri/src/media_range.rs`](../../src-tauri/src/media_range.rs)、
   [`src-tauri/src/media/response.rs`](../../src-tauri/src/media/response.rs)、
   [`src-tauri/src/media/hls.rs`](../../src-tauri/src/media/hls.rs)、
   [`src-tauri/src/media/segment.rs`](../../src-tauri/src/media/segment.rs)。
@@ -44,13 +52,11 @@
 ## 主运行时路径
 
 1. Feed 与 TV `PlayerPage`（[`src/tv/PlayerPage.tsx`](../../src/tv/PlayerPage.tsx)）通过 `api.play(id, ep)` 取得 `streams.main`、旧字段 `video_url`，或仅存在 HEVC 时的
-   `streams.hevc`/`video_url_hevc` 回退；`preferHevc`（TV 端为 `quality === "hevc"`）且存在 `streams.hevc` 时优先 HEVC，当 HEVC 播放报错且存在不同的 `streams.main` 时自动回退到默认线路并将偏好持久化为非 HEVC，避免不支持 HEVC 解码的设备卡在报错页（#286）。播放器拿到的是上游 m3u8，
-   通过 `playbackSource` 转成 `${LOCAL}/hls?u=...`；已经是 `/hls`、`/seg` 的本地地址
-   不会被重复包裹。
-2. `VideoSurface` 在 `Hls.isSupported()` 且不是直通 `/seg` 时创建 hls.js；
-   否则进入原生 `<video>`。iOS 原生传输调用 `media_http_origin`，把能力前缀拼到
+   `streams.hevc`/`video_url_hevc` 回退；`preferHevc`（TV 端为 `quality === "hevc"`）且存在 `streams.hevc` 时优先 HEVC，当 HEVC 播放报错且存在不同的 `streams.main` 时自动回退到默认线路并将偏好持久化为非 HEVC，避免不支持 HEVC 解码的设备卡在报错页（#286）。`playbackSource` 根据流类型把地址包裹到本地协议：外链路径为 `.mp4`／`.m4v`／`.webm`／`.mov`／`.ogv`，或非 `.m3u8`/`.m3u` 且活动源仅声明 `mp4`（`mp4 && !hls`）时，转成 `${LOCAL}/seg?u=...` 直通原生 `<video>`；其余走 `${LOCAL}/hls?u=...`；已经是 `/hls`、`/seg` 的本地地址不会被重复包裹。
+2. `VideoSurface` 先同步探测 MSE/MMS 与编解码支持（`canUseHlsJs()`）且非直通 `/seg` 时按需动态 `import("hls.js")`（模块级缓存，加载后再校验 `Hls.isSupported()`，不支持则回退原生 `<video>`），使 MP4、iOS 原生 HLS 与 Linux GStreamer 路径不解析 `hls.js`；
+   原生路径由 `connectNativeMedia` 在写入 `video.src` 前设置 `crossOrigin="anonymous"`，`<video>` 在非 `isLinuxWebKit` 环境默认带 `crossOrigin="anonymous"`，让 `/seg` MP4 与 iOS `media_http_origin` 具备同源级 CORS 采样权限，避免 WebGL `texImage2D` 触发 `SecurityError`。iOS 原生传输调用 `media_http_origin`，把能力前缀拼到
    `127.0.0.1` 的 `/hls`/`/seg` 路由；Linux 的 `LOCAL` 固定为
-   `http://127.0.0.1:17650`，由 GStreamer 直接取 HLS。
+   `http://127.0.0.1:17650`，由 GStreamer 直接取 HLS（`isLinuxWebKit` 省略 `crossOrigin`）。
 3. hls.js 使用 `autoStartLoad: false`，在 `MANIFEST_PARSED` 后按
    `startPosition`/`resume` 调 `startLoad`。`FRAG_BUFFERED` 清空恢复计数和错误；
    `ERROR` 只把 fatal network/media 交给 `createHlsRecovery`；后端媒体下载受 22 秒总墙钟上限约束（严格低于 Android wry 30 秒自定义协议通道超时），上游返回终止型 `403`/`404`/`410`/`451` 或超时（映射为 `504`）时，本地代理（`media/mod.rs`）原样透传状态码；其中 `403`/`451` 与清单 `504` 超时由 `createHlsRecovery` 立即快速失败并通过 `hlsErrorMessage` 给出地区/网络限制提示，`404`/`410` 仍按有上限 4 次恢复并在最终失败后提示资源失效。
@@ -62,22 +68,30 @@
    [`src/shared/model/pageVisibility.ts`](../../src/shared/model/pageVisibility.ts) 的 `PageCoveredContext` 感知，
    且未处于画中画时），`VideoSurface` 通过 `useProxyPlaybackRecovery.stash()` 暂存当前进度、倍速与播放/暂停意图后
    销毁 `hls.js` 并清空 `<video>` 源以释放硬件解码器，返回顶层时按暂存状态自动续播或保持暂停；非活跃态同时卸载
-   `AmbientGlow` 与移动端 `blur-3xl` 氛围模糊层（微光开启或 Android 端不再渲染被遮盖的 `blur-3xl`）。在 Linux 桌面 WebKitGTK 宿主（`isLinuxWebKit`，即 `isLinux && !/Chrome|Chromium|Edg\//i.test(ua)`）上，`isAmbientGlowSupported()` 返回 `false`：跳过 `AmbientGlow` 渲染与 2D Canvas `drawImage(video)` 采样、`<video>` 保持 `bg-black` 并在设置页隐藏「微光效果」入口，避免 WebKitGTK + GStreamer（DMABUF / External OES 硬件解码）在首帧纹理回读时卡死渲染进程（#291）。在 Android WebView（`.plat-android`）上，播放页覆盖控件关闭压在硬件 `<video>` 上的 `backdrop-filter` 改用半透明深色底，未缩放时不套 `translate3d`，仅活跃 `<section>` 渲染 `FeedItemChrome` 且仅缩放态挂载还原胶囊，`AmbientGlow` 改用 `8×5` 画布按 250ms 采样并依靠 GPU 双线性放大替代全屏 `filter: blur(44px)`，避免 Skia/Viz 合成瓦片闪烁与错层（#240）。
+   `AmbientGlow` 与移动端 `blur-3xl` 氛围模糊层（微光开启或 Android 端不再渲染被遮盖的 `blur-3xl`）。在 Linux 桌面 WebKitGTK 宿主（`isLinuxWebKit`，即 `isLinux && !/Chrome|Chromium|Edg\//i.test(ua)`）上，`isAmbientGlowSupported()` 返回 `false`：跳过 `AmbientGlow` 渲染与 2D Canvas `drawImage(video)` 采样、`<video>` 保持 `bg-black` 并在设置页隐藏「微光效果」入口，避免 WebKitGTK + GStreamer（DMABUF / External OES 硬件解码）在首帧纹理回读时卡死渲染进程（#291）。全移动端（`isMobile`：Android、iOS、非 PC HarmonyOS）的 `AmbientGlow` 统一采用 `8×5` 画布按 250ms 采样并依靠 GPU 双线性放大替代全屏 `filter: blur(44px)`（`.hg-ambient-glow.is-mobile`），降低移动端合成器填充率并避免 Skia/WebKit 合成瓦片闪烁与错层（#240）；在 Android WebView（`.plat-android`）上，播放页覆盖控件另关闭压在硬件 `<video>` 上的 `backdrop-filter` 改用半透明深色底，未缩放时不套 `translate3d`，仅活跃 `<section>` 渲染 `FeedItemChrome` 且仅缩放态挂载还原胶囊。
 5. seek 有两种入口：桌面 `useSeekInput`/`PlayerControls`，移动端
    `useSeekInput`/进度条手势。指针移动只预览，松手提交一次；
    `VideoSurface.seek` 把目标夹到 `duration - 0.15`（避免 iOS 片尾卡死），
    通知 hls `startLoad(target)`，写入 `currentTime`，原本在播放才续播。
 6. 播放时钟是外部 store：`onTime` 只 `publish` 时钟，进度组件
    `PlaybackProgress`/`PlaybackTime` 用 `useSyncExternalStore` 重绘，避免整个 Feed
-   每 250ms 重渲染。Feed 每 5 秒把观看进度通过 `addHistory` 落盘，卸载时再补一次。
+   每 250ms 重渲染。Feed 通过 [`useFeedResume.ts`](../../src/features/feed/useFeedResume.ts)
+   实现全入口自动续播与进度保护：任一视频激活且本会话未手动选集、未传入显式 `startEp`/`startTime` 时，
+   按当前 `accountScope` 查 `store.history` 并经 [`resolveResumeTarget`](../../src/shared/model/favoriteProgress.ts)
+   在渲染期同步派生目标集数（`ep > 1` 或 `t > 5` 且尚有余量时）并预置 `resume` 目标，确保在 `requestPlay`
+   触发前完成选集，防止默认第 1 集覆盖历史第 N 集进度（仍允许用户在选集面板显式切回第 1 集并记录）；
+   拿到时长后由 `history_resume` seek 优先于 `skipIntroSecs` 生效，播放地址就绪且无报错后按
+   `(accountScope, curId, ep)` 去重在 `playback-hint` 单槽展示一次续播提示；每 5 秒把观看进度通过
+   `addHistory` 落盘，卸载时再补一次（待续播 seek 未完成时不覆写旧位置）。「我的」页
+   [`Profile.tsx`](../../src/features/account/Profile.tsx) 另基于本地缓存与 `store.history` 渲染最近一条未看完视频的一键「继续观看」入口，不发额外网络请求。
 7. `hg:proxy-changed` 会触发 `useProxyPlaybackRecovery.retry`：保存
    `src/time/playing/rate`，增加 revision，在同一 `video` 元素上重建 HLS/原生媒体连接；
    收到 metadata/data 后恢复位置、倍速与播放意图，期间用户显式暂停则保持暂停。
 8. 片尾预热下一集首片（[`nextEpisodePreheat.ts`](../../src/features/playback/nextEpisodePreheat.ts)）：
    标准版 `Feed` 与 TV 版 `PlayerPage` 在当前集正常播放且剩余时间进入 `min(18s, duration * 0.5)` 窗口后，
-   取已预取的下一集播放地址并经本地路由 `/hls` 拉取清单（主清单最多跟 1 跳首变体），随后按序拉取首个非 `NONE`
+   取已预取的下一集播放地址并经本地路由 `/hls` 拉取清单（主清单最多跟 1 跳首变体），随后经 `Promise.all` 并发拉取首个非 `NONE`
    `#EXT-X-KEY`、`#EXT-X-MAP` 与首个媒体分片，把字节提前写入 Rust 侧 `PL_CACHE` / `KEY_CACHE` / `SEG_CACHE`
-   （同 key 在途请求由 `segment.rs` 的 `coalesce` 共享，不额外创建第二个 `<video>` 解码器）。
+   （同 key 在途请求由 `segment.rs` 的 `coalesce` 共享，不额外创建第二个 `<video>` 解码器；同时支持预热下一部视频流 `nextFeedUrl`）。
    仅请求 `${LOCAL}/hls?` 与 `${LOCAL}/seg?` 本地地址，跳过直通 `/seg` 的 MP4；按作用域+代次+URL 去重，
    切集、失活、切线或改代理时通过 `AbortController` 取消在途预热，预热失败静默吞掉不影响当前播放。
 
@@ -117,50 +131,47 @@
   （`.player-root.is-locked`、Feed `chromeIdle` 纳入 `controlsLocked` 及内嵌 `Player`
   隐藏 `.player-inline-controls`）同样立即隐藏上下切换按钮、顶底遮罩／进度条／全屏控制行
   与上下文页左上角标题栏，并保持桌面光标可用；`PlaybackLock` 锁定后移动端仍仅在轻触时显示解锁钮，
-  桌面与内嵌播放器则在 2.2 秒无交互后自动隐藏解锁钮并在移动鼠标、点击或键盘聚焦时重新显示。桌面原生/回退全屏由
+  桌面与内嵌播放器则在 2.2 秒无交互后仅在视觉上隐藏解锁钮并关闭指针命中（节点保留在焦点序列中，不卸载也不使用 `display: none`、`visibility: hidden` 或 `tabIndex={-1}`），移动鼠标、点击或键盘 `Tab` 聚焦时重新显示；盲点防误触由全局捕获 `pointerup`/`pointercancel` 收尾并在 `Tab` 按下时立即放行，避免拖出松手或快速 `Tab` 失焦；悬停与聚焦保持各自独立，失活（`active=false`）时遮罩设 `inert` 与 `aria-hidden` 并重置可见态、焦点与提醒，父组件高频重渲染或动态切换 `hideUnlockUntilTapped` 均不打断提醒收起计时。桌面原生/回退全屏由
   `useFeedViewport` 的 `fullscreen` 跟踪（不经过 `store.fs`）：进入全屏前先按当前条目重锚
   `scrollTop` 并清掉待定滚动切换，全屏期间 `Feed` 隐藏非当前 `<section>` 并锁死纵向滚动、
   `onScroll` 与重锚 effect 都认 `fs || fullscreen`，避免容器高度变化或 `scrollTop = 0`
   落到空白首屏或切到别的剧（#180、#270）。移动端 Feed 底部信息容器保持 `pointer-events: none`
   （仅对详情按钮与进度条显式开启命中），避免跨宽布局盒遮挡右侧操作栏（如「全屏」）与画面手势。
 - 移动端 Feed 的双击手势按可见画面分三区：左右各占 30%，中间占 40%。同区双击左／右各后退／前进 10 秒，
-  不跨集；双击中间切换播放和暂停。正在播放时，按住画面空白处 280 毫秒进入临时倍速，默认 2 倍
-  （原速为 2 倍则从 2.5 倍起步）。不松手向右滑加档、向左滑减档，提供 1.5／2／2.5／3 倍四档。
-  每档按播放器坐标的横向位移 28 CSS 像素计算；横向为主的斜滑也可换档。反向滑动超过防抖阈值后，
-  从转向点重新计算换档位移，不必先退回上一次换档位置。不设慢放或长按回退区域。
-  锁定区固定为可见播放面顶部 36% 的全宽区域，以上下方向相对播放器为准，不随手指移动。
-  长按生效后，从区外向上滑入即进入待锁定状态并固定当前倍速，不另设上滑距离门槛；若在区内起手，
-  须主动向上移约 8 CSS 像素，原地长按松手不锁定。待锁时松手点仍在区内才锁定；滑出解除待锁并恢复调速，
-  区外松手恢复原速。临时倍速与待锁定状态使用同一个半透明胶囊显示，不增加背景遮罩或模糊；
-  它始终位于播放画面的上方中央、现有顶部控件下方，竖屏、系统横屏和 CSS 旋转回退使用一致的画面相对位置，
-  安全区随播放器方向换算。锁定区仍按画面范围命中，无需对准提示胶囊。
-  锁定后胶囊保留在同一位置，可点击范围宽、高均不少于 44 CSS 像素。
-  点击锁定倍速胶囊、另选倍速、切换条目或离开播放器会解除锁定。移动播放画面从手指按下起使用
-  `touch-action: none`，不让原生滚动接管正在调速的触摸；长按一旦生效，同一指触的纵向移动只用于倍速锁定。
-  未进入长按时，横向拖进度和双指缩放不变；普通纵划在松手时按原规则切集或平滑切到相邻视频。
-  CSS 旋转舞台（`.fs-landscape`）上的分区和滑动判定统一经 `getHoldPoint` 换算到播放器坐标
-  （rotate(90deg)：播放器 x=屏幕 dy、y=屏幕 -dx），真实横屏直接使用播放器坐标；转屏取消未完成的手势。
-  首次播放时显示一次「播放手势」引导。
-- 移动端/平板横屏全屏仅在播放页活跃期间由竖屏真实旋转至横屏时自动触发（横屏旋回竖屏自动退出；过滤输入法导致的纯高度收缩）；横屏冷启动、从其他页面切回首页或点开视频时仅同步视口方向基线而不默认进全屏，退出全屏时也仅在进入时曾主动旋转竖屏的情况下才恢复竖屏方向（`useFeedViewport.ts` / `useFsOrientation.ts` / `mobileOrientation.ts`）。`useFeedViewport` 联合监听 `resize`、`orientationchange`、`visualViewport.resize` 与 `matchMedia("(orientation: landscape)")`，在旋转／形态切换期短暂暂停列表 `scroll-snap` 与面板位置过渡（`data-orient-transition`）并以 `useLayoutEffect` 在绘制前结合 `ResizeObserver` 立即按 `idxRef.current * clientHeight`（全屏为 `0`）重锚 `scrollTop`，绝不在旋转回调中用 `scrollTop / clientHeight` 反算 `index`，防止非首条视频自动或手动切横屏时跳到其他视频或产生布局撕裂（#337）。iOS 端在自动识别到 iPhone Duo 后（[`iosDuo.ts`](../../src/shared/lib/iosDuo.ts) / [`DuoSeatedDeck.tsx`](../../src/features/feed/DuoSeatedDeck.tsx)），外屏展开至 7.58" 内屏或内屏横竖转屏不强制锁全屏、合回外屏自动收起停靠面板且复用同一 `<video>` 不断流；内屏全开打开「详情／选集／评论」右侧停靠约 1/3、书本半折（`horizontal-viewport-segments: 2`）扩宽至 1/2 对齐中折痕；坐姿半折（`vertical-viewport-segments: 2`）切为上半屏纯视频＋下半屏深色播控与面板台。
-- Duo 内屏的右侧面板保持固定内容宽度，开合与视频区域同步；收起时内容随面板退场，但立即停止接收点按和返回操作。旋转或开启系统「减少动态效果」时不播放侧栏过渡。「更多」中的「播放设置」仍是独立弹层，避开系统安全区与侧栏，书本半折时留在折痕右侧；窄栏中的「画面尺寸」可换行，设置列表可滚动。
+  不跨集；双击中间切换播放和暂停。全移动端（`isMobile`：Android、iOS 与非 PC HarmonyOS）统一采用全屏直达长按调速（已移除播放轮盘）：
+  在播放画面任意位置长按 280 毫秒（0 像素拖动）立即以临时倍速（`1.5× / 2× / 2.5× / 3×`，基准倍速 `<2×` 从 `2×` 起、`2×` 至 `<2.5×` 从 `2.5×` 起、`≥2.5×`（含 `3×`）从 `3×` 起，避免在 `3×` 基速下长按降速）加速播放，覆盖竖屏、原生横屏与 CSS 旋转全屏（暂停态与已锁定时不重复触发）。
+  不松手向右滑加档、向左滑减档，每 28 CSS 像素换一档；横向为主的斜滑也可换档，并在转向时重置低点基线，避免横滑略微擦过锁定线就误触发锁定。反向滑动超过防抖阈值后，从转向点重新计算换档位移，不必先退回上一次换档位置。
+  锁定支持两条路径：顶部 36% 锁定区（从下方主动上滑 ≥22 CSS 像素进入锁定区，或在锁定区内起手后陡峭上滑 ≥15 CSS 像素），以及单手友好的相对上滑（任意位置从低点相对上滑 ≥64 CSS 像素且纵向为主）。**未进入待锁态时松手一律恢复原倍速，不会误锁或改写基准倍速**；待锁后向下回拉 ≥24 CSS 像素并离开顶部锁定区立即取消待锁且不换档，松手恢复原倍速；待锁态松手才锁定为当前视频锁定倍速。
+  调速与待锁定状态使用同一个半透明胶囊显示，不增加全屏遮罩或模糊；它始终位于播放画面的上方中央、现有顶部控件下方，竖屏、系统横屏和 CSS 旋转回退使用一致的画面相对位置，安全区随播放器方向换算。锁定后胶囊保留在同一位置，可点击范围宽、高均不少于 44 CSS 像素；点击锁定倍速胶囊、另选倍速、切换条目或离开播放器会解除锁定。
+  移动播放画面从手指按下起使用 `touch-action: none`，不让原生滚动接管正在调速的触摸；未进入长按时，横向拖进度、双指缩放与普通纵划切集／切剧继续沿用原有规则。CSS 旋转舞台（`.fs-landscape`）上的分区和滑动判定统一经 `getHoldPoint` 换算到播放器坐标（rotate(90deg)：播放器 x=屏幕 dy、y=屏幕 -dx），真实横屏直接使用播放器坐标；转屏、失焦或双指接入取消未完成的手势。首次播放时显示一次「播放手势」引导（提示「长按加速，左右滑调速，上滑锁定」）。
+- 移动端播放 HUD 入口与快捷控制中心（Android、iOS、非 PC HarmonyOS 保持一致）：
+  - 顶部右侧 [`FeedMobileTopTools`](../../src/features/feed/FeedPlayerShellChrome.tsx) 的 `HD`/`SD` 徽章在存在可用 HEVC 流且与标准流不同时可直接点击切换 `preferHevc`；全屏顶部右侧补齐「静音」「锁定屏幕」（受画面按钮显隐控制）与常驻「更多（···）」，全屏左上角标题与集数胶囊可点击分别直达「详情」与「选集」抽屉（清屏侧边浮锁 `.mobile-clean-lock` 仅保留在非全屏清屏态，避免全屏重复；`<= 360px` 窄竖屏全屏自动收紧顶栏工具与返回钮尺寸并允许集数胶囊弹性截断以防重叠）；横屏全屏底部控制行在多集视频存在下一集时提供「下一集」按钮（窄竖屏全屏保持单行防挤出，仍可通过竖滑切集与顶栏集数胶囊切集；严格按 `episodes` 数组顺序定位下一项，不做 `ep + 1` 算术假设）；桌面 `PlayerControls`、移动端全屏、坐姿半折与内嵌 `Player` 倍速序列统一通过 [`playbackRates.ts`](../../src/features/playback/playbackRates.ts) 对齐至 `3×`（全屏与坐姿半折倍速钮基于当前实际生效倍速 `effRate` 轮换并同步解除长按锁速），内嵌 `Player` 在活跃且未锁定、焦点非输入框时提供与 Feed 一致的 `Space`/`K`、`←`/`→`、`M`、`F`、`[`/`]`、`R` 键盘快捷键。
+  - [`DuoSeatedDeck`](../../src/features/feed/DuoSeatedDeck.tsx) 坐姿半折控制栏在视频与无视频图文帖下均补齐「更多（···）」入口（媒体按钮行支持折行防窄屏溢出）。
+  - [`PlaybackSettingsPanel`](../../src/features/feed/PlaybackSettingsPanel.tsx)（「更多」）分为上下两段：上方 4 列快捷操作磁贴按当前视频源 `capabilities` 与上下文动态筛选，提供「静音」「锁定屏幕」（非全屏竖屏无需先清屏即可直达）「收藏」「点赞」「评论」「划切集」「选集」「重播本集」（若用户在画面按钮中隐藏了「全屏」，也会自动补入「全屏／退出全屏」磁贴；激活态仅图标着色、标签保持 `--p-on-pc` 高对比度；其中「划切集」与竖屏底栏「上下划切集」作为全局播放偏好与「选集」一致仅按 `kind === "video" && capabilities.detail.episodes` 门控，不因单集视频或详情尚未返回而隐藏），不渲染 iOS 失效的软件音量滑杆；下方提供「优先高清」、适用场景下的「画面尺寸」与完整 `0.5×`–`3×` 倍速选择（反映当前实际生效倍速 `effRate`，含长按锁定态；CSS 旋转 `.fs-landscape` 抽屉与原生横屏共用紧凑行高以免裁切倍速栏）。
+  - 全移动端均可在「设置 → 播放控件」（[`PlaybackControlSettings`](../../src/features/settings/PlaybackControlSettings.tsx)）独立显示或隐藏点赞、收藏、评论、选集、静音、上下划切集、全屏、倍速、锁定屏幕等画面按钮，并提供「极简画面」预设与「恢复画面按钮」一键恢复；「更多」（`settings`）在界面与存储归一化（[`playbackControls.ts`](../../src/shared/model/playbackControls.ts)）双向锁死为常驻不可隐藏，确保隐藏画面按钮后始终可从「更多」快捷控制中心触发。
+  - 移动端 `<video>.volume` 在 [`VideoSurface`](../../src/features/playback/VideoSurface.tsx)、[`Feed`](../../src/features/feed/Feed.tsx) 与 [`Posts`](../../src/features/posts/Posts.tsx) 与桌面持久化 `volume` 解耦，固定使用 `1.0` 软件增益并配合 `muted` 开关与系统硬件音量键，避免旧版遗留低音量值导致移动端静音孤儿态。
+- 移动端/平板横屏全屏仅在播放页活跃期间由竖屏真实旋转至横屏时自动触发（横屏旋回竖屏自动退出；过滤输入法导致的纯高度收缩）；横屏冷启动、从其他页面切回首页或点开视频时仅同步视口方向基线而不默认进全屏，退出全屏时也仅在进入时曾主动旋转竖屏的情况下才恢复竖屏方向（`useFeedViewport.ts` / `useFsOrientation.ts` / `mobileOrientation.ts`；其中 `setMobileOrientation` 与 `setMobileImmersive` 统一先派发 `set_orientation` / `set_immersive` Tauri IPC 同步 iOS 与 HarmonyOS 原生方向及沉浸系统栏，Android 继续走 `__HG_ANDROID__` 桥接）。`useFeedViewport` 联合监听 `resize`、`orientationchange`、`visualViewport.resize` 与 `matchMedia("(orientation: landscape)")`，在旋转／形态切换期短暂暂停列表 `scroll-snap` 与面板位置过渡（`data-orient-transition`）并以 `useLayoutEffect` 在绘制前结合 `ResizeObserver` 立即按 `idxRef.current * clientHeight`（全屏为 `0`）重锚 `scrollTop`，绝不在旋转回调中用 `scrollTop / clientHeight` 反算 `index`，防止非首条视频自动或手动切横屏时跳到其他视频或产生布局撕裂（#337）；同时 `!active` 时仅更新视口尺寸基线并早退而不改写 `panel`/`fs` 或触发 `keepAlive`，退出全屏后阻断横屏态 `coalescedMediaFlip` 并在存在 `__HG_ANDROID__.setOrientation` 桥接时于短暂退出窗口内抑制 450ms 传感器回弹重入（不影响非 Android 端正常旋转）。内嵌播放器 [`useInlinePlayerFullscreen.tsx`](../../src/features/playback/useInlinePlayerFullscreen.tsx) 将沉浸/方向会话生命周期（`[full]`）与元数据方向请求（`[full, src, videoRef]`）拆离，使 `scopeKey` 稳定的分段 `src` 切换不退出全屏或重置方向，且当前已为横屏视口时不向平板/折叠屏发起 `setMobileOrientation(true/false)`。iOS 端在自动识别到 iPhone Duo 后（[`iosDuo.ts`](../../src/shared/lib/iosDuo.ts) / [`DuoSeatedDeck.tsx`](../../src/features/feed/DuoSeatedDeck.tsx)），外屏展开至 7.58" 内屏或内屏横竖转屏不强制锁全屏、事件回调与 effect 同步维护 `lastDuoRef` 并确保由内屏（含 `inner-port`）合盖回外屏时显式退出全屏（`setFs(false)`）且收起停靠面板、复用同一 `<video>` 不断流；内屏全开打开「详情／选集／评论／图文」右侧停靠约 1/3、书本半折（`horizontal-viewport-segments: 2`）扩宽至 1/2 对齐中折痕；坐姿半折（`vertical-viewport-segments: 2`）切为上半屏纯视频＋下半屏深色播控与面板台（`.duo-seated-deck` 在浅色主题下保留深色语义、玻璃与 `.article-body` 变量集，支持无视频图文帖查看与详情 tab 触发 `api.related(curId)`）。
+- Duo 内屏的右侧面板保持固定内容宽度，开合与视频区域同步（左侧舞台 `.feed-left-stage` 置 `--feed-sar: 0px`，`.feed-mobile-top-tools` 保留在 `inert={controlsLocked}` 之外并贴左侧舞台右上角避开侧栏与折痕）；收起时内容随面板退场，但立即停止接收点按和返回操作。旋转或开启系统「减少动态效果」时不播放侧栏过渡。「更多」中的「播放设置」仍是独立弹层，避开系统安全区与侧栏，书本半折时留在折痕右侧；窄栏中的「画面尺寸」可换行，设置列表可滚动。
 - Duo 原生折痕区域优先于 WebKit 信号。横向折痕启用上屏视频和下屏播控，竖向折痕保留左右布局；画面和控件使用折痕的实际边界。iOS 开启「播放诊断日志」后，前台播放心跳额外记录视频帧提交、解码（若系统提供）与掉帧计数；布局日志记录 Duo 姿态。帧回调只能证明视频帧已提交给合成器，最终画面以真机录屏为准。
 - 标准版与 TV 的「画面增强」共用 [`PictureEnhancementCanvas`](../../src/features/playback/PictureEnhancementCanvas.tsx)，
-  每帧仅执行一次自适应锐化，低分辨率同时适度放大。启用时先显示原画，根据视频的实际帧率采样，增强输出持续跟上才显示增强画面。
-  WebGL 2 用同步对象，WebGL 1 用可用的异步查询扩展，每次最多提交一帧。缺少可靠的视频帧回调或 GPU 完成信号、
-  遇到纹理错误或跟不上播放时，当前播放会话只显示原画并停止增强工作。回退跨旋转、折叠、快进和暂时失活保留，
-  切集或用户主动关闭再开启可重新判定。尺寸只按源视频分配，折叠和旋转由显示端适配。
-  Linux WebKitGTK 沿用原画，避开该宿主已有的硬件视频取帧兼容问题。标准版强度控制锐化幅度，TV 使用标准强度。
+  每帧仅执行一次自适应锐化（片元着色器在支持 `GL_FRAGMENT_PRECISION_HIGH` 的设备上使用 `highp float`），低分辨率同时适度放大。启用时先显示原画，根据 `mediaTime` 结合 `playbackRate` 校准并持续平滑源帧间隔 `frameMs`，增强输出持续跟上才显示增强画面并递增 `dataset.frames`。
+  WebGL 2 用同步对象，WebGL 1 用可用的异步查询扩展，每次最多提交一帧。看门狗与渲染回调在超时或预算判定前先 `poll()` GPU 完成信号、在成功完成帧时清零连续超时计数 `late`，并遵守 `!video.ended`；缺少可靠的视频帧回调或 GPU 完成信号、
+  遇到纹理错误或跟不上播放时，当前播放会话只显示原画并停止增强工作（同时调用 `WEBGL_lose_context.loseContext()` 并归零 `canvas` 尺寸释放上下文与显存）。仅 `emptied`（及视频 `0×0` 尺寸）重置校准到 `probing`；`ratechange` 按倍速比缩放 `frameMs` 保持增强连续，`seeking` 暂隐而在 `seeked`（含暂停态同帧 `rAF` 重绘）立即恢复、`pause`/`waiting`/`ended`/`document.hidden` 或宿主零尺寸期间停止 `setInterval` 与 `rVFC` 定时器并在恢复后重新校准/续接，不再因常规交互触发 2 秒重采样闪烁。
+  `VideoSurface` 宿主容器自带内联 `position: relative; isolation: isolate; width: 100%; height: 100%; z-index: 0`（`<video>` `z-index: 1`），TV 版 `src/tv/tv.css` 补充 `.relative`/`.isolate`/`.w-full`/`.h-full` 且 `src/tv/player/player.css` 显式规定 `.tv-player-surface`（1）、`.tv-player-controls`（2）、`.tv-player-loading`/`.tv-player-message`（3）、`.tv-player-notice`（4）、`.tv-player-outro-bar`（5）层级，保证无 Tailwind 的 TV 端不会让增强画布盖住播控界面。
+  [`isPictureEnhanceSupported()`](../../src/shared/api/api.ts)（`!isLinuxWebKit`）在 Linux WebKitGTK 上跳过增强渲染并隐藏标准版与 TV 设置页开关（保留既有本地偏好不删）。标准版强度控制锐化幅度，TV 使用标准强度。
+  隐藏 `?sr=` 测试态使用的 [`SuperResolutionCanvas`](../../src/features/playback/SuperResolutionCanvas.tsx) 在默认 `preserveDrawingBuffer: false` 下，当 `checkRender()` 将画布从隐藏切为 `display: block` 时会在同一 `rAF` 合成周期立即重绘，且 `draw()` 仅在画布可见且同帧时跳过暂停重绘。
   这些变化只影响画面输出，本地播放诊断可记录增强启用、回退及其原因。
 - 手动点「全屏」与系统旋转都以已经激活的剧集为锚点，不提交旋转、回弹或尚未落定的列表滑动
   （#350、#337）。进出移动沉浸全屏与桌面窗口全屏都会取消待定切剧；Windows 仍走原生窗口全屏，
   只展示当前条目（#270）。全屏以外，几何和目标条目都稳定的列表滑动仍可切剧。
 - 媒体错误：hls fatal 与原生 `mediaErrorMessage` 均经 `formatErrorWithCode` 输出统一媒体代号
-  （`MEDIA_NET`/`MEDIA_DECODE`/`MEDIA_UNSUPPORTED`/`MEDIA_ERR`），诊断细节写入 `window.__hlsErr` 与日志；
+  （`HTTP_403`/`HTTP_451`/`HTTP_404`/`HTTP_410`/`HTTP_504`/`MEDIA_TIMEOUT`/`MEDIA_NET`/`MEDIA_DECODE`/`MEDIA_UNSUPPORTED`/`MEDIA_ERR`），诊断细节写入 `window.__hlsErr` 与日志；
   手动重试走同一个 `useProxyPlaybackRecovery` 路径。
-- 移动端「平衡音量」（`balanceVolume.ts`，`hghubx_app_v1.balanceVolume`，默认 `false`）：仅在支持 MSE + Web Audio 的移动端环境展示入口并启用；首次显式手势解锁 `AudioContext` 后挂接输入侧原始 RMS 分析、扣除 `video.volume` 偏移的慢速 AGC 与峰值限幅器；跨源无 CORS / 原生非 `blob:` 源不挂接 `MediaElementAudioSourceNode`（标记 `unsupported`），页面失活或暂停时停止采样定时器并在无在播元素时挂起 `AudioContext`。
+- 「平衡音量」（`balanceVolume.ts`，`hghubx_app_v1.balanceVolume`，默认 `false`）：在支持 MSE + Web Audio 的桌面端（Windows WebView2、macOS WKWebView、Chromium Linux）与移动端（Android、HarmonyOS）设置页展示入口并应用于 Feed 与图文内嵌 `Player`（排除 iOS 原生 AVPlayer 与 Linux WebKitGTK，且运行期 `setBalanceVolume` 同步按 `isBalanceVolumeSupported()` 兜底标记 `unsupported`）；首次有效手势（`pointerdown`／`click`／`keydown`／`touchend`，在 `AudioContext` 进入 `running` 前保持监听）解锁后挂接输入侧原始 RMS 分析、扣除 `video.volume` 偏移的慢速 AGC 与峰值限幅器；切换音量／静音（`volumechange`）、重新挂接或切源（`loadstart` 重置增益与统计）后等待 180ms 缓冲区稳定再采样；跨源无 CORS 源不挂接 `MediaElementAudioSourceNode`（标记 `unsupported`），页面失活或暂停时停止采样定时器并在无在播元素时挂起 `AudioContext`。
 - 自定义「跳过片头 / 跳过片尾」（仅在设置页 [`SkipIntroOutroSetting.tsx`](../../src/features/settings/SkipIntroOutroSetting.tsx) 与 TV 端 [`src/tv/SettingsPage.tsx`](../../src/tv/SettingsPage.tsx) 调整，分别持久化于 `hghubx_app_v1` 与 `hghubx_tv_playback_v1` 的 `skipIntroSecs` / `skipOutroSecs`，范围 `0–600` 秒、默认 `0`）：标准版 `Feed` 通过 `VideoSurface` 的 `skipTiming`（单集/末集 `"intro"`，有下一集 `"both"`）驱动，TV 端由 [`src/tv/PlayerPage.tsx`](../../src/tv/PlayerPage.tsx) 驱动；历史续播、代理/切页恢复或用户手动拖动优先于自动跳过，且仅在总时长至少比跳过区间多 15 秒时触发；无下一集时片尾跳过不提前中断播放（TV 端片尾跳过还需同时开启「作品内自动续集」`autoplayNext`）；到达片尾窗口时先展示 5 秒可取消倒计时提示（支持「取消」或「立即下一集」，TV 端按返回键也可直接取消；暂停、拖动或失活时自动取消倒计时），取消后本集不再重复触发。
 - 「OLED 防烧屏」（[`OledBurnInGuard.tsx`](../../src/shared/ui/OledBurnInGuard.tsx)，默认关闭）：保留静态
   界面位移与待机暗屏；暂停／静止时，标准版在无操作 3 分钟后、TV 版在 2 分钟后开启暗屏遮罩。
+  TV 版经 [`src/tv/remote.ts`](../../src/tv/remote.ts) 的 `subscribeRemoteActivity` 与 `registerRemoteInterceptor` 接入统一遥控器控制器（保持每 WebView 单一键盘监听）：遥控器按键操作会重置待机计时，暗屏遮罩激活期间任意遥控器按键与原生 `app/back-button` 返回事件均在模态框、长按与页面栈之前被最先消费以唤醒画面，不透传触发下层焦点移动、确认或退出应用。
   播放控件只由上述闲置设置淡化与隐藏，不再受防烧屏的播放淡化计时影响。TV 版播放控件沿用原规则。
 
 ## 约束与失败行为
@@ -184,20 +195,27 @@
 
 ```sh
 pnpm build
+pnpm test:playback-lock
 pnpm test:playback --scenarios seek,legacy,lifecycle,gesture,proxy,portrait-fit,ios-native,recovery,review,tv
 pnpm test:playback --scenarios fullscreen-identity
+pnpm test:playback --scenarios super-resolution,super-resolution-2x,super-resolution-detail
+node scripts/test-picture-enhancement.mjs
+pnpm test:home-controls
+pnpm test:ui-resilience
 node scripts/test-ios-native-media.mjs
+node scripts/test-mobile-orientation.mjs
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
 
+`pnpm test:playback-lock`（[`scripts/test-playback-lock.mjs`](../../scripts/test-playback-lock.mjs)）用于回归验证 `PlaybackLock` 的 `nudge` 计时（含高频重渲染与动态切换 `hideUnlockUntilTapped`）、桌面 2.2 秒视觉隐藏后 `Tab` 焦点可达与不困焦、盲点防误触与遮罩拖出/快速 `Tab` 放行、`Space`/`Enter` 解锁、悬停/聚焦分离及 `active=false` 下的 `inert` 重置。
 `pnpm test:playback` 使用本地 HLS fixture，需要 FFmpeg 和 Chromium；它不能替代
 iOS WKWebView、Android WebView、Linux GStreamer 的实机矩阵。`test:ios-native-media`
 检查前端传输契约，不证明真机 AVFoundation 已通过。上述命令是验证入口，不代表本轮已经运行。
-现有 [`gesture` 场景](../../scripts/test-playback.mjs) 通过 Chromium 触摸输入检查上滑进入锁定区时不误切剧、
-横向为主的斜滑加档、反向降档，以及区外松手恢复原倍速。
+现有 [`gesture` 场景](../../scripts/test-playback.mjs) 通过 Chromium 触摸输入检查全屏直达长按 280ms 零位移进入 2×、
+横向为主的斜滑加档与反向降档、顶部 36% 锁定区与单手相对上滑 ≥64px 待锁及向下回拉取消、以及在锁定态松手才锁定。
 `fullscreen-identity` 属于标准版 CI 核心分片：从第 2 条视频验证手动全屏前的过时滚动偏移、
 CSS 横屏到系统横屏、自动旋转回合和退出时的列表重锚；Windows 分支验证窗口全屏调用、
 活动条目的可见性与全屏合成样式，不验证 WebView2 硬件叠加层。
-`tv` 场景入口是 `scripts/test-tv-remote.mjs`（mock Tauri IPC、真实 TV bootstrap）。视口 resize 后
+`tv` 场景入口是 `scripts/test-tv-remote.mjs`（mock Tauri IPC、真实 TV bootstrap，含 `picture-enhancement-tv-stacking` 验证 TV 端 `isolate` 分层、`/seg` `crossOrigin="anonymous"` 与增强画布持续出帧）。视口 resize 后
 必须等焦点提交并断言 `activeElement` 命中目标控件（未命中重试一次），再读焦点派生样式；
 不得在与 resize 同一次 evaluate 里同步断言 `:focus` 样式。

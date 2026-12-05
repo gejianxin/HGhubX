@@ -26,6 +26,7 @@ export const isHarmony = /OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
 export const isLinux = !isAndroid && !isIos && !isMacos && !isHarmony && /Linux|X11/i.test(ua);
 /** Linux 桌面 WebKitGTK 宿主（区别于 Linux 下的 Chromium 自动化测试环境）。 */
 export const isLinuxWebKit = isLinux && !/Chrome|Chromium|Edg\//i.test(ua);
+export function isPictureEnhanceSupported(): boolean { return !isLinuxWebKit; }
 export const platform: "android" | "ios" | "windows" | "macos" | "linux" | "harmony" =
   isAndroid ? "android" : isIos ? "ios" : isHarmony ? "harmony" : isMacos ? "macos" : isLinux ? "linux" : "windows";
 /** WebView 内核版本：能不能走 MSE、能解哪些封装，是「无法播放」的首要判据。
@@ -321,7 +322,7 @@ export const api = {
   cancelDesktopUpdate: (attemptId: number) => invoke<boolean>("cancel_desktop_update", { attemptId }),
   openUrl: (url: string) => call<void>("open_url", { url }),
 
-  /* 视频离线下载（纯 Rust HLS 分片合并） */
+  /* 视频离线下载（纯 Rust HLS 分片合并 + TS→MP4 转换 + 自定义目录） */
   downloadStart: (url: string, title: string, subtitle?: string) =>
     call<DownloadTask>("download_start", { url, title, subtitle: subtitle ?? null }),
   downloadSeries: (videoId: number, title: string, episodes: number[], preferHevc = false) =>
@@ -337,6 +338,15 @@ export const api = {
   downloadConvert: (id: string, format: "mp4" | "ts" | "mkv" | "mov") =>
     call<DownloadTask>("download_convert", { id, format }),
   downloadOpenDir: () => call<void>("download_open_dir"),
+
+  /* 官方语言包：仅拉取官方 Release 目录与下载校验，不开放任意第三方 URL / 文件导入 */
+  i18nFetchRegistry: (forceRefresh = false) =>
+    call<I18nRegistrySnapshot>("i18n_fetch_registry", { forceRefresh }),
+  i18nDownloadPack: (locale: string) =>
+    call<I18nInstalledPack>("i18n_download_pack", { locale }),
+  i18nListInstalled: () => call<I18nInstalledPack[]>("i18n_list_installed"),
+  i18nReadPack: (locale: string) => call<I18nLoadedPack>("i18n_read_pack", { locale }),
+  i18nRemovePack: (locale: string) => call<I18nInstalledPack[]>("i18n_remove_pack", { locale }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
@@ -663,6 +673,70 @@ export type LanPushStatus = {
   lastSync?: TvSyncEnvelope | null;
 };
 
+/* ── 官方语言包 ─────────────────────────────────────────── */
+
+export type I18nRegistryPack = {
+  locale: string;
+  name: string;
+  nativeName: string;
+  htmlLang: string;
+  dir: string;
+  tier: "official" | "community" | string;
+  packVersion: string;
+  author: string;
+  translatedKeys: number;
+  totalKeys: number;
+  coverage: number;
+  sizeBytes: number;
+  fileSha256: string;
+  asset: string;
+};
+
+export type I18nRegistrySnapshot = {
+  revision: number;
+  generatedAt: string;
+  sourceKeyCount: number;
+  packs: I18nRegistryPack[];
+  stale: boolean;
+  verifiedSignature: boolean;
+  fetchedAt: number;
+};
+
+export type I18nInstalledPack = {
+  locale: string;
+  name: string;
+  nativeName: string;
+  htmlLang: string;
+  dir: string;
+  packVersion: string;
+  author: string;
+  fileSha256: string;
+  sizeBytes: number;
+  installedAt: number;
+  coverage?: number;
+  tier?: string;
+};
+
+export type I18nLoadedPack = {
+  locale: string;
+  name: string;
+  nativeName: string;
+  htmlLang: string;
+  dir: string;
+  packVersion: string;
+  author: string;
+  fileSha256: string;
+  messages: Record<string, string>;
+};
+
+export type I18nDownloadProgress = {
+  locale: string;
+  phase: "connecting" | "downloading" | "verifying" | "saving" | "ready" | "error";
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+};
+
 /** `https://a.b/c` → `a.b`（线路展示用） */
 export const hostOf = (url: string) => {
   try { return new URL(url).host; } catch { return url.replace(/^https?:\/\//, "").replace(/\/.*$/, ""); }
@@ -722,8 +796,8 @@ export async function selfTest(): Promise<string> {
 
 export const fmt = (n: number | undefined) => {
   const v = Number(n) || 0;
-  if (v >= 100_000_000) return tr("{0}亿", (v / 100_000_000).toFixed(1).replace(/\.0$/, ""));
-  if (v >= 10_000) return tr("{0}万", (v / 10_000).toFixed(1).replace(/\.0$/, ""));
+  if (v >= 100_000_000) return tr("shared.n00m", (v / 100_000_000).toFixed(1).replace(/\.0$/, ""));
+  if (v >= 10_000) return tr("shared.n0k", (v / 10_000).toFixed(1).replace(/\.0$/, ""));
   return String(v);
 };
 

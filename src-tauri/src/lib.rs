@@ -5,11 +5,14 @@ mod authors;
 mod cache;
 mod download;
 mod env;
+mod i18n_packs;
 mod lines;
 mod logging;
 mod media;
 mod media_dns;
 mod media_prefetch;
+mod media_range;
+mod media_referer;
 mod media_stats;
 mod net;
 mod net_diag;
@@ -81,8 +84,9 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
         "media_rx_bytes" => Ok(json!(media_stats::media_rx_bytes())),
         "playback_log_status" => to_json(playback_log::playback_log_status()),
         "playback_log_set" => to_json(playback_log::playback_log_set(arg(&body, "enabled", "enabled")?)),
+        "playback_log_set_limit" => to_json(playback_log::playback_log_set_limit(arg(&body, "limitMb", "limit_mb")?)),
+        "playback_log_clear" => to_json(playback_log::playback_log_clear()),
         "playback_log_write" => to_json(playback_log::playback_log_write(arg(&body, "entries", "entries")?)),
-        "playback_log_read" => to_json(playback_log::playback_log_read()),
         "playback_log_export_full" => to_json(
             playback_log::playback_log_export_full(
                 &ctx,
@@ -91,9 +95,13 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             )
             .await,
         ),
-        "playback_log_reveal_export" => {
-            to_json(playback_log::playback_log_reveal_export(opt_arg(&body, "title", "title")?).await)
-        }
+        "playback_log_reveal_export" => to_json(
+            playback_log::playback_log_reveal_export(
+                &ctx,
+                opt_arg(&body, "title", "title")?,
+            )
+            .await,
+        ),
         "security_set" => to_json(api::platform::security_set(arg(&body, "strict", "strict")?).await),
         "debug_log" => to_json(api::platform::debug_log(&ctx, arg(&body, "msg", "msg")?).await),
         "net_diag" => api::platform::net_diag().await,
@@ -466,6 +474,37 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await,
         ),
         "source_take_deep_link" => Ok(json!(source::commands::source_take_deep_link())),
+        "source_peek_file_import" => Ok(json!(source::file_import::source_peek_file_import())),
+        "source_ack_file_import" => Ok(json!(source::file_import::source_ack_file_import(arg(&body, "id", "id")?))),
+        "i18n_fetch_registry" => to_json(
+            i18n_packs::commands::i18n_fetch_registry(
+                &ctx,
+                opt_arg(&body, "forceRefresh", "force_refresh")?,
+            )
+            .await,
+        ),
+        "i18n_download_pack" => to_json(
+            i18n_packs::commands::i18n_download_pack(
+                &ctx,
+                arg(&body, "locale", "locale")?,
+            )
+            .await,
+        ),
+        "i18n_list_installed" => to_json(i18n_packs::commands::i18n_list_installed(&ctx).await),
+        "i18n_read_pack" => to_json(
+            i18n_packs::commands::i18n_read_pack(
+                &ctx,
+                arg(&body, "locale", "locale")?,
+            )
+            .await,
+        ),
+        "i18n_remove_pack" => to_json(
+            i18n_packs::commands::i18n_remove_pack(
+                &ctx,
+                arg(&body, "locale", "locale")?,
+            )
+            .await,
+        ),
         "source_lan_push_start" => to_json(source::lan_push::source_lan_push_start(ctx).await),
         "source_lan_push_stop" => to_json(source::lan_push::source_lan_push_stop()),
         "source_lan_push_status" => to_json(source::lan_push::source_lan_push_status()),
@@ -746,6 +785,7 @@ async fn prepare_server(requested_port: Option<u16>) -> (tokio::net::TcpListener
     cache::bind(&data_dir);
     playback_log::bind(&data_dir);
     download::bind(&data_dir);
+    i18n_packs::bind(&data_dir);
     source::bind(&data_dir);
 
     let api = Arc::new(Api::new());

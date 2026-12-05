@@ -1,6 +1,7 @@
 //! Sandboxed video-source plugin runtime, Ed25519 verification, share-code codec, and atomic store.
 
 pub(crate) mod commands;
+pub(crate) mod file_import;
 pub(crate) mod lan_push;
 pub(crate) mod manifest;
 pub(crate) mod peer_store;
@@ -47,13 +48,14 @@ pub fn bind(app_data_dir: &Path) {
     seed_default_source_if_empty();
     let origin = active_default_origin();
     if !origin.is_empty() && crate::net::base().is_empty() {
-        crate::net::sync_base_for_source(&origin);
+        crate::net::sync_base_for_source(&origin, true);
     }
 }
 
 #[allow(unused_imports)]
 pub(crate) use commands::{
-    active_default_origin, active_image_decrypt, active_origins, active_source_id, invoke_active,
+    accepts_persisted_line, active_allowed_origins, active_default_origin, active_image_decrypt,
+    active_origins, active_source_id, active_source_id_opt, active_supports_account, invoke_active,
 };
 
 #[cfg(test)]

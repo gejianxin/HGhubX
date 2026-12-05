@@ -1,7 +1,7 @@
 import { Button, Image, Surface } from "./ios/controls";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { coverCandidates, platform } from "../api/api";
+import { coverCandidates } from "../api/api";
 import { getFullscreenElement, onFullscreenChange } from "../lib/fullscreen";
 export { Sheet, Modal } from "./ios/overlays";
 import { useToasts } from "../model/store";
@@ -29,12 +29,12 @@ export function Avatar({ hue = 250, icon, name, size = 40, ring = false, classNa
 }
 
 /* ——— 开关 ——— */
-export function Toggle({ on, onChange, label, disabled = false, desktop = false }: {
+export function Toggle({ on, onChange, label, disabled = false }: {
   on: boolean; onChange: (b: boolean) => void; label?: string; disabled?: boolean; desktop?: boolean;
 }) {
   return (
     <Button disabled={disabled} onClick={() => onChange(!on)} role="switch" aria-checked={on} aria-label={label}
-      className="ios-switch" data-platform={desktop ? "desktop" : platform} data-state={on ? "on" : "off"}>
+      className="ios-switch" data-state={on ? "on" : "off"}>
       <span className="ios-switch-track" aria-hidden="true">
         <span className="ios-switch-thumb">
           <ICheck size={14} className="ios-switch-mark is-on" />
@@ -46,8 +46,8 @@ export function Toggle({ on, onChange, label, disabled = false, desktop = false 
 }
 
 /* ——— 空状态 ——— */
-export function Empty({ icon, title, sub, action, onAction }: {
-  icon: React.ReactNode; title: string; sub?: string; action?: string; onAction?: () => void;
+export function Empty({ icon, title, sub, action, onAction, children }: {
+  icon: React.ReactNode; title: string; sub?: string; action?: string; onAction?: () => void; children?: React.ReactNode;
 }) {
   return (
     <div className="ios-empty flex flex-col items-center justify-center py-16 px-8 text-center a-rise">
@@ -57,6 +57,7 @@ export function Empty({ icon, title, sub, action, onAction }: {
       {action && (
         <Button onClick={onAction} className="mt-5 px-6 h-10 rounded-(--r-ctl) bg-primary text-on-primary text-[14px] font-bold pressable">{action}</Button>
       )}
+      {children}
     </div>
   );
 }
@@ -115,7 +116,7 @@ export function ToastHost() {
             </span>
             <div className="min-w-0">
               <div className="text-[14px] font-semibold text-on leading-tight">
-                {t.line.region === "cn" ? tr("国内线路") : tr("国外线路")}
+                {t.line.region === "cn" ? tr("shared.cnLine") : tr("shared.intlLine")}
               </div>
               <div className="text-[12px] text-dim leading-tight mt-0.5 truncate">{t.line.host}</div>
             </div>
@@ -152,16 +153,16 @@ export function ToastHost() {
 }
 
 /* ——— 图片（骨架 + 渐显，自动走本地解密协议） ——— */
-export function Img({ src, fallbacks, alt = "", className = "", eager = false, raw = false, loadingIndicator = false }: {
-  src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; raw?: boolean; loadingIndicator?: boolean;
+export function Img({ src, fallbacks, alt = "", className = "", eager = false, fetchPriority, raw = false, loadingIndicator = false }: {
+  src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; fetchPriority?: "high" | "low" | "auto"; raw?: boolean; loadingIndicator?: boolean;
 }) {
   const urls = coverCandidates(src, fallbacks, raw);
   // 每个候选列表独立持有状态，避免换图后的 effect 把缓存命中的 onLoad 重置掉。
-  return <ImageLoad key={urls.join("\n")} urls={urls} alt={alt} className={className} eager={eager} raw={raw} loadingIndicator={loadingIndicator} />;
+  return <ImageLoad key={urls.join("\n")} urls={urls} alt={alt} className={className} eager={eager} fetchPriority={fetchPriority} raw={raw} loadingIndicator={loadingIndicator} />;
 }
 
-function ImageLoad({ urls, alt, className, eager, raw, loadingIndicator }: {
-  urls: string[]; alt: string; className: string; eager: boolean; raw: boolean; loadingIndicator: boolean;
+function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingIndicator }: {
+  urls: string[]; alt: string; className: string; eager: boolean; fetchPriority?: "high" | "low" | "auto"; raw: boolean; loadingIndicator: boolean;
 }) {
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
@@ -181,9 +182,9 @@ function ImageLoad({ urls, alt, className, eager, raw, loadingIndicator }: {
   return (
     <div className={`ios-image absolute inset-0 overflow-hidden ${className}`} data-ui="image-frame">
       {!ok && !err && <div className="absolute inset-0 shimmer" />}
-      {loadingIndicator && !ok && <div className="absolute inset-0 grid place-items-center"><Loader label={tr("封面加载中")} /></div>}
-      {err && !loadingIndicator && <div className="ios-image-error" role="img" aria-label={alt || tr("封面暂不可用")}>HG</div>}
-      {url && <Image src={retryUrl} alt={alt} loading={eager ? "eager" : "lazy"}
+      {loadingIndicator && !ok && <div className="absolute inset-0 grid place-items-center"><Loader label={tr("shared.loadingCover")} /></div>}
+      {err && !loadingIndicator && <div className="ios-image-error" role="img" aria-label={alt || tr("shared.coverUnavailable")}>HG</div>}
+      {url && <Image src={retryUrl} alt={alt} loading={eager ? "eager" : "lazy"} fetchPriority={fetchPriority}
         onLoad={() => { setOk(true); setErr(false); }}
         onError={handleError}
         className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />}

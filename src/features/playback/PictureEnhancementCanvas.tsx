@@ -20,11 +20,16 @@ const SAMPLE_MS = 1400;
 const MIN_COVERAGE = 0.93;
 const WARM_UP_LIMIT_MS = 500;
 const PIXEL_BUDGET = 1920 * 1080;
-const SAMPLE_RESET_EVENTS = ["pause", "seeking", "waiting", "emptied", "resize", "ratechange"];
 const STRENGTH: Record<EnhanceStrength, number> = { standard: 0.12, strong: 0.16, extreme: 0.20 };
 
-const FRAGMENT = `
+const FRAGMENT_PRECISION = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif`;
+
+const FRAGMENT = `
 VARYING vec2 uv;
 uniform sampler2D source;
 uniform vec2 texel;
@@ -91,12 +96,21 @@ function createRenderer(canvas: HTMLCanvasElement) {
   const gl2 = canvas.getContext("webgl2", options) as WebGL2RenderingContext | null;
   const gl = gl2 ?? (canvas.getContext("webgl", options) as WebGLRenderingContext | null);
   if (!gl) return null;
+  const releaseContext = () => {
+    if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
+    canvas.width = 0;
+    canvas.height = 0;
+  };
   const completion = frameCompletion(gl, gl2);
-  if (!completion) return null;
+  if (!completion) {
+    releaseContext();
+    return null;
+  }
   const version = gl2 ? "#version 300 es\n" : "";
   const out = gl2 ? "out" : "varying";
   const input = gl2 ? "in" : "attribute";
   const vertex = shader(gl, gl.VERTEX_SHADER, `${version}
+    precision highp float;
     ${input} vec2 position;
     ${out} vec2 uv;
     void main() {
@@ -104,10 +118,11 @@ function createRenderer(canvas: HTMLCanvasElement) {
       uv = vec2(position.x * 0.5 + 0.5, 0.5 - position.y * 0.5);
     }`);
   const fragment = shader(gl, gl.FRAGMENT_SHADER, `${version}
+    ${FRAGMENT_PRECISION}
     #define VARYING ${gl2 ? "in" : "varying"}
     #define SAMPLE ${gl2 ? "texture" : "texture2D"}
     #define COLOR ${gl2 ? "color" : "gl_FragColor"}
-    ${gl2 ? "out mediump vec4 color;" : ""}
+    ${gl2 ? "out vec4 color;" : ""}
     ${FRAGMENT}`);
   const program = gl.createProgram();
   const points = gl.createBuffer();
@@ -117,6 +132,7 @@ function createRenderer(canvas: HTMLCanvasElement) {
     gl.deleteTexture(texture);
     gl.deleteBuffer(points);
     gl.deleteProgram(program);
+    releaseContext();
   };
   if (vertex && fragment && program) {
     gl.attachShader(program, vertex);
@@ -193,98 +209,240 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
     if (session.bypass) {
+      canvas.style.display = "none";
+      canvas.width = 0;
+      canvas.height = 0;
       canvas.dataset.pictureEnhancement = "original";
       return;
     }
     let renderer: ReturnType<typeof createRenderer> = null;
     let callback: number | undefined;
     let timer = 0;
+    let pausedDrawRaf = 0;
+    let pendingPausedDraw = false;
     let stopped = false;
+    let listenersAttached = false;
+    let resizeObserver: ResizeObserver | null = null;
     let pendingAt: number | null = null;
     let enhanced = false;
+    let frames = 0;
     let rawAt = 0;
     let rawFrame = 0;
+    let rawMediaTime = 0;
     let frameMs = 0;
     let probeAt = 0;
     let probeFrame = 0;
+    let probeMediaTime = 0;
     let completed = 0;
     let late = 0;
+    let staleTicks = 0;
     let warming = false;
     let suspended = false;
     let resumedAt = 0;
     let previousMediaTime = -1;
     let lastSubmissionTime = 0;
     let lastSubmissionVideoTime = 0;
+    let lastRate = Math.max(0.25, video.playbackRate || 1);
 
+    const isZeroSized = () => {
+      const host = canvas.parentElement;
+      return video.clientWidth <= 0 || video.clientHeight <= 0 || (host ? host.clientWidth <= 0 || host.clientHeight <= 0 : false);
+    };
+    const canRun = () =>
+      !stopped && !document.hidden && !video.paused && !video.ended && !video.seeking
+      && video.readyState >= 3 && video.videoWidth > 0 && video.videoHeight > 0 && !isZeroSized();
     const hide = () => {
-      if (enhanced) canvas.style.display = "none";
+      if (canvas.style.display !== "none") canvas.style.display = "none";
       enhanced = false;
     };
-    const reset = () => {
+    const stopPausedDraw = () => {
+      if (pausedDrawRaf) {
+        window.cancelAnimationFrame(pausedDrawRaf);
+        pausedDrawRaf = 0;
+      }
+    };
+    const stopTimers = () => {
+      if (callback !== undefined) {
+        video.cancelVideoFrameCallback?.(callback);
+        callback = undefined;
+      }
+      if (timer) {
+        window.clearInterval(timer);
+        timer = 0;
+      }
+    };
+    const settlePending = (countFrame = true): boolean => {
+      if (pendingAt === null) return true;
+      if (!renderer?.poll()) return false;
+      if (countFrame && !suspended && !warming) {
+        completed += 1;
+        if (enhanced) {
+          frames += 1;
+          canvas.dataset.frames = String(frames);
+        }
+      }
+      pendingAt = null;
+      warming = false;
+      suspended = false;
+      resumedAt = 0;
+      late = 0;
+      staleTicks = 0;
+      return true;
+    };
+    const suspendPending = () => {
+      if (pendingAt === null) {
+        warming = false;
+        suspended = false;
+        resumedAt = 0;
+        return;
+      }
+      try {
+        if (!settlePending(false)) {
+          suspended = true;
+          resumedAt = 0;
+        }
+      } catch {
+        bypass("graphics-error");
+      }
+    };
+    const resetToProbing = () => {
       hide();
+      pendingPausedDraw = false;
       canvas.dataset.pictureEnhancement = "probing";
-      rawAt = frameMs = probeAt = completed = late = 0;
+      delete canvas.dataset.frames;
+      rawAt = rawFrame = rawMediaTime = frameMs = probeAt = probeFrame = probeMediaTime = completed = late = staleTicks = frames = 0;
       previousMediaTime = -1;
+      lastSubmissionTime = 0;
+      lastSubmissionVideoTime = 0;
+      lastRate = Math.max(0.25, video.playbackRate || 1);
+      suspendPending();
     };
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      pendingPausedDraw = false;
       hide();
-      if (callback !== undefined) video.cancelVideoFrameCallback?.(callback);
-      window.clearInterval(timer);
+      stopTimers();
+      stopPausedDraw();
+      resizeObserver?.disconnect();
+      if (listenersAttached) {
+        listenersAttached = false;
+        canvas.removeEventListener("webglcontextlost", contextLost);
+        video.removeEventListener("emptied", onEmptied);
+        video.removeEventListener("seeking", onSeeking);
+        video.removeEventListener("seeked", onSeeked);
+        video.removeEventListener("ratechange", onRateChange);
+        video.removeEventListener("pause", onPauseOrWait);
+        video.removeEventListener("waiting", onPauseOrWait);
+        video.removeEventListener("ended", onPauseOrWait);
+        video.removeEventListener("play", syncTimers);
+        video.removeEventListener("playing", syncTimers);
+        video.removeEventListener("canplay", onMediaReady);
+        video.removeEventListener("loadeddata", onMediaReady);
+        video.removeEventListener("resize", onVideoResize);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       renderer?.dispose();
-      canvas.removeEventListener("webglcontextlost", contextLost);
-      for (const event of SAMPLE_RESET_EVENTS) video.removeEventListener(event, onReset);
-      document.removeEventListener("visibilitychange", onReset);
+      renderer = null;
+      canvas.width = 0;
+      canvas.height = 0;
     };
     const bypass = (reason: string) => {
       session.bypass = true;
       canvas.dataset.pictureEnhancement = "original";
+      delete canvas.dataset.frames;
       options.current.onStatus({ mode: "original", reason });
       stop();
     };
     const contextLost = () => bypass("context-lost");
-    const onReset = () => {
-      if (pendingAt !== null) {
-        suspended = true;
-        resumedAt = 0;
-      }
-      reset();
-    };
     if (typeof video.requestVideoFrameCallback !== "function") {
       bypass("frame-callback-unavailable");
       return;
     }
 
-    const render = (frame: VideoFrameCallbackMetadata) => {
-      if (stopped) return;
-      callback = video.requestVideoFrameCallback(drawFrame);
-      if (document.hidden || video.seeking || video.paused || video.readyState < 3) return;
-      const now = performance.now();
-      if (pendingAt !== null) {
-        if (!renderer?.poll()) {
-          if (!warming && ++late >= 3) bypass("missed-frame-budget");
+    const drawPausedFrame = () => {
+      pausedDrawRaf = 0;
+      if (stopped || !enhanced || !renderer || document.hidden || video.seeking || !video.paused || video.ended || video.readyState < 2 || !video.videoWidth || !video.videoHeight || isZeroSized()) {
+        return;
+      }
+      try {
+        if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+          bypass("resolution-budget");
           return;
         }
-        if (!suspended && !warming) completed += 1;
-        pendingAt = null;
-        warming = false;
-        suspended = false;
+        if (!settlePending(false)) {
+          pausedDrawRaf = window.requestAnimationFrame(drawPausedFrame);
+          return;
+        }
+        pendingPausedDraw = false;
+        renderer.draw(video, options.current.strength);
+        const now = performance.now();
+        pendingAt = now;
+        suspended = true;
+        resumedAt = 0;
+        lastSubmissionTime = now;
+        lastSubmissionVideoTime = video.currentTime;
+        staleTicks = 0;
+        // Draw and reveal in the same rendering cycle. A hidden canvas's
+        // previous default framebuffer need not survive compositing.
+        canvas.style.display = "block";
+        canvas.dataset.pictureEnhancement = "enhanced";
+        frames += 1;
+        canvas.dataset.frames = String(frames);
+      } catch {
+        bypass("graphics-error");
+      }
+    };
+    const schedulePausedDraw = () => {
+      if (!stopped && enhanced && video.paused && !video.ended && !document.hidden && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && !isZeroSized()) {
+        if (!pausedDrawRaf) pausedDrawRaf = window.requestAnimationFrame(drawPausedFrame);
+      }
+    };
+
+    const render = (frame: VideoFrameCallbackMetadata) => {
+      callback = undefined;
+      if (!canRun()) {
+        stopTimers();
+        suspendPending();
+        return;
+      }
+      staleTicks = 0;
+      callback = video.requestVideoFrameCallback(drawFrame);
+      const now = performance.now();
+      if (!settlePending()) {
+        if (!warming && ++late >= 3) bypass("missed-frame-budget");
+        return;
       }
       if (frame.mediaTime <= previousMediaTime) return;
       previousMediaTime = frame.mediaTime;
+      const rate = Math.max(0.25, video.playbackRate || 1);
       if (!rawAt) {
         rawAt = now;
         rawFrame = frame.presentedFrames;
-        return;
+        rawMediaTime = frame.mediaTime;
+        lastRate = rate;
+        if (!frameMs) return;
       }
-      if (!frameMs) {
+      if (rawAt > 0) {
         const elapsed = now - rawAt;
-        if (elapsed < RAW_SAMPLE_MS) return;
         const frameCount = frame.presentedFrames - rawFrame;
-        if (frameCount < 6 || !video.videoWidth || !video.videoHeight) return;
-        frameMs = elapsed / frameCount;
+        const mediaDelta = frame.mediaTime - rawMediaTime;
+        if (elapsed >= RAW_SAMPLE_MS && frameCount >= 6 && mediaDelta > 0.25 && video.videoWidth > 0 && video.videoHeight > 0) {
+          if (elapsed > (mediaDelta * 1000 / rate) * 1.35 + 100) {
+            rawAt = now;
+            rawFrame = frame.presentedFrames;
+            rawMediaTime = frame.mediaTime;
+            if (!frameMs) return;
+          } else {
+            const measuredMs = Math.max(1000 / 120, (mediaDelta * 1000) / (frameCount * rate));
+            frameMs = frameMs ? frameMs * 0.5 + measuredMs * 0.5 : measuredMs;
+            rawAt = -1;
+          }
+        } else if (!frameMs) {
+          return;
+        }
       }
+      if (!frameMs) return;
       const firstProbeFrame = !probeAt;
       if (firstProbeFrame) {
         if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
@@ -299,24 +457,35 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
           }
           renderer.draw(video, options.current.strength);
           pendingAt = performance.now();
+          lastSubmissionTime = pendingAt;
+          lastSubmissionVideoTime = video.currentTime;
           warming = true;
           return;
         }
         probeAt = now;
         probeFrame = frame.presentedFrames;
+        probeMediaTime = frame.mediaTime;
       }
       const elapsed = now - probeAt;
-      const check = elapsed >= SAMPLE_MS;
+      const mediaElapsedMs = Math.max(0, (frame.mediaTime - probeMediaTime) * 1000 / rate);
+      const check = elapsed >= SAMPLE_MS && mediaElapsedMs >= SAMPLE_MS * 0.5;
       let coverage = 0;
       if (check) {
-        const expected = Math.max(frame.presentedFrames - probeFrame, Math.round(elapsed / frameMs));
+        const presentedDelta = frame.presentedFrames - probeFrame;
+        const effectiveElapsed = Math.min(elapsed, mediaElapsedMs);
+        const expected = Math.max(1, presentedDelta > 0 ? presentedDelta : Math.round(effectiveElapsed / frameMs));
         coverage = completed / expected;
         if (coverage < MIN_COVERAGE) {
           bypass("missed-frame-budget");
           return;
         }
+        if (presentedDelta >= 6 && mediaElapsedMs >= SAMPLE_MS * 0.8) {
+          const cleanMs = Math.max(1000 / 120, mediaElapsedMs / presentedDelta);
+          frameMs = frameMs * 0.7 + cleanMs * 0.3;
+        }
         probeAt = now;
         probeFrame = frame.presentedFrames;
+        probeMediaTime = frame.mediaTime;
         completed = late = 0;
       }
       if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
@@ -327,34 +496,172 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, sess
       pendingAt = now;
       lastSubmissionTime = now;
       lastSubmissionVideoTime = video.currentTime;
-      if (check && !enhanced) {
+      if (check || (enhanced && canvas.style.display !== "block")) {
         // Draw and reveal in the same rendering cycle. A hidden canvas's
         // previous default framebuffer need not survive compositing.
         canvas.style.display = "block";
         canvas.dataset.pictureEnhancement = "enhanced";
-        enhanced = true;
-        options.current.onStatus({ mode: "enhanced", coverage: Math.round(coverage * 100), source_fps: Math.round(1000 / frameMs) });
+        if (!enhanced) {
+          enhanced = true;
+          frames = Math.max(1, frames);
+          canvas.dataset.frames = String(frames);
+          options.current.onStatus({ mode: "enhanced", coverage: Math.round(coverage * 100), source_fps: Math.round(1000 / frameMs) });
+        }
       }
     };
     const drawFrame = (_: number, frame: VideoFrameCallbackMetadata) => {
       try { render(frame); } catch { bypass("graphics-error"); }
     };
-    canvas.addEventListener("webglcontextlost", contextLost);
-    for (const event of SAMPLE_RESET_EVENTS) video.addEventListener(event, onReset);
-    document.addEventListener("visibilitychange", onReset);
-    timer = window.setInterval(() => {
-      if (video.seeking || video.paused || document.hidden || video.readyState < 3) return;
-      const limit = warming ? WARM_UP_LIMIT_MS : Math.max(90, 3 * frameMs);
+    const watchdogTick = () => {
+      if (!canRun()) {
+        stopTimers();
+        suspendPending();
+        return;
+      }
+      try {
+        if (!settlePending()) {
+          // GPU completion still in flight; evaluate timeout below.
+        }
+      } catch {
+        bypass("graphics-error");
+        return;
+      }
+      const rate = Math.max(0.25, video.playbackRate || 1);
+      const effectiveFrameMs = frameMs || (1000 / 30 / rate);
+      const limit = warming ? WARM_UP_LIMIT_MS : Math.max(90, 3 * effectiveFrameMs);
+      const staleLimit = Math.max(180, 4 * effectiveFrameMs);
       const now = performance.now();
       if (suspended && !resumedAt) resumedAt = now;
       if (pendingAt !== null && now - (suspended ? resumedAt : pendingAt) > limit) {
+        staleTicks = 0;
         bypass("missing-frame-completion");
-      } else if (enhanced && now - lastSubmissionTime > limit &&
-                 video.currentTime - lastSubmissionVideoTime > limit * Math.max(1, video.playbackRate) / 1000) {
-        bypass("stale-frame-output");
+      } else if (enhanced && lastSubmissionTime > 0 && now - lastSubmissionTime > staleLimit &&
+                 video.currentTime - lastSubmissionVideoTime > staleLimit * Math.max(1, rate) / 1000) {
+        if (++staleTicks >= 2) bypass("stale-frame-output");
+      } else {
+        staleTicks = 0;
       }
-    }, 50);
-    callback = video.requestVideoFrameCallback(drawFrame);
+    };
+    const syncTimers = () => {
+      if (!canRun()) {
+        stopTimers();
+        if (document.hidden || video.ended || isZeroSized()) stopPausedDraw();
+        suspendPending();
+        return;
+      }
+      pendingPausedDraw = false;
+      stopPausedDraw();
+      if (!timer || callback === undefined) {
+        lastSubmissionTime = performance.now();
+        lastSubmissionVideoTime = video.currentTime;
+        staleTicks = 0;
+      }
+      if (!timer) timer = window.setInterval(watchdogTick, 50);
+      if (callback === undefined) callback = video.requestVideoFrameCallback(drawFrame);
+    };
+    const onEmptied = () => {
+      stopPausedDraw();
+      resetToProbing();
+      syncTimers();
+    };
+    const onSeeking = () => {
+      stopPausedDraw();
+      pendingPausedDraw = false;
+      if (enhanced) canvas.style.display = "none";
+      previousMediaTime = -1;
+      probeAt = probeFrame = probeMediaTime = 0;
+      completed = late = staleTicks = 0;
+      suspendPending();
+      syncTimers();
+    };
+    const onSeeked = () => {
+      previousMediaTime = -1;
+      lastSubmissionTime = performance.now();
+      lastSubmissionVideoTime = video.currentTime;
+      staleTicks = 0;
+      syncTimers();
+      if (enhanced && video.paused && !video.ended) {
+        pendingPausedDraw = true;
+        schedulePausedDraw();
+      }
+    };
+    const onMediaReady = () => {
+      syncTimers();
+      if (enhanced && video.paused && !video.ended && !document.hidden && video.readyState >= 2 && (pendingPausedDraw || canvas.style.display !== "block")) {
+        schedulePausedDraw();
+      }
+    };
+    const onRateChange = () => {
+      const nextRate = Math.max(0.25, video.playbackRate || 1);
+      if (frameMs > 0 && nextRate !== lastRate) {
+        frameMs = Math.max(1000 / 120, frameMs * (lastRate / nextRate));
+      }
+      lastRate = nextRate;
+      rawAt = rawFrame = rawMediaTime = 0;
+      probeAt = probeFrame = probeMediaTime = 0;
+      completed = late = staleTicks = 0;
+      lastSubmissionTime = performance.now();
+      lastSubmissionVideoTime = video.currentTime;
+    };
+    const onPauseOrWait = () => {
+      if (probeAt > 0) {
+        probeAt = probeFrame = probeMediaTime = 0;
+        completed = late = 0;
+      }
+      if (!frameMs) rawAt = rawFrame = rawMediaTime = 0;
+      suspendPending();
+      syncTimers();
+    };
+    const onVideoResize = () => {
+      if (!video.videoWidth || !video.videoHeight) {
+        resetToProbing();
+        stopTimers();
+        return;
+      }
+      syncTimers();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimers();
+        suspendPending();
+        return;
+      }
+      lastSubmissionTime = performance.now();
+      lastSubmissionVideoTime = video.currentTime;
+      staleTicks = 0;
+      syncTimers();
+      schedulePausedDraw();
+    };
+    resizeObserver = typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => {
+          if (isZeroSized()) {
+            stopTimers();
+            suspendPending();
+          } else {
+            syncTimers();
+            schedulePausedDraw();
+          }
+        })
+      : null;
+    resizeObserver?.observe(video);
+    if (canvas.parentElement) resizeObserver?.observe(canvas.parentElement);
+
+    canvas.addEventListener("webglcontextlost", contextLost);
+    video.addEventListener("emptied", onEmptied);
+    video.addEventListener("seeking", onSeeking);
+    video.addEventListener("seeked", onSeeked);
+    video.addEventListener("ratechange", onRateChange);
+    video.addEventListener("pause", onPauseOrWait);
+    video.addEventListener("waiting", onPauseOrWait);
+    video.addEventListener("ended", onPauseOrWait);
+    video.addEventListener("play", syncTimers);
+    video.addEventListener("playing", syncTimers);
+    video.addEventListener("canplay", onMediaReady);
+    video.addEventListener("loadeddata", onMediaReady);
+    video.addEventListener("resize", onVideoResize);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    listenersAttached = true;
+    syncTimers();
     return stop;
   }, [session, videoRef]);
 

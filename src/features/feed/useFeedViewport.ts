@@ -10,7 +10,7 @@ import type { VideoHandle } from "../playback";
 import type { Detail } from "../../shared/api/types";
 import type { Toast } from "../../shared/model/store";
 import { resolveFullscreenEpisodeSwipe } from "./fullscreenEpisodeSwipe";
-import { resolveIosDuoLayout, useIosDuoLayout } from "../../shared/lib/iosDuo";
+import { resolveIosDuoLayout, useIosDuoLayout, type IosDuoLayout } from "../../shared/lib/iosDuo";
 import { tr } from "../../shared/i18n";
 
 export type PinchState = { d0: number; mx0: number; my0: number; s0: number; x0: number; y0: number };
@@ -98,8 +98,10 @@ export function useFeedViewport({
   });
   const forcedOrientationRef = useRef(false);
   const duo = useIosDuoLayout(!isDesktop && iosDuoEnabled);
-  const duoRef = useRef(duo);
-  duoRef.current = duo;
+  const lastDuoRef = useRef(duo);
+  const manualExitInLandRef = useRef(false);
+  const exitedByViewportRef = useRef(false);
+  const suppressAndroidBounceUntilRef = useRef(0);
   const onViewportChangeRef = useRef<(() => void) | null>(null);
   const syncViewportIfChanged = useCallback(() => {
     if (isDesktop || typeof window === "undefined") return;
@@ -262,13 +264,13 @@ export function useFeedViewport({
     // Fullscreen on desktop has always kept a multi-episode video in its series.
     const episodeMode = swipeEp || (inFullscreen && (!episodes || totalEpisodes > 1));
     if (kind !== "video" || curId === undefined || !canSelectEpisodes || !episodeMode) return { kind: "video" };
-    if (!episodes) return { kind: "blocked", message: tr("选集暂不可用") };
+    if (!episodes) return { kind: "blocked", message: tr("feed.episodesAreNotAvailableYet") };
     if (!totalEpisodes) return { kind: "video" };
-    if (desktopEpisodeIndex < 0) return { kind: "blocked", message: tr("请先选集") };
+    if (desktopEpisodeIndex < 0) return { kind: "blocked", message: tr("feed.selectAnEpisodeFirst") };
     const next = episodes[desktopEpisodeIndex + dir];
     if (next) return { kind: "episode", ep: next.ep_num };
     if (inFullscreen) {
-      return { kind: "blocked", message: dir < 0 ? tr("当前已是第一集") : tr("当前已是最后一集") };
+      return { kind: "blocked", message: dir < 0 ? tr("feed.alreadyAtTheFirstEpisode") : tr("feed.alreadyAtTheLastEpisode") };
     }
     return { kind: "video" };
   }, [swipeEp, kind, curId, canSelectEpisodes, episodes, totalEpisodes, desktopEpisodeIndex]);
@@ -281,7 +283,7 @@ export function useFeedViewport({
       else if (curId !== undefined) {
         setEpMap((m) => ({ ...m, [curId]: step.ep }));
         setPanel(null);
-        toast?.(tr("第 {0}集{1}", step.ep, ` / ${totalEpisodes}`), "info", "playback-hint");
+        toast?.(tr("feed.ep2", step.ep, ` / ${totalEpisodes}`), "info", "playback-hint");
       }
       return;
     }
@@ -295,7 +297,7 @@ export function useFeedViewport({
       if (result) {
         setEpMap((m) => ({ ...m, [curId]: result.target }));
         setPanel(null);
-        toast?.(tr("第 {0}集{1}", result.target, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
+        toast?.(tr("feed.ep2", result.target, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
         return;
       }
     }
@@ -305,7 +307,7 @@ export function useFeedViewport({
       if (want) {
         setEpMap((m) => ({ ...m, [curId]: want }));
         setPanel(null);
-        toast?.(tr("第 {0}集{1}", want, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
+        toast?.(tr("feed.ep2", want, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
         return;
       }
     }
@@ -360,7 +362,7 @@ export function useFeedViewport({
   const desktopNext = {
     disabled: !nextStep || nextStep.kind === "blocked" || (nextStep.kind === "video" && !hasAdjacentVideo(1)),
     title: nextStep?.kind === "blocked" ? nextStep.message
-      : nextStep?.kind === "episode" ? tr("下一集 ↓") : tr("下一部 ↓"),
+      : nextStep?.kind === "episode" ? tr("feed.nextEp") : tr("feed.nextVideo"),
   };
 
   /* 进出全屏：iOS 会在这时把播放打断，过渡期多补几次 play()（用户主动暂停时不恢复） */
@@ -460,9 +462,15 @@ export function useFeedViewport({
     setMobileOrientation(true);
   }, [isDesktop]);
 
+  const hasAndroidOrientationBridge = () =>
+    typeof window !== "undefined"
+    && typeof (window as Window & { __HG_ANDROID__?: { setOrientation?: unknown } }).__HG_ANDROID__?.setOrientation === "function";
+
   const enterFs = useCallback((landscape: boolean) => {
     /* 全屏按钮属于当前已激活条目。即使高度未变，系统回弹或待定吸附的
        scrollTop 也不代表已切剧；取消待定滚动，保留当前条目（#350、#337）。 */
+    manualExitInLandRef.current = false;
+    suppressAndroidBounceUntilRef.current = 0;
     fsRef.current = true;
     suppressScroll(500);
     setClean(false);
@@ -478,6 +486,10 @@ export function useFeedViewport({
   }, [isDesktop, keepAlive, suppressScroll, setClean, setFs, wake, requestLandscapeOrientation, startOrientTransition]);
 
   const exitFs = useCallback(() => {
+    manualExitInLandRef.current = viewportRef.current.isLand;
+    if (hasAndroidOrientationBridge() && (viewportRef.current.isLand || forcedOrientationRef.current)) {
+      suppressAndroidBounceUntilRef.current = performance.now() + 1200;
+    }
     fsRef.current = false;
     suppressScroll(500);
     setClean(false);
@@ -490,7 +502,74 @@ export function useFeedViewport({
     wake();
   }, [isDesktop, setClean, setFs, keepAlive, suppressScroll, wake, startOrientTransition]);
 
+  const prevFsRef = useRef(fs);
+  useEffect(() => {
+    const wasFs = prevFsRef.current;
+    prevFsRef.current = fs;
+    if (!wasFs || fs || isDesktop) {
+      exitedByViewportRef.current = false;
+      return;
+    }
+    if (viewportRef.current.isLand && !exitedByViewportRef.current) {
+      manualExitInLandRef.current = true;
+    }
+    if (!exitedByViewportRef.current && hasAndroidOrientationBridge()
+      && (viewportRef.current.isLand || forcedOrientationRef.current)) {
+      suppressAndroidBounceUntilRef.current = Math.max(suppressAndroidBounceUntilRef.current, performance.now() + 1200);
+    }
+    exitedByViewportRef.current = false;
+  }, [fs, isDesktop]);
+
   useFsOrientation(fs, isDesktop, keepAlive, active, forcedOrientationRef);
+
+  const applyDuoTransition = useCallback((prevDuo: IosDuoLayout, nextDuo: IosDuoLayout, fromInactiveWake = false): boolean => {
+    lastDuoRef.current = nextDuo;
+    if (!iosDuoEnabled) return false;
+    if (prevDuo.isInner && !nextDuo.isInner) {
+      setPanel(null);
+      if (fsRef.current) {
+        exitedByViewportRef.current = true;
+        fsRef.current = false;
+        setFs(false);
+      }
+      if (!fromInactiveWake) {
+        keepAlive();
+        wake();
+      }
+      return true;
+    }
+    if (nextDuo.pose === "inner-seated") {
+      if (fsRef.current) {
+        exitedByViewportRef.current = true;
+        fsRef.current = false;
+        setFs(false);
+      }
+      if (!fromInactiveWake) keepAlive();
+      return true;
+    }
+    if (nextDuo.isInner) {
+      if (!fromInactiveWake && prevDuo.pose !== nextDuo.pose) keepAlive();
+      return true;
+    }
+    return false;
+  }, [iosDuoEnabled, setPanel, setFs, keepAlive, wake]);
+
+  const prevActiveForDuoRef = useRef(active);
+  useEffect(() => {
+    const wasActive = prevActiveForDuoRef.current;
+    prevActiveForDuoRef.current = active;
+    if (isDesktop || !iosDuoEnabled) {
+      lastDuoRef.current = duo;
+      return;
+    }
+    if (!active) return;
+    const prevDuo = lastDuoRef.current;
+    if (prevDuo.pose !== duo.pose || prevDuo.isInner !== duo.isInner) {
+      applyDuoTransition(prevDuo, duo, !wasActive);
+    } else {
+      lastDuoRef.current = duo;
+    }
+  }, [duo, iosDuoEnabled, isDesktop, active, applyDuoTransition]);
 
   /* 仅在播放页处于活跃态且使用过程中发生真实旋转时同步全屏：
      - 竖屏旋转至横屏 → 自动进入全屏；横屏旋转回竖屏 → 自动退出全屏；
@@ -518,53 +597,48 @@ export function useFeedViewport({
       const isMediaOrientationChange = ev?.type === "change";
       const mediaMatchesLand = ev && "matches" in ev ? ev.matches : isLand;
       if (!isLand || (widthChanged && !editing)) blockedNarrowLand = false;
+      if (!isLand) manualExitInLandRef.current = false;
       const coalescedMediaFlip =
         isMediaOrientationChange
         && !orientationFlipped
         && !blockedNarrowLand
         && !editing
+        && !manualExitInLandRef.current
         && mediaMatchesLand === isLand
         && fsRef.current !== isLand;
+      viewportRef.current = { w, h, isLand };
+      setVpLandscape(isLand);
+      if (!active) return;
       if (isOrientationEvent) {
         cancelAnimationFrame(followUpRaf);
         window.clearTimeout(followUpTimer);
         followUpRaf = requestAnimationFrame(() => onViewportChange());
         followUpTimer = window.setTimeout(() => onViewportChange(), 80);
       }
-      const prevDuo = duoRef.current;
+      const prevDuo = lastDuoRef.current;
       const nextDuo = iosDuoEnabled ? resolveIosDuoLayout(true) : prevDuo;
       const duoPoseChanged = iosDuoEnabled && prevDuo.pose !== nextDuo.pose;
-      viewportRef.current = { w, h, isLand };
       if (orientationFlipped || coalescedMediaFlip || heightChanged || isOrientationEvent || duoPoseChanged) suppressScroll(550);
-      if (active && (orientationFlipped || coalescedMediaFlip || isOrientationEvent || duoPoseChanged) && !editing) {
+      if ((orientationFlipped || coalescedMediaFlip || isOrientationEvent || duoPoseChanged) && !editing) {
         startOrientTransition("settling", 200);
       }
-      setVpLandscape(isLand);
-      if (iosDuoEnabled && prevDuo.isInner && !nextDuo.isInner) {
-        setPanel(null);
-      }
-      if (iosDuoEnabled && nextDuo.pose === "inner-seated") {
-        if (fsRef.current) {
-          fsRef.current = false;
-          setFs(false);
-        }
-        keepAlive();
-        return;
-      }
-      if (iosDuoEnabled && (nextDuo.isInner || prevDuo.isInner)) {
-        if (duoPoseChanged) keepAlive();
-        return;
-      }
-      if ((!orientationFlipped && !coalescedMediaFlip) || !active) return;
+      if (applyDuoTransition(prevDuo, nextDuo, false)) return;
+      if (!orientationFlipped && !coalescedMediaFlip) return;
       if (isLand && !isOrientationEvent && !coalescedMediaFlip && (!widthChanged || editing)) {
         blockedNarrowLand = true;
         return;
       }
+      if (isLand && performance.now() < suppressAndroidBounceUntilRef.current) {
+        manualExitInLandRef.current = true;
+        return;
+      }
       if (isLand) {
+        manualExitInLandRef.current = false;
         fsRef.current = true;
         setClean(false);
         setFs(true);
       } else {
+        exitedByViewportRef.current = true;
         fsRef.current = false;
         setFs(false);
       }
@@ -595,7 +669,7 @@ export function useFeedViewport({
         else mql.removeListener?.(onViewportChange);
       }
     };
-  }, [isDesktop, iosDuoEnabled, active, suppressScroll, startOrientTransition, setClean, setFs, setPanel, keepAlive, wake]);
+  }, [isDesktop, iosDuoEnabled, active, suppressScroll, startOrientTransition, applyDuoTransition, setClean, setFs, keepAlive, wake]);
 
   /* 页面重新变为活跃时仅同步视口方向基线，不自动切换全屏，
      确保横屏进入或从其他页面切回首页时保持常规界面，同时为后续旋转提供准确基线。 */

@@ -53,6 +53,266 @@ pub struct Session {
     pub revision: u64,
 }
 
+pub struct SessionStore {
+    pub file: Mutex<Option<PathBuf>>,
+    pub current: Mutex<Session>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self {
+            file: Mutex::new(None),
+            current: Mutex::new(Session::default()),
+        }
+    }
+
+    pub fn bind(&self, dir: PathBuf) {
+        let mut path = dir;
+        path.push("session.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(sess) = serde_json::from_str::<Session>(&text) {
+                *lock(&self.current) = sess;
+            }
+        }
+        *lock(&self.file) = Some(path);
+    }
+
+    pub fn token(&self, origin: &str) -> Option<String> {
+        let cur = lock(&self.current);
+        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.token.clone())
+    }
+
+    pub fn user(&self, origin: &str) -> serde_json::Value {
+        let cur = lock(&self.current);
+        if cur.origin == origin && !cur.token.is_empty() {
+            cur.user.clone()
+        } else {
+            serde_json::Value::Null
+        }
+    }
+
+    pub fn snapshot(&self, origin: &str) -> Option<Session> {
+        let cur = lock(&self.current);
+        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.clone())
+    }
+
+    /// Origin of the stored session (if any), regardless of the current line.
+    /// Boot uses this to decide whether a trusted rebase is worth attempting;
+    /// it never exposes the token itself.
+    pub fn stored_origin(&self) -> Option<String> {
+        let cur = lock(&self.current);
+        (!cur.token.is_empty() && !cur.origin.is_empty()).then(|| cur.origin.clone())
+    }
+
+    /// Trusted-line switch: the upstream lines share one account system, so a
+    /// login may follow a switch when BOTH the old and the new origin are
+    /// credential-trusted (fixed line, or a mirror confirmed by a trusted
+    /// publish page in this process). The trust predicate is injected by the
+    /// caller so this module stays independent of `crate::lines`.
+    ///
+    /// Returns true when the session is usable on `new_origin` afterwards
+    /// (rebased, or already bound there); false means "not moved" and manual
+    /// callers must fall back to `clear()`. A successful rebase bumps the
+    /// revision with `set_if_revision` semantics so old in-flight work cannot
+    /// write back, and persists the new origin.
+    pub fn rebase_if_trusted(&self, new_origin: &str, trusted: impl Fn(&str) -> bool) -> bool {
+        {
+            let mut cur = lock(&self.current);
+            if cur.token.is_empty() || cur.origin.is_empty() {
+                return false;
+            }
+            if !trusted(&cur.origin) || !trusted(new_origin) {
+                return false;
+            }
+            if cur.origin == new_origin {
+                return true;
+            }
+            cur.origin = new_origin.to_string();
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+        true
+    }
+
+    /// Line-switch policy in one place: keep the login only when the trusted
+    /// rebase succeeds, otherwise drop it (custom/untrusted endpoints never
+    /// receive the old token). Callers pass the credential-trust predicate.
+    pub fn rebase_or_clear(&self, new_origin: &str, trusted: impl Fn(&str) -> bool) {
+        if !self.rebase_if_trusted(new_origin, trusted) {
+            self.clear();
+        }
+    }
+
+    /// Boot-time reconciliation under strict security: a session persisted on
+    /// a previous line may follow a trusted switch recorded in line.json before
+    /// this process started. Verify the CURRENT origin first (publisher refresh
+    /// fills the trusted-mirror set), then rebase only when both ends are
+    /// credential-trusted; otherwise the session stays on its old origin and
+    /// boot reports logged-out for the current line (fail closed). A session
+    /// already bound to an unverified current origin only gets the original
+    /// publisher refresh, never a move.
+    pub async fn reconcile_on_boot(&self, origin: &str) {
+        self.reconcile_with(
+            origin,
+            crate::net::base,
+            rebase_trust,
+            |target| async move {
+                let _ = crate::lines::verify_published_origin(&target).await;
+            },
+        )
+        .await;
+    }
+
+    async fn reconcile_with<Cur, Trust, Verify, Fut>(
+        &self,
+        origin: &str,
+        current_base: Cur,
+        trusted: Trust,
+        mut verify: Verify,
+    ) where
+        Cur: Fn() -> String,
+        Trust: Fn(&str) -> bool,
+        Verify: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let rev = self.revision();
+        let stored = self.stored_origin();
+        if self.token(origin).is_none() {
+            if let Some(old) = stored.as_deref().filter(|old| *old != origin) {
+                verify(old.to_owned()).await;
+                verify(origin.to_owned()).await;
+                if current_base() == origin && self.revision() == rev {
+                    let _ = self.rebase_if_trusted(origin, trusted);
+                }
+            }
+        } else if !crate::net::trusted_auth_origin(origin) {
+            verify(origin.to_owned()).await;
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        lock(&self.current).revision
+    }
+
+    /// Commit a normalized login response. Manual login may replace the user;
+    /// recovery of an existing session may only replace that user's token.
+    pub fn commit_login(
+        &self,
+        revision: u64,
+        origin: &str,
+        expected_user_id: Option<i64>,
+        token: String,
+        user: serde_json::Value,
+    ) -> Result<(), String> {
+        if expected_user_id.is_some_and(|id| user.get("id").and_then(serde_json::Value::as_i64) != Some(id)) {
+            return Err("当前线路返回的账号与本地登录不一致，请手动重新登录".into());
+        }
+        if !self.set_if_revision(revision, origin, token, user) {
+            return Err("登录期间账号状态已变化，请重试".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_if_revision(&self, expected_revision: u64, origin: &str, token: String, user: serde_json::Value) -> bool {
+        {
+            let mut cur = lock(&self.current);
+            if cur.revision != expected_revision { return false; }
+            cur.origin = origin.to_string();
+            cur.token = token;
+            cur.user = user;
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+        true
+    }
+
+    fn same_identity(current: &Session, expected: &Session) -> bool {
+        current.revision == expected.revision
+            && current.origin == expected.origin
+            && current.token == expected.token
+            && current.user.get("id") == expected.user.get("id")
+    }
+
+    pub fn is_current(&self, expected: &Session) -> bool {
+        Self::same_identity(&lock(&self.current), expected)
+    }
+
+    pub fn update_user_if_current(&self, expected: &Session, user: serde_json::Value) -> bool {
+        {
+            let mut cur = lock(&self.current);
+            if !Self::same_identity(&cur, expected) || user.get("id") != expected.user.get("id") {
+                return false;
+            }
+            cur.user = user;
+        }
+        self.persist();
+        true
+    }
+
+    pub fn clear_if_current(&self, expected: &Session) -> bool {
+        {
+            let mut cur = lock(&self.current);
+            if !Self::same_identity(&cur, expected) { return false; }
+            cur.token.clear();
+            cur.origin.clear();
+            cur.user = serde_json::Value::Null;
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+        true
+    }
+
+    #[cfg(test)]
+    pub fn set(&self, origin: &str, token: String, user: serde_json::Value) {
+        {
+            let mut cur = lock(&self.current);
+            cur.origin = origin.to_string();
+            cur.token = token;
+            cur.user = user;
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+    }
+
+    pub fn clear(&self) {
+        {
+            let mut cur = lock(&self.current);
+            cur.token.clear();
+            cur.origin.clear();
+            cur.user = serde_json::Value::Null;
+            cur.revision = cur.revision.wrapping_add(1);
+        }
+        self.persist();
+    }
+
+    fn persist(&self) {
+        // Keep state locked through the write so a slower earlier writer cannot persist over a new login.
+        let snapshot = lock(&self.current);
+        if let Some(path) = lock(&self.file).as_ref() {
+            if let Ok(text) = serde_json::to_string_pretty(&*snapshot) {
+                let temp = path.with_extension("json.tmp");
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                if let Ok(mut file) = options.open(&temp) {
+                    use std::io::Write;
+                    if file.write_all(text.as_bytes()).is_ok() && file.sync_all().is_ok() {
+                        let _ = std::fs::rename(&temp, path);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,261 +542,5 @@ mod tests {
         assert!(!boot_credentials_visible(true, false, false));
         assert!(boot_credentials_visible(true, true, false));
         assert!(boot_credentials_visible(false, false, false));
-    }
-}
-
-pub struct SessionStore {
-    pub file: Mutex<Option<PathBuf>>,
-    pub current: Mutex<Session>,
-}
-
-impl SessionStore {
-    pub fn new() -> Self {
-        Self {
-            file: Mutex::new(None),
-            current: Mutex::new(Session::default()),
-        }
-    }
-
-    pub fn bind(&self, dir: PathBuf) {
-        let mut path = dir;
-        path.push("session.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(sess) = serde_json::from_str::<Session>(&text) {
-                *self.current.lock().unwrap() = sess;
-            }
-        }
-        *self.file.lock().unwrap() = Some(path);
-    }
-
-    pub fn token(&self, origin: &str) -> Option<String> {
-        let cur = self.current.lock().unwrap();
-        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.token.clone())
-    }
-
-    pub fn user(&self, origin: &str) -> serde_json::Value {
-        let cur = self.current.lock().unwrap();
-        if cur.origin == origin && !cur.token.is_empty() {
-            cur.user.clone()
-        } else {
-            serde_json::Value::Null
-        }
-    }
-
-    pub fn snapshot(&self, origin: &str) -> Option<Session> {
-        let cur = self.current.lock().unwrap();
-        (cur.origin == origin && !cur.token.is_empty()).then(|| cur.clone())
-    }
-
-    /// Origin of the stored session (if any), regardless of the current line.
-    /// Boot uses this to decide whether a trusted rebase is worth attempting;
-    /// it never exposes the token itself.
-    pub fn stored_origin(&self) -> Option<String> {
-        let cur = self.current.lock().unwrap();
-        (!cur.token.is_empty() && !cur.origin.is_empty()).then(|| cur.origin.clone())
-    }
-
-    /// Trusted-line switch: the upstream lines share one account system, so a
-    /// login may follow a switch when BOTH the old and the new origin are
-    /// credential-trusted (fixed line, or a mirror confirmed by a trusted
-    /// publish page in this process). The trust predicate is injected by the
-    /// caller so this module stays independent of `crate::lines`.
-    ///
-    /// Returns true when the session is usable on `new_origin` afterwards
-    /// (rebased, or already bound there); false means "not moved" and manual
-    /// callers must fall back to `clear()`. A successful rebase bumps the
-    /// revision with `set_if_revision` semantics so old in-flight work cannot
-    /// write back, and persists the new origin.
-    pub fn rebase_if_trusted(&self, new_origin: &str, trusted: impl Fn(&str) -> bool) -> bool {
-        {
-            let mut cur = self.current.lock().unwrap();
-            if cur.token.is_empty() || cur.origin.is_empty() {
-                return false;
-            }
-            if !trusted(&cur.origin) || !trusted(new_origin) {
-                return false;
-            }
-            if cur.origin == new_origin {
-                return true;
-            }
-            cur.origin = new_origin.to_string();
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-        true
-    }
-
-    /// Line-switch policy in one place: keep the login only when the trusted
-    /// rebase succeeds, otherwise drop it (custom/untrusted endpoints never
-    /// receive the old token). Callers pass the credential-trust predicate.
-    pub fn rebase_or_clear(&self, new_origin: &str, trusted: impl Fn(&str) -> bool) {
-        if !self.rebase_if_trusted(new_origin, trusted) {
-            self.clear();
-        }
-    }
-
-    /// Boot-time reconciliation under strict security: a session persisted on
-    /// a previous line may follow a trusted switch recorded in line.json before
-    /// this process started. Verify the CURRENT origin first (publisher refresh
-    /// fills the trusted-mirror set), then rebase only when both ends are
-    /// credential-trusted; otherwise the session stays on its old origin and
-    /// boot reports logged-out for the current line (fail closed). A session
-    /// already bound to an unverified current origin only gets the original
-    /// publisher refresh, never a move.
-    pub async fn reconcile_on_boot(&self, origin: &str) {
-        self.reconcile_with(
-            origin,
-            crate::net::base,
-            rebase_trust,
-            |target| async move {
-                let _ = crate::lines::verify_published_origin(&target).await;
-            },
-        )
-        .await;
-    }
-
-    async fn reconcile_with<Cur, Trust, Verify, Fut>(
-        &self,
-        origin: &str,
-        current_base: Cur,
-        trusted: Trust,
-        mut verify: Verify,
-    ) where
-        Cur: Fn() -> String,
-        Trust: Fn(&str) -> bool,
-        Verify: FnMut(String) -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        let rev = self.revision();
-        let stored = self.stored_origin();
-        if self.token(origin).is_none() {
-            if let Some(old) = stored.as_deref().filter(|old| *old != origin) {
-                verify(old.to_owned()).await;
-                verify(origin.to_owned()).await;
-                if current_base() == origin && self.revision() == rev {
-                    let _ = self.rebase_if_trusted(origin, trusted);
-                }
-            }
-        } else if !crate::net::trusted_auth_origin(origin) {
-            verify(origin.to_owned()).await;
-        }
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.current.lock().unwrap().revision
-    }
-
-    /// Commit a normalized login response. Manual login may replace the user;
-    /// recovery of an existing session may only replace that user's token.
-    pub fn commit_login(
-        &self,
-        revision: u64,
-        origin: &str,
-        expected_user_id: Option<i64>,
-        token: String,
-        user: serde_json::Value,
-    ) -> Result<(), String> {
-        if expected_user_id.is_some_and(|id| user.get("id").and_then(serde_json::Value::as_i64) != Some(id)) {
-            return Err("当前线路返回的账号与本地登录不一致，请手动重新登录".into());
-        }
-        if !self.set_if_revision(revision, origin, token, user) {
-            return Err("登录期间账号状态已变化，请重试".into());
-        }
-        Ok(())
-    }
-
-    pub fn set_if_revision(&self, expected_revision: u64, origin: &str, token: String, user: serde_json::Value) -> bool {
-        {
-            let mut cur = self.current.lock().unwrap();
-            if cur.revision != expected_revision { return false; }
-            cur.origin = origin.to_string();
-            cur.token = token;
-            cur.user = user;
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-        true
-    }
-
-    fn same_identity(current: &Session, expected: &Session) -> bool {
-        current.revision == expected.revision
-            && current.origin == expected.origin
-            && current.token == expected.token
-            && current.user.get("id") == expected.user.get("id")
-    }
-
-    pub fn is_current(&self, expected: &Session) -> bool {
-        Self::same_identity(&self.current.lock().unwrap(), expected)
-    }
-
-    pub fn update_user_if_current(&self, expected: &Session, user: serde_json::Value) -> bool {
-        {
-            let mut cur = self.current.lock().unwrap();
-            if !Self::same_identity(&cur, expected) || user.get("id") != expected.user.get("id") {
-                return false;
-            }
-            cur.user = user;
-        }
-        self.persist();
-        true
-    }
-
-    pub fn clear_if_current(&self, expected: &Session) -> bool {
-        {
-            let mut cur = self.current.lock().unwrap();
-            if !Self::same_identity(&cur, expected) { return false; }
-            cur.token.clear();
-            cur.origin.clear();
-            cur.user = serde_json::Value::Null;
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-        true
-    }
-
-    #[cfg(test)]
-    pub fn set(&self, origin: &str, token: String, user: serde_json::Value) {
-        {
-            let mut cur = self.current.lock().unwrap();
-            cur.origin = origin.to_string();
-            cur.token = token;
-            cur.user = user;
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-    }
-
-    pub fn clear(&self) {
-        {
-            let mut cur = self.current.lock().unwrap();
-            cur.token.clear();
-            cur.origin.clear();
-            cur.user = serde_json::Value::Null;
-            cur.revision = cur.revision.wrapping_add(1);
-        }
-        self.persist();
-    }
-
-    fn persist(&self) {
-        // Keep state locked through the write so a slower earlier writer cannot persist over a new login.
-        let snapshot = self.current.lock().unwrap();
-        if let Some(path) = self.file.lock().unwrap().as_ref() {
-            if let Ok(text) = serde_json::to_string_pretty(&*snapshot) {
-                let temp = path.with_extension("json.tmp");
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                if let Ok(mut file) = options.open(&temp) {
-                    use std::io::Write;
-                    if file.write_all(text.as_bytes()).is_ok() && file.sync_all().is_ok() {
-                        let _ = std::fs::rename(&temp, path);
-                    }
-                }
-            }
-        }
     }
 }

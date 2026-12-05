@@ -1,23 +1,27 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import App from "./App";
-import SourceOnboarding from "./startup/SourceOnboarding";
 import { api, isMobile, platform, type SubscriptionPreview, type SubscriptionSiteInput } from "../shared/api/api";
 import { formatSourceImportError } from "../shared/api/errorFormat";
-import SubscriptionPicker from "../features/settings/SubscriptionPicker";
 import { exitApp } from "../shared/lib/appLifecycle";
 import { runBack, subscribeNativeBack, syncOhosBackIntercept, useHasBackConsumer } from "../shared/lib/back";
 import { useEdgeSwipeBack } from "../shared/ui/hooks/useEdgeSwipeBack";
 import { usePendingDeepLink } from "../shared/lib/deepLink";
+import { usePendingSourceFile, type PendingSourceFile } from "../shared/lib/sourceFileImport";
 import { AppProvider, useStore } from "../shared/model/store";
-import { checkAppUpdateInBackground } from "../shared/model/appUpdater";
+import { checkAppUpdateInBackground, useAppUpdateDialog } from "../shared/model/appUpdater";
 import { watchUpdateChecks } from "../shared/lib/updateSchedule";
-import { initAutoLine } from "../shared/network/autoLine";
 import { tr, useLocale } from "../shared/i18n";
 import { Button } from "../shared/ui/ios/controls";
 import { Modal, ToastHost } from "../shared/ui/ui";
-import OledBurnInGuard from "../shared/ui/OledBurnInGuard";
+import ErrorBoundary from "../shared/ui/ErrorBoundary";
+import QuickLanguageBar from "../shared/ui/QuickLanguageBar";
+import { initAutoLine } from "../shared/network/autoLine";
 
 const Settings = lazy(() => import("../features/settings/Settings"));
+const SourceOnboarding = lazy(() => import("./startup/SourceOnboarding"));
+const SubscriptionPicker = lazy(() => import("../features/settings/SubscriptionPicker"));
+const UpdateDialogHost = lazy(() => import("../features/settings/UpdateDialog"));
+const OledBurnInGuard = lazy(() => import("../shared/ui/OledBurnInGuard"));
 
 const supportsCssMax = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("top", "max(1px, 2px)");
 function preSourceShellStyle(): CSSProperties | undefined {
@@ -38,42 +42,86 @@ function preSourceShellStyle(): CSSProperties | undefined {
       }) as CSSProperties;
 }
 
+type ImportRequest = { kind: "link"; input: string } | { kind: "file"; file: PendingSourceFile };
+
 function DeepLinkImportPrompt({ onImported }: { onImported: () => void }) {
+  const [link, clearLink] = usePendingDeepLink();
+  const [file, clearFile] = usePendingSourceFile();
+  const [request, setRequest] = useState<ImportRequest | null>(null);
+  useEffect(() => {
+    if (request) return;
+    if (link) setRequest({ kind: "link", input: link });
+    else if (file) setRequest({ kind: "file", file });
+  }, [request, link, file]);
+  if (!request) return null;
+  const clear = () => {
+    if (request.kind === "file") clearFile(request.file.id);
+    else clearLink();
+    setRequest(null);
+  };
+  return <SourceImportPrompt
+    key={request.kind === "file" ? `file:${request.file.id}` : `link:${request.input}`}
+    input={request.kind === "file" ? request.file.input : request.input}
+    file={request.kind === "file" ? request.file : undefined}
+    onClose={clear} onImported={onImported}
+  />;
+}
+
+function SourceImportPrompt({ input, file, onClose, onImported }: {
+  input: string;
+  file?: PendingSourceFile;
+  onClose: () => void;
+  onImported: () => void;
+}) {
   const { toast } = useStore();
-  const [target, clear] = usePendingDeepLink();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [subscription, setSubscription] = useState<SubscriptionPreview | null>(null);
+  const busyRef = useRef(false);
+  const autoStartedRef = useRef(false);
 
-  if (!target) return null;
-  const close = () => {
+  const readError = !file?.error ? "" : file.error === "too_large"
+    ? tr("app.theSourceFileExceedsTheSize")
+    : file.error === "empty" ? tr("app.theSourceFileIsEmpty")
+    : file.error === "invalid_json" ? tr("app.theFileIsNotAValid")
+    : tr("app.failedToReadFile");
+  const autoFile = Boolean(file && !readError && input);
+  const close = useCallback(() => {
     setSubscription(null);
     setError("");
-    clear();
-  };
-  const confirmImport = async () => {
-    if (busy) return;
+    onClose();
+  }, [onClose]);
+  const confirmImport = useCallback(async () => {
+    if (busyRef.current || readError || !input) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      const res = await api.sourceResolveImport(target, true);
+      const res = await api.sourceResolveImport(input, true);
       if (res.kind === "subscription") {
         setSubscription(res.preview);
         return;
       }
+      close();
       window.dispatchEvent(new CustomEvent("hg:line-changed"));
       window.dispatchEvent(new CustomEvent("hg:source-changed"));
-      toast(tr("已导入 {0} v{1}", res.summary.name, res.summary.version), "ok");
-      close();
+      toast(tr("common.importedV", res.summary.name, res.summary.version), "ok");
       onImported();
     } catch (e) {
       setError(formatSourceImportError(e).message);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
-  };
+  }, [readError, input, close, toast, onImported]);
+  useEffect(() => {
+    if (!autoFile || autoStartedRef.current) return;
+    autoStartedRef.current = true;
+    void confirmImport();
+  }, [autoFile, confirmImport]);
   const confirmSubscription = async (items: SubscriptionSiteInput[]) => {
-    if (busy || !items.length) return;
+    if (busyRef.current || !items.length) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
@@ -81,52 +129,66 @@ function DeepLinkImportPrompt({ onImported }: { onImported: () => void }) {
       if (!res.imported.length) {
         // 全部失败：留在订阅清单并展示失败原因，便于调整勾选后重试。
         setError(res.failed.length > 0
-          ? tr("{0} 个站点导入失败：{1}", res.failed.length, res.failed.map((f) => `${f.name}（${f.error}）`).join("；"))
-          : tr("失败"));
+          ? tr("app.sitesFailedToImport", res.failed.length, res.failed.map((f) => `${f.name}（${f.error}）`).join("；"))
+          : tr("common.failed"));
         return;
       }
+      close();
       window.dispatchEvent(new CustomEvent("hg:line-changed"));
       window.dispatchEvent(new CustomEvent("hg:source-changed"));
       toast(
         res.failed.length > 0
-          ? tr("已导入 {0} 个视频源（{1} 个失败）", res.imported.length, res.failed.length)
-          : tr("已导入 {0} 个视频源", res.imported.length),
+          ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
+          : tr("app.importedVideoSources", res.imported.length),
         res.failed.length > 0 ? "info" : "ok",
       );
-      close();
       onImported();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e || tr("失败")));
+      setError(e instanceof Error ? e.message : String(e || tr("common.failed")));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
+  if (autoFile && !subscription && !error) return null;
+
   return (
-    <Modal open onClose={() => { if (!busy) close(); }} label={tr("导入视频源")} width={subscription ? 480 : 420}>
+    <Modal open onClose={() => { if (!busy) close(); }} label={tr("common.importSource")} width={subscription ? 480 : 420}>
       <div className="p-4 space-y-3">
         {subscription ? (
           <>
             {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
-            <SubscriptionPicker
-              preview={subscription}
-              busy={busy}
-              onCancel={() => { setSubscription(null); setError(""); }}
-              onConfirm={confirmSubscription}
-            />
+            <Suspense fallback={null}>
+              <SubscriptionPicker
+                preview={subscription}
+                busy={busy}
+                onCancel={() => {
+                  if (file) close();
+                  else {
+                    setSubscription(null);
+                    setError("");
+                  }
+                }}
+                onConfirm={confirmSubscription}
+              />
+            </Suspense>
           </>
         ) : (
           <>
-            <div className="text-[15px] font-bold text-on">{tr("导入视频源")}</div>
+            <div className="text-[15px] font-bold text-on">{tr("common.importSource")}</div>
             <div className="p-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on font-mono break-all max-h-28 overflow-y-auto">
-              {target}
+              {file ? file.name : input}
             </div>
+            {readError && <p role="alert" className="text-[12px] text-danger break-words">{readError}</p>}
             {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
             <div className="flex gap-2">
-              <Button disabled={busy} onClick={close} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[13px] text-on pressable">{tr("取消")}</Button>
-              <Button disabled={busy} onClick={() => void confirmImport()} className="flex-1 h-9 rounded-(--r-ctl) brand-grad text-[13px] font-semibold text-on-primary pressable disabled:opacity-50">
-                {busy ? tr("导入中…") : tr("导入")}
-              </Button>
+              <Button disabled={busy} onClick={close} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[13px] text-on pressable">{file ? tr("common.close") : tr("common.cancel")}</Button>
+              {(!file || (!readError && !!input)) && (
+                <Button disabled={busy || !!readError || !input} onClick={() => void confirmImport()} className="flex-1 h-9 rounded-(--r-ctl) brand-grad text-[13px] font-semibold text-on-primary pressable disabled:opacity-50">
+                  {busy ? tr("common.importing") : file ? tr("common.retry") : tr("common.import")}
+                </Button>
+              )}
             </div>
           </>
         )}
@@ -135,11 +197,24 @@ function DeepLinkImportPrompt({ onImported }: { onImported: () => void }) {
   );
 }
 
+function LazyUpdateDialogHost() {
+  const open = useAppUpdateDialog() !== null;
+  if (!open) return null;
+  return (
+    <Suspense fallback={null}>
+      <UpdateDialogHost />
+    </Suspense>
+  );
+}
+
 function SourceGate() {
   useLocale();
   const { sourceState, activeSource, refreshSourceState, oledGuard } = useStore();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wide, setWide] = useState(() => window.innerWidth >= 860);
+  const updateDialogOpen = useAppUpdateDialog() !== null;
+  const [pendingDeepLink] = usePendingDeepLink();
+  const [pendingSourceFile] = usePendingSourceFile();
 
   useEffect(() => watchUpdateChecks(checkAppUpdateInBackground), []);
 
@@ -152,13 +227,11 @@ function SourceGate() {
   const readyForApp =
     sourceState === "unsupported" ||
     (sourceState !== null && Boolean(sourceState.activeSourceId));
+  const showPreSource = sourceState !== null && sourceState !== "unsupported" && (!readyForApp || settingsOpen);
 
   useEffect(() => {
-    if (readyForApp) {
-      setSettingsOpen(false);
-      if (sourceState === "unsupported" || activeSource?.capabilities.lines) {
-        initAutoLine();
-      }
+    if (readyForApp && (sourceState === "unsupported" || activeSource?.capabilities.lines)) {
+      initAutoLine();
     }
   }, [readyForApp, sourceState, activeSource?.capabilities.lines]);
 
@@ -168,7 +241,7 @@ function SourceGate() {
     setSettingsOpen(false);
     refreshSourceState();
   }, [refreshSourceState]);
-  useEdgeSwipeBack(settingsLayerRef, isMobile && !readyForApp && settingsOpen, closePreSourceSettings);
+  useEdgeSwipeBack(settingsLayerRef, isMobile && showPreSource && settingsOpen, closePreSourceSettings);
 
   const preSourceBackRef = useRef<() => void>(() => {});
   preSourceBackRef.current = () => {
@@ -183,7 +256,7 @@ function SourceGate() {
   };
 
   useEffect(() => {
-    if (sourceState === null || readyForApp) return undefined;
+    if (sourceState === null || !showPreSource) return undefined;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) {
@@ -198,46 +271,58 @@ function SourceGate() {
       window.removeEventListener("keydown", onKey);
       unsubNative();
     };
-  }, [sourceState, readyForApp]);
+  }, [sourceState, showPreSource]);
 
   useEffect(() => {
-    if (sourceState === null || readyForApp) return;
+    if (sourceState === null || !showPreSource) return;
     syncOhosBackIntercept(platform, hasBackConsumer || settingsOpen);
-  }, [sourceState, readyForApp, hasBackConsumer, settingsOpen]);
+  }, [sourceState, showPreSource, hasBackConsumer, settingsOpen]);
 
   if (sourceState === null) return null;
-  if (sourceState !== "unsupported" && !sourceState.activeSourceId) {
-    return (
-      <div className={`fixed inset-0 bg-bg plat-${platform}`} style={preSourceShellStyle()}>
-        <div
-          className={`absolute inset-0 ${settingsOpen ? "ios-layer-hidden" : ""}`}
-          aria-hidden={settingsOpen || undefined}
-          inert={settingsOpen || undefined}
-        >
-          <SourceOnboarding
-            state={sourceState}
-            onChanged={refreshSourceState}
-            onOpenSettings={() => setSettingsOpen(true)}
-          />
-        </div>
-        {settingsOpen && (
-          <div ref={settingsLayerRef} className="absolute inset-0 bg-bg z-10">
-            <Suspense fallback={null}>
-              <Settings wide={wide} onBack={closePreSourceSettings} />
-            </Suspense>
-          </div>
-        )}
-        <DeepLinkImportPrompt onImported={refreshSourceState} />
-        <ToastHost />
-        <OledBurnInGuard enabled={oledGuard} />
-      </div>
-    );
-  }
   return (
     <>
-      <App />
+      {showPreSource ? (
+        <div className={`fixed inset-0 bg-bg plat-${platform}`} style={preSourceShellStyle()}>
+          {!readyForApp && (
+            <div
+              className={`absolute inset-0 ${settingsOpen ? "ios-layer-hidden" : ""}`}
+              aria-hidden={settingsOpen || undefined}
+              inert={settingsOpen || undefined}
+            >
+              <Suspense fallback={null}>
+                <SourceOnboarding
+                  state={sourceState}
+                  onChanged={refreshSourceState}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              </Suspense>
+            </div>
+          )}
+          {settingsOpen && (
+            <div ref={settingsLayerRef} className="absolute inset-0 bg-bg z-10">
+              <Suspense fallback={null}>
+                <Settings wide={wide} onBack={closePreSourceSettings} />
+              </Suspense>
+            </div>
+          )}
+          <QuickLanguageBar
+            surface="launch"
+            suppressed={settingsOpen || updateDialogOpen || Boolean(pendingDeepLink || pendingSourceFile)}
+          />
+          <ToastHost />
+        </div>
+      ) : (
+        <ErrorBoundary name="app-shell" edition="standard">
+          <App />
+        </ErrorBoundary>
+      )}
+      <LazyUpdateDialogHost />
       <DeepLinkImportPrompt onImported={refreshSourceState} />
-      <OledBurnInGuard enabled={oledGuard} />
+      {oledGuard && (
+        <Suspense fallback={null}>
+          <OledBurnInGuard enabled />
+        </Suspense>
+      )}
     </>
   );
 }

@@ -1,37 +1,87 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   api, isMobile,
-  type SourceStateSnapshot, type SubscriptionPreview, type SubscriptionSiteInput,
+  type InstalledSourceSummary, type SourceStateSnapshot, type SubscriptionPreview, type SubscriptionSiteInput,
 } from "../../shared/api/api";
-import { formatSourceImportError } from "../../shared/api/errorFormat";
+import { formatApiErrorReason, formatSourceImportError } from "../../shared/api/errorFormat";
 import { useStore } from "../../shared/model/store";
 import { Button, Input, Surface, TextArea } from "../../shared/ui/ios/controls";
 import { Modal, Sheet } from "../../shared/ui/ui";
-import { IBack, ICheck, IClose, ILink, IPin, IRefresh, IScan } from "../../shared/ui/icons";
-import { getLocale, tr } from "../../shared/i18n";
-import { pasteText } from "../../shared/lib/clipboard";
+import { IBack, ICheck, IClose, IHistory, ILink, IMore, IPin, IPinF, IRefresh, IScan } from "../../shared/ui/icons";
+import { tr, useLocale } from "../../shared/i18n";
+import { copyText, pasteText } from "../../shared/lib/clipboard";
 import { buildDemoOfflinePackageJson, isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { STORAGE_KEYS } from "../../shared/storage/storage";
 import SourceCheckbox from "./SourceCheckbox";
 import { SourceGroupsPanel, SourceOrganizationFields } from "./SourceOrganizationPanel";
 import { SourceSelect } from "./SourceSelect";
 import {
-  EMPTY_ORGANIZATION, filterOrganizedSources, organizationEntry, readSourceOrganization,
+  EMPTY_ORGANIZATION, filterOrganizedSources, isSourceCheckFailed, organizationEntry, readSourceOrganization,
   SourceOrganizationInputError, updateOrganizationEntry, updateSourceOrganization, type SourceOrganizationUpdate,
 } from "./sourceOrganization";
 import SubscriptionPicker from "./SubscriptionPicker";
 import TvQrSyncModal from "./TvQrSyncModal";
 import { useSourceChecks } from "./useSourceChecks";
+import "./source-manager.css";
+
+function IEdit({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+    </svg>
+  );
+}
+
+function ICopy({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="9" y="9" width="11" height="11" rx="2.2" />
+      <path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5" />
+    </svg>
+  );
+}
+
+function ITrash({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 7h16" />
+      <path d="M9.5 7V4.8A1.3 1.3 0 0 1 10.8 3.5h2.4a1.3 1.3 0 0 1 1.3 1.3V7" />
+      <path d="M6.5 7 7.4 19a1.8 1.8 0 0 0 1.8 1.6h5.6a1.8 1.8 0 0 0 1.8-1.6L17.5 7" />
+      <path d="M10 11.5v5M14 11.5v5" />
+    </svg>
+  );
+}
+
+type OpenSourceMenu = {
+  id: string;
+  trigger: HTMLButtonElement;
+  focusEdge: "first" | "last";
+};
+
+type MenuPosition = {
+  top: number;
+  right: number;
+  maxHeight: number;
+  above: boolean;
+};
 
 function notifySourceChanged() {
   window.dispatchEvent(new CustomEvent("hg:line-changed"));
   window.dispatchEvent(new CustomEvent("hg:source-changed"));
 }
 
-type OrganizationView = { kind: "groups" } | { kind: "source"; id: string; name: string };
+type OrganizationView =
+  | { kind: "groups" }
+  | { kind: "source"; id: string; name: string }
+  | { kind: "share"; id: string; name: string; code: string };
 const SOURCE_ACTION = "min-h-11 text-[13px] font-medium";
 
 export default function SourceManager({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const locale = useLocale();
   const { toast } = useStore();
   const [state, setState] = useState<SourceStateSnapshot | null>(null);
   const [draft, setDraft] = useState("");
@@ -51,17 +101,38 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
   const [managing, setManaging] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [confirmBatch, setConfirmBatch] = useState(false);
+  const [openMenu, setOpenMenu] = useState<OpenSourceMenu | null>(null);
+  const [menuPos, setMenuPos] = useState<MenuPosition | null>(null);
+  const panelRootRef = useRef<HTMLDivElement>(null);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const openMenuRef = useRef<OpenSourceMenu | null>(null);
+  openMenuRef.current = openMenu;
+  const menuId = useId();
   const fileRef = useRef<HTMLInputElement>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
   const checks = useSourceChecks(open);
   const sourceActionsBusy = !!actionId || busy || checks.busy;
   const installed = state?.sources ?? [];
+
+  const closeMenu = useCallback((restoreFocus = false) => {
+    const current = openMenuRef.current;
+    if (!current) return;
+    openMenuRef.current = null;
+    if (restoreFocus && current.trigger.isConnected) {
+      current.trigger.focus({ preventScroll: true });
+    }
+    setOpenMenu(null);
+    setMenuPos(null);
+  }, []);
 
   const load = async (showError = true) => {
     try {
       setState(await api.sourceState());
       if (showError) setError("");
     } catch (e) {
-      if (showError) setError(e instanceof Error ? e.message : String(e || tr("加载失败")));
+      if (showError) setError(e instanceof Error ? e.message : String(e || tr("common.loadFailed")));
     }
   };
 
@@ -77,6 +148,8 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
       setManaging(false);
       setSelectedIds(new Set());
       setConfirmBatch(false);
+      setOpenMenu(null);
+      setMenuPos(null);
     }
   }, [open]);
 
@@ -94,7 +167,7 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
         setOrganization(readSourceOrganization());
         setOrganizationError("");
       } catch {
-        setOrganizationError(tr("读取视频源整理设置失败，原数据已保留"));
+        setOrganizationError(tr("source.couldNotLoadVideoSourcePreferences"));
       }
     };
     const onStorage = (event: StorageEvent) => {
@@ -115,7 +188,7 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
       setOrganizationError("");
       return "";
     } catch (e) {
-      return e instanceof SourceOrganizationInputError ? e.message : tr("保存视频源整理设置失败，原设置已保留");
+      return e instanceof SourceOrganizationInputError ? e.message : tr("source.couldNotSaveVideoSourcePreferences");
     }
   };
 
@@ -134,8 +207,9 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     });
   };
 
-  const doImport = async () => {
-    const raw = draft.trim();
+  const doImport = async (inputOverride?: string) => {
+    const fromOverride = typeof inputOverride === "string";
+    const raw = (fromOverride ? inputOverride : draft).trim();
     if (!raw || busy || sourceActionsBusy) return;
     setBusy(true);
     setError("");
@@ -145,10 +219,10 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
         setSubscription(res.preview);
         return;
       }
-      setDraft("");
+      if (!fromOverride) setDraft("");
       await load();
       notifySourceChanged();
-      toast(tr("已导入 {0} v{1}", res.summary.name, res.summary.version), "ok");
+      toast(tr("common.importedV", res.summary.name, res.summary.version), "ok");
     } catch (e) {
       setError(formatSourceImportError(e).message);
     } finally {
@@ -163,11 +237,11 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     try {
       const res = await api.sourceImportSubscription(items, true);
       const failedNote = res.failed.length > 0
-        ? tr("{0} 个站点导入失败：{1}", res.failed.length, res.failed.map((f) => `${f.name}（${f.error}）`).join("；"))
+        ? tr("app.sitesFailedToImport", res.failed.length, res.failed.map((f) => `${f.name}（${f.error}）`).join("；"))
         : "";
       if (!res.imported.length) {
         // 全部失败：保留选择器和草稿，便于调整勾选后重试。
-        setError(failedNote || tr("失败"));
+        setError(failedNote || tr("common.failed"));
         return;
       }
       setSubscription(null);
@@ -177,12 +251,12 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
       if (failedNote) setError(failedNote);
       toast(
         res.failed.length > 0
-          ? tr("已导入 {0} 个视频源（{1} 个失败）", res.imported.length, res.failed.length)
-          : tr("已导入 {0} 个视频源", res.imported.length),
+          ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
+          : tr("app.importedVideoSources", res.imported.length),
         res.failed.length > 0 ? "info" : "ok",
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e || tr("失败")));
+      setError(e instanceof Error ? e.message : String(e || tr("common.failed")));
     } finally {
       setBusy(false);
     }
@@ -191,8 +265,16 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
   const activeFilter = sourceFilter.startsWith("group-") && !organization.groups.some(group => group.id === sourceFilter)
     ? "all" : sourceFilter;
   const visibleSources = useMemo(
-    () => filterOrganizedSources(state?.sources ?? [], organization, activeFilter, sourceQuery),
-    [state?.sources, organization, activeFilter, sourceQuery],
+    () => filterOrganizedSources(state?.sources ?? [], organization, activeFilter, sourceQuery, checks.resultFor),
+    [state?.sources, organization, activeFilter, sourceQuery, checks.resultFor],
+  );
+  const failedSources = useMemo(
+    () => installed.filter((src) => isSourceCheckFailed(checks.resultFor(src))),
+    [installed, checks.resultFor],
+  );
+  const visibleFailedIds = useMemo(
+    () => visibleSources.filter((src) => isSourceCheckFailed(checks.resultFor(src))).map((src) => src.id),
+    [visibleSources, checks.resultFor],
   );
 
   const tryDemoOffline = async () => {
@@ -203,9 +285,9 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
       await api.sourceImport(buildDemoOfflinePackageJson(), true);
       await load();
       notifySourceChanged();
-      toast(tr("已启用离线示例源"), "ok");
+      toast(tr("source.offlineDemoSourceEnabled"), "ok");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e || tr("失败")));
+      setError(e instanceof Error ? e.message : String(e || tr("common.failed")));
     } finally {
       setBusy(false);
     }
@@ -215,21 +297,28 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     try {
       const text = (await pasteText()).trim();
       if (text) setDraft(text);
-      else toast(tr("剪贴板为空"), "info");
+      else toast(tr("source.clipboardIsEmpty"), "info");
     } catch {
-      toast(tr("读取剪贴板失败，请手动粘贴"), "info");
+      toast(tr("source.failedToReadClipboardPleasePaste"), "info");
     }
   };
 
   const onFilePick = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || busy || sourceActionsBusy) return;
+    let raw = "";
     try {
-      setDraft((await file.text()).trim());
+      raw = (await file.text()).trim();
     } catch {
-      setError(tr("读取文件失败"));
+      setError(tr("app.failedToReadFile"));
+      return;
     } finally {
       if (fileRef.current) fileRef.current.value = "";
     }
+    if (!raw) {
+      setError(tr("app.theSourceFileIsEmpty"));
+      return;
+    }
+    await doImport(raw);
   };
 
   const activate = async (id: string | null, name?: string) => {
@@ -238,7 +327,7 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     try {
       setState(await api.sourceActivate(id));
       notifySourceChanged();
-      toast(id ? tr("已启用：{0}", name || id) : tr("已停用"), "ok");
+      toast(id ? tr("settings.enabled", name || id) : tr("source.disabled"), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -253,9 +342,9 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
       await load();
       if (res.updated) {
         notifySourceChanged();
-        toast(tr("已更新至 v{0}", res.toVersion), "ok");
+        toast(tr("source.updatedToV", res.toVersion), "ok");
       } else {
-        toast(tr("已是最新 v{0}", res.fromVersion), "ok");
+        toast(tr("source.upToDateV", res.fromVersion), "ok");
       }
     } catch (e) {
       setError(formatSourceImportError(e).message);
@@ -270,9 +359,46 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
       const res = await api.sourceRollback(id);
       await load();
       notifySourceChanged();
-      toast(tr("已回滚至 v{0}", res.version), "ok");
+      toast(tr("source.rolledBackToV", res.version), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setActionId("");
+    }
+  };
+
+  const copyShareCode = async (src: InstalledSourceSummary, trigger: HTMLButtonElement) => {
+    if (sourceActionsBusy) return;
+    setActionId(`copy:${src.id}`);
+    setError("");
+    try {
+      const code = await api.sourceExportShareCode(src.id);
+      if (!openRef.current) return;
+      try {
+        await copyText(code);
+        if (openRef.current) toast(tr("source.sourceShareCodeCopied"), "ok");
+      } catch {
+        if (!openRef.current) return;
+        toast(tr("source.autoCopyFailedPleaseCopyManually"), "info");
+        showOrganizationView({ kind: "share", id: src.id, name: src.name, code }, trigger);
+      }
+    } catch (e) {
+      if (openRef.current) setError(e instanceof Error ? e.message : String(e || tr("common.copyFailed")));
+    } finally {
+      setActionId("");
+    }
+  };
+
+  const retryCopyShareCode = async (code: string) => {
+    if (sourceActionsBusy) return;
+    setActionId("copy:retry");
+    try {
+      await copyText(code);
+      if (!openRef.current) return;
+      toast(tr("source.sourceShareCodeCopied"), "ok");
+      leaveOrganization();
+    } catch {
+      if (openRef.current) toast(tr("source.copyFailedSelectTheShareCode"), "info");
     } finally {
       setActionId("");
     }
@@ -281,15 +407,19 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
   const remove = async (id: string) => {
     setActionId(`rm:${id}`);
     try {
-      setState(await api.sourceRemove(id));
+      const nextState = await api.sourceRemove(id);
+      setState(nextState);
       setSelectedIds((prev) => {
         if (!prev.has(id)) return prev;
         const next = new Set(prev);
         next.delete(id);
         return next;
       });
+      if (activeFilter === "check-failed" && nextState.sources.length > 0 && !nextState.sources.some((s) => isSourceCheckFailed(checks.resultFor(s)))) {
+        setSourceFilter("all");
+      }
       notifySourceChanged();
-      toast(tr("已移除"), "ok");
+      toast(tr("common.removed"), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -312,6 +442,15 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     setConfirmBatch(false);
   };
 
+  const manageFailedSources = () => {
+    if (sourceActionsBusy || !failedSources.length) return;
+    setSourceQuery("");
+    setSourceFilter("check-failed");
+    setSelectedIds(new Set(failedSources.map((s) => s.id)));
+    setConfirmBatch(false);
+    setManaging(true);
+  };
+
   const selectedSources = (state?.sources ?? []).filter((s) => selectedIds.has(s.id));
   const selectedActive = selectedSources.some((s) => s.active);
   const selectedHidden = selectedSources.filter((s) => !visibleSources.includes(s)).length;
@@ -322,11 +461,15 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     setActionId("rm:batch");
     setError("");
     try {
-      setState(await api.sourceRemoveMany(ids));
+      const nextState = await api.sourceRemoveMany(ids);
+      setState(nextState);
       setSelectedIds(new Set());
       setManaging(false);
+      if (activeFilter === "check-failed" && nextState.sources.length > 0 && !nextState.sources.some((s) => isSourceCheckFailed(checks.resultFor(s)))) {
+        setSourceFilter("all");
+      }
       notifySourceChanged();
-      toast(tr("已移除 {0} 个视频源", ids.length), "ok");
+      toast(tr("source.removedVideoSources", ids.length), "ok");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -335,16 +478,131 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
     }
   };
 
-  const panelTitle = organizationView?.kind === "groups" ? tr("管理分组") : organizationView?.name ?? tr("视频源");
-  const closePanel = organizationView ? leaveOrganization : onClose;
+  const activeMenuSource = openMenu && !managing && !organizationView
+    ? visibleSources.find((src) => src.id === openMenu.id) ?? null
+    : null;
+  const activeMenuEntry = activeMenuSource ? organizationEntry(organization, activeMenuSource.id) : null;
+
+  useEffect(() => {
+    if (openMenu && !activeMenuSource) {
+      setOpenMenu(null);
+      setMenuPos(null);
+    }
+  }, [openMenu, activeMenuSource]);
+
+  useLayoutEffect(() => {
+    if (!openMenu || !activeMenuSource) {
+      setMenuPos(null);
+      return;
+    }
+    const panel = panelRootRef.current;
+    const menu = menuRef.current;
+    const trigger = openMenu.trigger;
+    if (!panel || !menu || !trigger.isConnected) return;
+
+    const place = () => {
+      const panelRect = panel.getBoundingClientRect();
+      const triggerRect = trigger.getBoundingClientRect();
+      const scroller = scrollBodyRef.current;
+      if (scroller) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        if (triggerRect.bottom < scrollerRect.top || triggerRect.top > scrollerRect.bottom) {
+          closeMenu(false);
+          return;
+        }
+      }
+      const margin = 10;
+      const gap = 6;
+      const menuHeight = Math.min(menu.scrollHeight || 220, Math.max(140, panelRect.height - margin * 2));
+      const spaceBelow = panelRect.bottom - triggerRect.bottom - margin - gap;
+      const spaceAbove = triggerRect.top - panelRect.top - margin - gap;
+      const placeAbove = spaceBelow < menuHeight && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.floor(placeAbove ? spaceAbove : spaceBelow));
+      const effectiveHeight = Math.min(menuHeight, maxHeight);
+      const rawTop = placeAbove
+        ? triggerRect.top - panelRect.top - effectiveHeight - gap
+        : triggerRect.bottom - panelRect.top + gap;
+      const maxTop = Math.max(margin, panelRect.height - effectiveHeight - margin);
+      const top = Math.max(margin, Math.min(rawTop, maxTop));
+      const rawRight = panelRect.right - triggerRect.right;
+      const maxRight = Math.max(margin, panelRect.width - menu.offsetWidth - margin);
+      const right = Math.max(margin, Math.min(rawRight, maxRight));
+      setMenuPos({ top: Math.round(top), right: Math.round(right), maxHeight, above: placeAbove });
+    };
+
+    place();
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
+    const target = openMenu.focusEdge === "last" ? items[items.length - 1] : items[0];
+    (target ?? menu).focus({ preventScroll: true });
+
+    const scroller = scrollBodyRef.current;
+    window.addEventListener("resize", place);
+    scroller?.addEventListener("scroll", place, { passive: true });
+    return () => {
+      window.removeEventListener("resize", place);
+      scroller?.removeEventListener("scroll", place);
+    };
+  }, [openMenu, activeMenuSource, closeMenu]);
+
+  useEffect(() => {
+    if (!openMenu || !activeMenuSource) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target) || openMenu.trigger.contains(target)) return;
+      closeMenu(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [openMenu, activeMenuSource, closeMenu]);
+
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      closeMenu(false);
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+    if (!items.length) return;
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const last = items.length - 1;
+    const next = event.key === "Home" ? 0
+      : event.key === "End" ? last
+      : event.key === "ArrowDown" ? (current < 0 || current >= last ? 0 : current + 1)
+      : (current <= 0 ? last : current - 1);
+    items[next]?.focus();
+  };
+
+  const toggleSourceMenu = (id: string, trigger: HTMLButtonElement, focusEdge: "first" | "last" = "first") => {
+    if (openMenu?.id === id) {
+      closeMenu(false);
+      return;
+    }
+    setMenuPos(null);
+    setOpenMenu({ id, trigger, focusEdge });
+  };
+
+  const panelTitle = organizationView?.kind === "groups" ? tr("source.manageGroups") : organizationView?.name ?? tr("nav.sources");
+  const closeHeaderPanel = organizationView ? leaveOrganization : onClose;
+  const closePanel = openMenu && activeMenuSource ? () => closeMenu(true) : closeHeaderPanel;
   const body = (
-    <div className="flex flex-col min-h-0 max-h-[82dvh]">
+    <div ref={panelRootRef} className="src-panel-root flex flex-col min-h-0 max-h-[82dvh]">
       <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3.5 border-b border-s3">
         <div className="flex items-center gap-2 min-w-0">
           <span className="ios-setting-icon" aria-hidden="true"><ILink size={16} /></span>
           <h2 ref={organizationTitle} tabIndex={-1} className="text-[16px] font-bold text-on truncate">{panelTitle}</h2>
         </div>
-        <Button onClick={closePanel} aria-label={organizationView ? tr("返回") : tr("关闭")} className="ios-icon-button">
+        <Button onClick={closeHeaderPanel} aria-label={organizationView ? tr("common.back") : tr("common.close")} className="ios-icon-button">
           {organizationView ? <IBack size={18} /> : <IClose size={18} />}
         </Button>
       </div>
@@ -353,11 +611,32 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
         <div className="flex-1 min-h-0 scroll-y p-4">
           {organizationView.kind === "groups"
             ? <SourceGroupsPanel organization={organization} commit={commitOrganization} />
-            : <SourceOrganizationFields key={organizationView.id} sourceId={organizationView.id}
-              organization={organization} commit={commitOrganization} onDone={leaveOrganization} />}
+            : organizationView.kind === "share"
+              ? <div className="space-y-3">
+                  <p className="text-[13px] text-mut">{tr("source.autoCopyFailedRetryBelowOr")}</p>
+                  <TextArea
+                    readOnly
+                    aria-label={tr("source.sourceShareCode")}
+                    value={organizationView.code}
+                    rows={6}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
+                    className="w-full p-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on font-mono break-all resize-none"
+                  />
+                  <div className="flex justify-end gap-3">
+                    <Button type="button" variant="secondary" disabled={sourceActionsBusy} onClick={leaveOrganization} className={SOURCE_ACTION}>
+                      {tr("common.back")}
+                    </Button>
+                    <Button type="button" variant="primary" disabled={sourceActionsBusy} onClick={() => void retryCopyShareCode(organizationView.code)} className={`${SOURCE_ACTION} px-5`}>
+                      {actionId === "copy:retry" ? tr("settings.copying") : tr("source.retryCopy")}
+                    </Button>
+                  </div>
+                </div>
+              : <SourceOrganizationFields key={organizationView.id} sourceId={organizationView.id}
+                organization={organization} commit={commitOrganization} onDone={leaveOrganization} />}
         </div>
       )}
-      <div hidden={!!organizationView} className="flex-1 min-h-0 scroll-y p-4 space-y-4">
+      <div ref={scrollBodyRef} hidden={!!organizationView} className="flex-1 min-h-0 scroll-y p-4 space-y-4">
         <Surface className="rounded-(--r-md) bg-s2 p-3.5 space-y-2.5">
           {subscription ? (
             <>
@@ -372,23 +651,23 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[13px] font-semibold text-on">{tr("导入视频源")}</span>
+                <span className="text-[13px] font-semibold text-on">{tr("common.importSource")}</span>
                 <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-                  {isMobile && <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => setScanOpen(true)} className={`${SOURCE_ACTION} inline-flex items-center gap-1.5`}><IScan size={14} /> {tr("扫码")}</Button>}
-                  <Button variant="secondary" onClick={pasteClipboard} className={SOURCE_ACTION}>{tr("粘贴")}</Button>
-                  <Button variant="secondary" onClick={() => fileRef.current?.click()} className={SOURCE_ACTION}>{tr("文件")}</Button>
+                  {isMobile && <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => setScanOpen(true)} className={`${SOURCE_ACTION} inline-flex items-center gap-1.5`}><IScan size={14} /> {tr("source.scan")}</Button>}
+                  <Button variant="secondary" onClick={pasteClipboard} className={SOURCE_ACTION}>{tr("source.paste")}</Button>
+                  <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => fileRef.current?.click()} className={SOURCE_ACTION}>{tr("source.file")}</Button>
                   <input ref={fileRef} type="file" accept=".json,.hgsrc,.txt" className="hidden" onChange={(e) => void onFilePick(e.target.files?.[0])} />
                 </div>
               </div>
               <TextArea
-                aria-label={tr("导入视频源")}
+                aria-label={tr("common.importSource")}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 className="w-full h-20 p-2.5 rounded-(--r-sm) bg-s3 text-[12px] text-on font-mono resize-none"
               />
               {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
               <Button variant="primary" disabled={busy || sourceActionsBusy || !draft.trim()} onClick={() => void doImport()} className="w-full min-h-11 px-5 text-[13px] font-semibold">
-                {busy ? tr("导入中…") : tr("导入")}
+                {busy ? tr("common.importing") : tr("common.import")}
               </Button>
             </>
           )}
@@ -397,66 +676,81 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
         <div className="space-y-2">
           <div className="px-1 flex items-center justify-between flex-wrap gap-2">
             <div className="text-[12px] font-semibold text-dim">
-              {tr("已安装")}{installed.length > 0 ? ` (${installed.length})` : ""}
+              {tr("i18n.installed")}{installed.length > 0 ? ` (${installed.length})` : ""}
             </div>
             <div className="flex gap-2 flex-wrap">
               {installed.length > 0 && !managing && (checks.batch?.phase === "running" || checks.batch?.phase === "stopping"
                 ? <Button variant="secondary" className={SOURCE_ACTION} disabled={checks.batch.phase === "stopping"} onClick={checks.stop}>
-                    {tr("停止检测")}
+                    {tr("source.stopChecks")}
                   </Button>
                 : <Button variant="secondary" className={SOURCE_ACTION} disabled={sourceActionsBusy || !!subscription}
                     onClick={() => void checks.start(installed, installed, true)}>
-                    {tr("一键检测")}
+                    {tr("source.checkAllSources")}
                   </Button>)}
               {installed.length >= 2 && (
                 <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => (managing ? exitManaging() : setManaging(true))}
                   className={SOURCE_ACTION}>
-                  {managing ? tr("完成") : tr("批量管理")}
+                  {managing ? tr("common.done") : tr("common.batchManage")}
                 </Button>
               )}
             </div>
           </div>
           {checks.batch && <p role="status" className="px-1 text-[13px] text-mut">
             {(checks.batch.phase === "stopped" || checks.batch.phase === "stopping") &&
-              <span>{checks.batch.phase === "stopped" ? tr("检测已停止") : tr("正在停止检测…")}{" · "}</span>}
-            {tr("已检测 {0}/{1} · 通过 {2} · 未通过 {3}", checks.batch.done, checks.batch.total,
+              <span>{checks.batch.phase === "stopped" ? tr("source.checksStopped") : tr("source.stoppingChecks")}{" · "}</span>}
+            {tr("source.checkedPassedNotPassed", checks.batch.done, checks.batch.total,
               checks.batch.passed, checks.batch.done - checks.batch.passed)}
           </p>}
+          {!managing && !checks.busy && !subscription && installed.length >= 2 && failedSources.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                disabled={sourceActionsBusy}
+                onClick={manageFailedSources}
+                className={`${SOURCE_ACTION} px-3 bg-danger/15 text-danger`}
+              >
+                {tr("source.cleanUpFailed", failedSources.length)}
+              </Button>
+            </div>
+          )}
           {checks.storageError && <p role="alert" className="px-1 text-[13px] text-danger">
-            {tr("最近检测结果仅在本次使用期间保留")}
+            {tr("source.recentCheckResultsAreKeptFor")}
           </p>}
           {((state?.sources.length ?? 0) > 0 || !!sourceQuery) && (
             <Input
               value={sourceQuery}
               onChange={(e) => setSourceQuery(e.target.value)}
-              placeholder={tr("搜索已安装视频源")}
+              placeholder={tr("source.searchInstalledSources")}
               className="w-full min-h-11 px-3 rounded-(--r-sm) bg-s2 text-[13px] text-on"
             />
           )}
           {((state?.sources.length ?? 0) > 0 || !managing) && (
             <div className="flex items-center flex-wrap gap-2">
-              {!!state?.sources.length && <SourceSelect ref={sourceFilterRef} label={tr("筛选视频源")}
+              {!!state?.sources.length && <SourceSelect ref={sourceFilterRef} label={tr("source.filterVideoSources")}
                 value={activeFilter} onChange={setSourceFilter} className="flex-1" groups={[
                   { options: [
-                    { value: "all", label: tr("全部") },
-                    { value: "pinned", label: tr("已置顶") },
-                    { value: "ungrouped", label: tr("未分组") },
+                    { value: "all", label: tr("common.all") },
+                    { value: "pinned", label: tr("source.pinned") },
+                    { value: "ungrouped", label: tr("settings.ungrouped") },
                   ] },
-                  ...(organization.groups.length ? [{ label: tr("自定义分组"),
+                  { label: tr("source.checkStatus"), options: [
+                    { value: "check-failed", label: tr("source.checkFailed") },
+                    { value: "check-passed", label: tr("settings.checkPassed") },
+                  ] },
+                  ...(organization.groups.length ? [{ label: tr("source.customGroups"),
                     options: organization.groups.map(group => ({ value: group.id, label: group.name })),
                   }] : []),
                 ]} />}
               {!managing && <Button variant="secondary" className="min-h-12 text-[13px] font-medium" onClick={event => showOrganizationView({ kind: "groups" }, event.currentTarget)}>
-                {tr("管理分组")}
+                {tr("source.manageGroups")}
               </Button>}
             </div>
           )}
           {organizationError && <p role="alert" className="text-[13px] text-danger">{organizationError}</p>}
           {managing && confirmBatch && selectedSources.length > 0 && (
-            <div role="alertdialog" aria-label={tr("批量移除")} className="rounded-(--r-md) bg-danger/10 ring-1 ring-danger/40 p-3 space-y-2">
-              <p className="text-[12.5px] font-medium text-on">{tr("确认移除选中的 {0} 个视频源？", selectedSources.length)}</p>
-              {selectedActive && <p className="text-[11.5px] text-danger">{tr("其中包含正在使用的视频源。")}</p>}
-              {selectedHidden > 0 && <p className="text-[11.5px] text-mut">{tr("其中 {0} 个不在当前筛选结果中。", selectedHidden)}</p>}
+            <div role="alertdialog" aria-label={tr("account.batchRemove")} className="rounded-(--r-md) bg-danger/10 ring-1 ring-danger/40 p-3 space-y-2">
+              <p className="text-[12.5px] font-medium text-on">{tr("source.removeSelectedVideoSources", selectedSources.length)}</p>
+              {selectedActive && <p className="text-[11.5px] text-danger">{tr("source.includesTheSourceCurrentlyInUse")}</p>}
+              {selectedHidden > 0 && <p className="text-[11.5px] text-mut">{tr("source.ofThemAreHiddenByThe", selectedHidden)}</p>}
               <div className="flex items-center gap-3 pt-0.5">
                 <Button
                   variant="secondary"
@@ -465,7 +759,7 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
                   onClick={() => setConfirmBatch(false)}
                   className={`flex-1 ${SOURCE_ACTION}`}
                 >
-                  {tr("取消")}
+                  {tr("common.cancel")}
                 </Button>
                 <Button
                   variant="danger"
@@ -474,7 +768,7 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
                   onClick={() => void removeSelected()}
                   className={`flex-1 px-5 ${SOURCE_ACTION}`}
                 >
-                  {actionId === "rm:batch" ? tr("正在移除…") : tr("确认移除")}
+                  {actionId === "rm:batch" ? tr("account.removing") : tr("common.remove2")}
                 </Button>
               </div>
             </div>
@@ -490,55 +784,62 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
                 })}
                 variant="secondary" className={SOURCE_ACTION}
               >
-                {tr("全选")}
+                {tr("common.selectAll")}
               </Button>
               <Button
                 disabled={sourceActionsBusy}
                 onClick={() => setSelectedIds(new Set(visibleSources.filter((s) => !s.active).map((s) => s.id)))}
                 variant="secondary" className={SOURCE_ACTION}
               >
-                {tr("仅未启用")}
+                {tr("source.inactive")}
+              </Button>
+              <Button
+                disabled={sourceActionsBusy || visibleFailedIds.length === 0}
+                onClick={() => setSelectedIds(new Set(visibleFailedIds))}
+                variant="secondary" className={SOURCE_ACTION}
+              >
+                {tr("source.failedOnly")}
               </Button>
               <Button
                 disabled={sourceActionsBusy}
                 onClick={() => setSelectedIds(new Set())}
                 variant="secondary" className={SOURCE_ACTION}
               >
-                {tr("清空")}
+                {tr("common.clear")}
               </Button>
               <Button
                 disabled={sourceActionsBusy || selectedSources.length === 0}
                 onClick={() => setConfirmBatch(true)}
                 className={`${SOURCE_ACTION} ml-auto px-3 bg-danger/15 text-danger`}
               >
-                {tr("移除所选（{0}）", selectedSources.length)}
+                {tr("source.removeSelected", selectedSources.length)}
               </Button>
             </div>
           )}
 
           {!state?.sources.length ? (
             <Surface className="rounded-(--r-md) bg-s2 p-4 text-center space-y-2.5">
-              <div className="text-[12px] text-mut">{tr("暂无视频源")}</div>
+              <div className="text-[12px] text-mut">{tr("common.noSourcesYet")}</div>
               <Button variant="secondary" disabled={busy} onClick={() => void tryDemoOffline()} className={`${SOURCE_ACTION} max-w-full`}>
-                {tr("试用离线示例源")}
+                {tr("source.tryOfflineDemoSource")}
               </Button>
             </Surface>
           ) : !visibleSources.length ? (
             <Surface className="rounded-(--r-md) bg-s2 p-4 text-center text-[12px] text-mut">
-              {tr("未找到匹配的视频源")}
+              {tr("settings.noMatchingSourcesFound")}
             </Surface>
           ) : visibleSources.map((src) => {
             const result = checks.resultFor(src);
             const checked = selectedIds.has(src.id);
             const entry = organizationEntry(organization, src.id);
             const groupName = organization.groups.find(group => group.id === entry.groupId)?.name;
+            const menuOpen = activeMenuSource?.id === src.id;
+            const cardBusy = actionId === `upd:${src.id}` || actionId === `rb:${src.id}` || actionId === `copy:${src.id}` || actionId === `rm:${src.id}`;
             if (managing) {
               return (
                 <label
                   key={src.id}
-                  className={`flex min-h-11 items-center gap-2.5 rounded-(--r-md) p-3 cursor-pointer select-none transition-colors ${
-                    checked ? "bg-danger/10 ring-1 ring-danger/40" : src.active ? "bg-s3/80 ring-1 ring-primary/40" : "bg-s2"
-                  }`}
+                  className={`src-card-batch ${checked ? "is-checked" : src.active ? "is-active" : ""}`}
                 >
                   <SourceCheckbox
                     checked={checked}
@@ -547,12 +848,25 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
                     tone="danger"
                   />
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[13.5px] font-semibold text-on truncate">{src.name}</span>
-                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-s4 text-mut font-mono">v{src.version}</span>
+                    <div className="src-card-title-row">
+                      <span className="src-card-name">{src.name}</span>
+                      <span className="src-badge src-badge-ver">v{src.version}</span>
                       {src.active && (
-                        <span className="inline-flex items-center gap-0.5 text-[11px] px-1.5 py-0.5 rounded bg-primary/20 text-primary font-medium">
-                          <ICheck size={11} /> {tr("使用中")}
+                        <span className="src-badge src-badge-active">
+                          <ICheck size={11} strokeWidth={2.4} /> {tr("common.active")}
+                        </span>
+                      )}
+                      {entry.pinned && (
+                        <span className="src-badge src-badge-pin">
+                          <IPinF size={10} /> {tr("source.pinned")}
+                        </span>
+                      )}
+                      {result && (
+                        <span className={`src-badge ${
+                          result.result === "passed" ? "bg-mint/15 text-mint" : "bg-danger/15 text-danger"
+                        }`}>
+                          {result.result === "passed" ? tr("settings.checkPassed")
+                            : result.result === "unreachable" ? tr("settings.couldNotConnectThisTime") : tr("settings.checkDidNotPass")}
                         </span>
                       )}
                     </div>
@@ -561,76 +875,221 @@ export default function SourceManager({ open, onClose }: { open: boolean; onClos
               );
             }
             return (
-              <Surface key={src.id} className={`rounded-(--r-md) p-3.5 space-y-2 ${src.active ? "bg-s3/80 ring-1 ring-primary/50" : "bg-s2"}`}>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[14px] font-semibold text-on truncate">{src.name}</span>
-                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-s4 text-mut font-mono">v{src.version}</span>
-                  {isDemoOfflineSource(src) && (
-                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 font-medium">
-                      {tr("示例")}
-                    </span>
-                  )}
-                  {src.active && (
-                    <span className="inline-flex items-center gap-0.5 text-[11px] px-1.5 py-0.5 rounded bg-primary/20 text-primary font-medium">
-                      <ICheck size={11} /> {tr("使用中")}
-                    </span>
-                  )}
-                  {groupName && <span className="max-w-full break-words text-[11px] px-1.5 py-0.5 rounded bg-s4 text-mut">{groupName}</span>}
+              <Surface
+                key={src.id}
+                className={`src-card ${src.active ? "is-active" : ""} ${menuOpen ? "is-menu-open" : ""}`}
+              >
+                <div className="src-card-head">
+                  <div className="src-card-id">
+                    <div className="src-card-title-row">
+                      <span className="src-card-name">{src.name}</span>
+                      <span className="src-badge src-badge-ver">v{src.version}</span>
+                      {src.active && (
+                        <span className="src-badge src-badge-active">
+                          <ICheck size={11} strokeWidth={2.4} /> {tr("common.active")}
+                        </span>
+                      )}
+                      {entry.pinned && (
+                        <span className="src-badge src-badge-pin">
+                          <IPinF size={10} /> {tr("source.pinned")}
+                        </span>
+                      )}
+                      {isDemoOfflineSource(src) && (
+                        <span className="src-badge src-badge-demo">{tr("common.demo")}</span>
+                      )}
+                      {groupName && <span className="src-badge src-badge-group">{groupName}</span>}
+                    </div>
+                  </div>
+
+                  <div className="src-card-actions">
+                    {src.active ? (
+                      <Button
+                        variant="secondary"
+                        disabled={sourceActionsBusy}
+                        onClick={() => void activate(null)}
+                        className="src-card-btn is-deactivate"
+                      >
+                        {tr("common.disable")}
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="primary"
+                        disabled={sourceActionsBusy}
+                        onClick={() => void activate(src.id, src.name)}
+                        className="src-card-btn"
+                      >
+                        {tr("common.enable")}
+                      </Button>
+                    )}
+                    <Button
+                      variant="secondary"
+                      disabled={sourceActionsBusy || !!subscription}
+                      onClick={() => void checks.start([src], installed, false)}
+                      className="src-card-btn"
+                    >
+                      {tr("source.test")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      aria-label={tr("source.moreActions")}
+                      title={tr("source.moreActions")}
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen}
+                      aria-controls={menuOpen ? menuId : undefined}
+                      aria-busy={cardBusy || undefined}
+                      data-source-menu-trigger={src.id}
+                      onClick={(event) => toggleSourceMenu(src.id, event.currentTarget, "first")}
+                      onKeyDown={(event) => {
+                        if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+                        if (event.key === "ArrowDown") {
+                          event.preventDefault();
+                          if (!menuOpen) toggleSourceMenu(src.id, event.currentTarget, "first");
+                        } else if (event.key === "ArrowUp") {
+                          event.preventDefault();
+                          if (!menuOpen) toggleSourceMenu(src.id, event.currentTarget, "last");
+                        }
+                      }}
+                      className="src-card-more"
+                    >
+                      <IMore size={16} />
+                    </Button>
+                  </div>
                 </div>
 
-                {entry.note && <p className="whitespace-pre-wrap break-words text-[13px] text-mut">{entry.note}</p>}
+                {entry.note && <p className="src-card-note">{entry.note}</p>}
 
                 {checks.checkingIds.has(src.id) ? (
-                  <div className="text-[13px] text-mut" role="status">{tr("检测中…")}</div>
+                  <div className="src-card-checking" role="status">{tr("network.testing")}</div>
                 ) : result && (
-                  <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[13px] px-2 py-1 rounded bg-s3" role="status">
-                    <span className={result.result === "passed" ? "text-mint" : "text-danger"}>
-                      {result.result === "passed" ? tr("测试通过 · {0}ms · {1} 条", result.ms, result.itemCount)
-                        : result.result === "unreachable" ? tr("本次未连通") : tr("本次检测未通过")}
-                    </span>
-                    <time className="text-mut" dateTime={new Date(result.checkedAt).toISOString()}>
-                      {new Date(result.checkedAt).toLocaleString(getLocale())}
-                    </time>
+                  <div className="src-card-result" role="status">
+                    <div className="src-card-result-row">
+                      <span className={result.result === "passed" ? "text-mint font-medium" : "text-danger font-medium"}>
+                        {result.result === "passed" ? tr("source.okMsItems", result.ms, result.itemCount)
+                          : result.result === "unreachable" ? tr("settings.couldNotConnectThisTime") : tr("settings.checkDidNotPass")}
+                      </span>
+                      <time className="src-card-result-time" dateTime={new Date(result.checkedAt).toISOString()}>
+                        {new Date(result.checkedAt).toLocaleString(locale)}
+                      </time>
+                    </div>
+                    {(() => {
+                      const reasonText = result.result !== "passed"
+                        ? ((result.reasonCode ? formatApiErrorReason(result.reasonCode) : null) ?? result.reason)
+                        : undefined;
+                      return reasonText ? <div className="src-card-result-reason">{reasonText}</div> : null;
+                    })()}
                   </div>
                 )}
-
-                <div className="flex flex-wrap gap-2 pt-0.5">
-                  {src.active ? (
-                    <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => void activate(null)} className={SOURCE_ACTION}>{tr("停用")}</Button>
-                  ) : (
-                    <Button variant="primary" disabled={sourceActionsBusy} onClick={() => void activate(src.id, src.name)} className={`${SOURCE_ACTION} px-5`}>{tr("启用")}</Button>
-                  )}
-                  <Button variant="secondary" disabled={sourceActionsBusy || !!subscription} onClick={() => void checks.start([src], installed, false)} className={SOURCE_ACTION}>{tr("测试")}</Button>
-                  {src.updateUrls.length > 0 && (
-                    <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => void checkUpdate(src.id)} className={`${SOURCE_ACTION} inline-flex items-center gap-1`}>
-                      <IRefresh size={11} /> {tr("更新")}
-                    </Button>
-                  )}
-                  {src.previousVersion && (
-                    <Button variant="secondary" disabled={sourceActionsBusy} onClick={() => void rollback(src.id)} className={SOURCE_ACTION}>
-                      {tr("回滚")}
-                    </Button>
-                  )}
-                  <Button disabled={sourceActionsBusy} onClick={() => void remove(src.id)} className={`${SOURCE_ACTION} ml-auto px-3 bg-danger/15 text-danger`}>{tr("移除")}</Button>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <Button variant="secondary" className={`${SOURCE_ACTION} inline-flex items-center gap-1.5`}
-                    onClick={() => {
-                      const error = commitOrganization(state => updateOrganizationEntry(state, src.id, { pinned: !entry.pinned }));
-                      if (error) toast(error, "info");
-                      else if (entry.pinned && activeFilter === "pinned") sourceFilterRef.current?.focus();
-                    }}>
-                    <IPin size={14} /> {entry.pinned ? tr("取消置顶") : tr("置顶")}
-                  </Button>
-                  <Button variant="secondary" className={SOURCE_ACTION} onClick={event => showOrganizationView({ kind: "source", id: src.id, name: src.name }, event.currentTarget)}>
-                    {tr("编辑备注和分组")}
-                  </Button>
-                </div>
               </Surface>
             );
           })}
         </div>
       </div>
+      {openMenu && activeMenuSource && activeMenuEntry && (
+        <div
+          ref={menuRef}
+          id={menuId}
+          role="menu"
+          tabIndex={-1}
+          aria-label={tr("source.moreActions")}
+          className={`src-menu ${menuPos?.above ? "is-above" : ""}`}
+          style={menuPos
+            ? { top: menuPos.top, right: menuPos.right, maxHeight: menuPos.maxHeight }
+            : { top: 0, right: 10, opacity: 0 }}
+          onKeyDown={onMenuKeyDown}
+        >
+          <Button
+            role="menuitem"
+            className="src-menu-item"
+            onClick={() => {
+              const wasPinned = activeMenuEntry.pinned;
+              const id = activeMenuSource.id;
+              const err = commitOrganization(prev => updateOrganizationEntry(prev, id, { pinned: !wasPinned }));
+              closeMenu(!(wasPinned && activeFilter === "pinned"));
+              if (err) toast(err, "info");
+              else if (wasPinned && activeFilter === "pinned") sourceFilterRef.current?.focus();
+            }}
+          >
+            <span className="src-menu-icon" aria-hidden="true">
+              <IPin size={15} strokeWidth={1.85} />
+            </span>
+            <span className="src-menu-label">{activeMenuEntry.pinned ? tr("source.unpin") : tr("source.pin")}</span>
+          </Button>
+          <Button
+            role="menuitem"
+            className="src-menu-item"
+            onClick={() => {
+              const trigger = openMenu.trigger;
+              const { id, name } = activeMenuSource;
+              closeMenu(false);
+              showOrganizationView({ kind: "source", id, name }, trigger);
+            }}
+          >
+            <span className="src-menu-icon" aria-hidden="true"><IEdit size={15} /></span>
+            <span className="src-menu-label">{tr("source.editNoteAndGroup")}</span>
+          </Button>
+          <Button
+            role="menuitem"
+            disabled={sourceActionsBusy}
+            className="src-menu-item"
+            onClick={() => {
+              const trigger = openMenu.trigger;
+              const src = activeMenuSource;
+              closeMenu(true);
+              void copyShareCode(src, trigger);
+            }}
+          >
+            <span className="src-menu-icon" aria-hidden="true"><ICopy size={15} /></span>
+            <span className="src-menu-label">
+              {actionId === `copy:${activeMenuSource.id}` ? tr("settings.copying") : tr("source.copyShareCode")}
+            </span>
+          </Button>
+          {activeMenuSource.updateUrls.length > 0 && (
+            <Button
+              role="menuitem"
+              disabled={sourceActionsBusy}
+              className="src-menu-item"
+              onClick={() => {
+                const id = activeMenuSource.id;
+                closeMenu(true);
+                void checkUpdate(id);
+              }}
+            >
+              <span className="src-menu-icon" aria-hidden="true"><IRefresh size={15} /></span>
+              <span className="src-menu-label">{tr("common.checkForUpdates")}</span>
+            </Button>
+          )}
+          {activeMenuSource.previousVersion && (
+            <Button
+              role="menuitem"
+              disabled={sourceActionsBusy}
+              className="src-menu-item"
+              onClick={() => {
+                const id = activeMenuSource.id;
+                closeMenu(true);
+                void rollback(id);
+              }}
+            >
+              <span className="src-menu-icon" aria-hidden="true"><IHistory size={15} /></span>
+              <span className="src-menu-label">{tr("source.rollback")}</span>
+              <span className="src-menu-hint">v{activeMenuSource.previousVersion}</span>
+            </Button>
+          )}
+          <div role="separator" className="src-menu-sep" />
+          <Button
+            role="menuitem"
+            disabled={sourceActionsBusy}
+            className="src-menu-item is-danger"
+            onClick={() => {
+              const id = activeMenuSource.id;
+              closeMenu(false);
+              void remove(id);
+            }}
+          >
+            <span className="src-menu-icon" aria-hidden="true"><ITrash size={15} /></span>
+            <span className="src-menu-label">{tr("common.remove")}</span>
+          </Button>
+        </div>
+      )}
     </div>
   );
 

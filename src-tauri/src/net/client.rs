@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(10);
 const SYSTEM_DNS_RACE_DELAY: Duration = Duration::from_millis(900);
-static SYSTEM_PROXY_MATCHER: Lazy<Mutex<Option<(Instant, Arc<hyper_util::client::proxy::matcher::Matcher>)>>> =
-    Lazy::new(|| Mutex::new(None));
+type SystemProxyCache = Option<(Instant, Arc<hyper_util::client::proxy::matcher::Matcher>)>;
+static SYSTEM_PROXY_MATCHER: Lazy<Mutex<SystemProxyCache>> = Lazy::new(|| Mutex::new(None));
+static DOH_CLIENT: Lazy<Mutex<Option<(u64, u64, reqwest::Client)>>> = Lazy::new(|| Mutex::new(None));
 
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -26,7 +27,6 @@ pub const UA: &str =
 /// 旧客户端仍会往 `127.0.0.1:7897` 建隧道，症状是满屏 `tunnel error: failed to create
 /// underlying connection`（浏览器却是通的，因为它每次都重读系统代理）。所以这里允许重建。
 pub(crate) fn build_client(host: &str, addrs: &[SocketAddr], route: &ProxyRoute) -> Result<reqwest::Client, String> {
-    crate::app_context::init_tls();
     let mut builder = reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(20))
@@ -205,13 +205,6 @@ pub(super) fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Opt
         .map(|(_, http)| http.clone())
 }
 
-/// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
-/// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
-#[allow(dead_code)]
-pub(super) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
-    client_for_dns(raw, false).await
-}
-
 /// Keep per-target NO_PROXY/per-scheme/system matching consistent with reqwest.
 fn system_proxy_matcher() -> Arc<hyper_util::client::proxy::matcher::Matcher> {
     let now = Instant::now();
@@ -248,7 +241,14 @@ async fn resolve_doh_checked(
     strict: bool,
     route: &ProxyRoute,
 ) -> Result<(Vec<SocketAddr>, Duration), String> {
-    let resolver = build_client(crate::media_dns::HOST, &crate::media_dns::BOOTSTRAP, route)?;
+    let (fp, generation) = (route.fingerprint(), route.generation);
+    let resolver = if let Some(c) = DOH_CLIENT.lock().ok().and_then(|g| g.as_ref().filter(|(f, n, _)| *f == fp && *n == generation).map(|(_, _, c)| c.clone())) {
+        c
+    } else {
+        let built = build_client(crate::media_dns::HOST, &crate::media_dns::BOOTSTRAP, route)?;
+        if let Ok(mut g) = DOH_CLIENT.lock() { *g = Some((fp, generation, built.clone())); }
+        built
+    };
     let resolution = crate::media_dns::resolve(&resolver, host, port).await?;
     network_policy::check_addresses_with_mode(&resolution.addresses, strict)?;
     Ok((resolution.addresses, CLIENT_TTL.min(resolution.ttl)))
@@ -416,9 +416,11 @@ pub fn refresh_client() {
     if let Ok(mut flights) = CLIENT_BUILDING.lock() {
         flights.clear();
     }
+    if let Ok(mut doh) = DOH_CLIENT.lock() { *doh = None; }
     if let Ok(mut routes) = MEDIA_DNS_ROUTES.lock() {
         *routes = crate::media_dns::Routes::default();
     }
+    crate::media_referer::clear();
 }
 
 pub(crate) fn prefers_public_dns(host: &str) -> bool {
@@ -439,15 +441,6 @@ pub(crate) fn mark_public_dns(host: &str, ok: bool) {
 }
 
 /// 不可信 GET 的统一入口；自动重定向被关闭，每一跳重新检查 URL、DNS 并固定解析地址。
-pub async fn get(
-    raw: &str,
-    timeout: Duration,
-    accept: Option<&str>,
-    referer: Option<&str>,
-) -> Result<reqwest::Response, String> {
-    get_with_dns(raw, timeout, accept, referer, false).await
-}
-
 pub(crate) async fn get_with_dns(
     raw: &str,
     timeout: Duration,

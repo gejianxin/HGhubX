@@ -1,6 +1,6 @@
 [package]
 name = "hghubx"
-version = "3.3.2"
+version = "3.4.1"
 description = "HGhubX pure-Rust client"
 authors = ["HGhubX"]
 license = "PolyForm-Noncommercial-1.0.0"
