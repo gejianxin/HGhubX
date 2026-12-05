@@ -107,6 +107,10 @@ CI 是验证记录。命令写了不等于已经运行；报告里必须写清�
     中的默认视频源自动初始化（`seed_default_source_if_empty`）不可移除；Windows、Linux x86_64、
     Linux aarch64/ARM64 等全平台首次启动且无已安装源时，必须自动安装并激活默认视频源
     （`com.hghubx.huangguoai`）；同步上游时不得丢弃默认视频源、离线下载功能及零 C/C++ 纯 Rust 依赖。
+14. **保留 SOCKS5 代理、下载目录选择与视频格式转换。** 同步上游或重构时必须保留：
+    `net/client.rs` 的 `socks5://`/`socks4://` 远程 DNS 升级与 `net/proxy_env.rs` 的系统 SOCKS 代理读取；
+    `download.rs` 的自定义下载目录持久化（`download_config.json`、`download_set_dir`）与前端「更改目录」入口；
+    `remux.rs` 的纯 Rust TS→MP4 无损封装（及可选 `ffmpeg` 转换）与 `download_format`/`download_convert` 能力。
 
 ## 变更协议
 
