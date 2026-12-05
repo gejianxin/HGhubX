@@ -337,6 +337,13 @@ export const api = {
   downloadSetFormat: (format: "ts" | "mp4") => call<"ts" | "mp4">("download_set_format", { format }),
   downloadConvert: (id: string, format: "mp4" | "ts" | "mkv" | "mov") =>
     call<DownloadTask>("download_convert", { id, format }),
+  downloadScanLocalVideos: (dir?: string | null) =>
+    call<LocalVideoScanResult>("download_scan_local_videos", { dir: dir ?? null }),
+  downloadBatchConvert: (
+    paths: string[],
+    format: "mp4" | "ts" | "mkv" | "mov",
+    deleteSource = false,
+  ) => call<BatchConvertResult>("download_batch_convert", { paths, format, deleteSource }),
   downloadOpenDir: () => call<void>("download_open_dir"),
 
   /* 官方语言包：仅拉取官方 Release 目录与下载校验，不开放任意第三方 URL / 文件导入 */
@@ -823,4 +830,34 @@ export type DownloadTask = {
   videoId?: number | null;
   episode?: number | null;
   preferHevc?: boolean;
+};
+
+export type LocalVideoFile = {
+  path: string;
+  name: string;
+  ext: string;
+  bytes: number;
+};
+
+export type LocalVideoScanResult = {
+  dir: string;
+  hasFfmpeg: boolean;
+  files: LocalVideoFile[];
+};
+
+export type BatchConvertItemResult = {
+  inputPath: string;
+  outputPath?: string | null;
+  status: "converted" | "skipped" | "failed";
+  bytes: number;
+  error?: string | null;
+};
+
+export type BatchConvertResult = {
+  format: string;
+  total: number;
+  converted: number;
+  skipped: number;
+  failed: number;
+  items: BatchConvertItemResult[];
 };

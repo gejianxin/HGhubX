@@ -591,6 +591,18 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             )
             .await,
         ),
+        "download_scan_local_videos" => to_json(
+            download::download_scan_local_videos(&ctx, opt_arg(&body, "dir", "dir")?).await,
+        ),
+        "download_batch_convert" => to_json(
+            download::download_batch_convert(
+                &ctx,
+                arg(&body, "paths", "paths")?,
+                arg(&body, "format", "format")?,
+                opt_arg(&body, "deleteSource", "delete_source")?,
+            )
+            .await,
+        ),
         "download_open_dir" => to_json(download::download_open_dir(&ctx).await),
         "app_exit" => {
             tokio::spawn(async {

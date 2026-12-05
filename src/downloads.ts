@@ -156,6 +156,20 @@ export async function convertDownload(id: string, format: "mp4" | "ts" | "mkv" |
   return updated;
 }
 
+export async function scanLocalVideos(dir?: string | null) {
+  return api.downloadScanLocalVideos(dir);
+}
+
+export async function batchConvertVideos(
+  paths: string[],
+  format: "mp4" | "ts" | "mkv" | "mov" = "mp4",
+  deleteSource = false,
+) {
+  const result = await api.downloadBatchConvert(paths, format, deleteSource);
+  syncDownloads();
+  return result;
+}
+
 export function findTaskByUrl(tasks: DownloadTask[], url: string): DownloadTask | undefined {
   if (!url) return undefined;
   return (

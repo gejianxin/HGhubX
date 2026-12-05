@@ -1097,6 +1097,237 @@ pub async fn download_open_dir(app: &AppContext) -> Result<(), String> {
     open::that_detached(&dir).map_err(|e| format!("打开下载目录失败: {e}"))
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVideoFile {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVideoScanResult {
+    pub dir: String,
+    pub has_ffmpeg: bool,
+    pub files: Vec<LocalVideoFile>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchConvertItemResult {
+    pub input_path: String,
+    pub output_path: Option<String>,
+    pub status: String,
+    pub bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchConvertResult {
+    pub format: String,
+    pub total: usize,
+    pub converted: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub items: Vec<BatchConvertItemResult>,
+}
+
+fn scan_local_videos_in_dir(dir_path: &Path) -> Result<LocalVideoScanResult, String> {
+    if !dir_path.is_dir() {
+        return Err(format!("目录不存在或不可访问: {}", dir_path.to_string_lossy()));
+    }
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir_path).map_err(|e| format!("读取目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "ts" | "mp4" | "mkv" | "mov") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push(LocalVideoFile {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            ext,
+            bytes,
+        });
+    }
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(LocalVideoScanResult {
+        dir: dir_path.to_string_lossy().into_owned(),
+        has_ffmpeg: crate::remux::has_ffmpeg(),
+        files,
+    })
+}
+
+fn batch_convert_local_videos(
+    paths: &[String],
+    format: &str,
+    delete_source: bool,
+) -> Result<BatchConvertResult, String> {
+    let fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "mp4" | "ts" | "mkv" | "mov") {
+        return Err(format!("不支持的目标格式: {fmt}"));
+    }
+    if paths.is_empty() {
+        return Err("请至少选择一个本地视频文件".into());
+    }
+
+    let mut items = Vec::with_capacity(paths.len());
+    let mut converted = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    for raw_path in paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let src = PathBuf::from(trimmed);
+        let current_ext = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !src.is_file() {
+            failed += 1;
+            items.push(BatchConvertItemResult {
+                input_path: trimmed.to_string(),
+                output_path: None,
+                status: "failed".into(),
+                bytes: 0,
+                error: Some("源文件不存在或已被删除".into()),
+            });
+            continue;
+        }
+
+        if current_ext == fmt {
+            let bytes = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            skipped += 1;
+            items.push(BatchConvertItemResult {
+                input_path: trimmed.to_string(),
+                output_path: Some(trimmed.to_string()),
+                status: "skipped".into(),
+                bytes,
+                error: None,
+            });
+            continue;
+        }
+
+        match crate::remux::convert_video_file(&src, &fmt) {
+            Ok(out_path) => {
+                let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                if delete_source && out_path != src && out_path.is_file() {
+                    let _ = fs::remove_file(&src);
+                }
+                converted += 1;
+                items.push(BatchConvertItemResult {
+                    input_path: trimmed.to_string(),
+                    output_path: Some(out_path.to_string_lossy().into_owned()),
+                    status: "converted".into(),
+                    bytes,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(BatchConvertItemResult {
+                    input_path: trimmed.to_string(),
+                    output_path: None,
+                    status: "failed".into(),
+                    bytes: 0,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    Ok(BatchConvertResult {
+        format: fmt,
+        total: items.len(),
+        converted,
+        skipped,
+        failed,
+        items,
+    })
+}
+
+pub async fn download_scan_local_videos(
+    app: &AppContext,
+    dir: Option<String>,
+) -> Result<LocalVideoScanResult, String> {
+    let dir_path = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let p = PathBuf::from(custom);
+            if !p.is_absolute() {
+                return Err("请填写绝对路径目录".into());
+            }
+            p
+        }
+        None => resolve_download_dir(app)?,
+    };
+    tokio::task::spawn_blocking(move || scan_local_videos_in_dir(&dir_path))
+        .await
+        .map_err(|e| format!("扫描本地视频任务异常: {e}"))?
+}
+
+pub async fn download_batch_convert(
+    app: &AppContext,
+    paths: Vec<String>,
+    format: String,
+    delete_source: Option<bool>,
+) -> Result<BatchConvertResult, String> {
+    let del = delete_source.unwrap_or(false);
+    let result = tokio::task::spawn_blocking(move || {
+        batch_convert_local_videos(&paths, &format, del)
+    })
+    .await
+    .map_err(|e| format!("批量格式转换任务异常: {e}"))??;
+
+    // 同步更新内存任务列表中对应文件路径
+    let mut updates: Vec<(String, String, u64)> = Vec::new();
+    {
+        let tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        for item in &result.items {
+            if item.status == "converted" {
+                if let Some(out) = &item.output_path {
+                    for entry in tasks.iter() {
+                        if entry.task.status == "done" && entry.task.file_path == item.input_path {
+                            updates.push((entry.task.id.clone(), out.clone(), item.bytes));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (id, out_str, out_bytes) in updates {
+        update_task(app, &id, |t| {
+            t.file_path = out_str.clone();
+            if out_bytes > 0 {
+                t.bytes = out_bytes;
+            }
+        });
+    }
+
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,5 +1455,42 @@ https://other.example.com/seg1.m4s
             pick_stream_url(&fallback, true).as_deref(),
             Some("https://cdn.example.com/legacy.m3u8")
         );
+    }
+
+    #[test]
+    fn scan_and_batch_convert_handles_skip_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("hghubx_batch_scan_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mp4_path = dir.join("clip_b.mp4");
+        let ts_path = dir.join("clip_a.ts");
+        let txt_path = dir.join("note.txt");
+        fs::write(&mp4_path, b"dummy-mp4").unwrap();
+        fs::write(&ts_path, b"not-a-real-ts").unwrap();
+        fs::write(&txt_path, b"ignored").unwrap();
+
+        let scanned = scan_local_videos_in_dir(&dir).unwrap();
+        assert_eq!(scanned.files.len(), 2);
+        assert_eq!(scanned.files[0].name, "clip_a.ts");
+        assert_eq!(scanned.files[1].name, "clip_b.mp4");
+
+        let missing = dir.join("missing.ts");
+        let res = batch_convert_local_videos(
+            &[
+                mp4_path.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+            "mp4",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.total, 2);
+        assert_eq!(res.skipped, 1);
+        assert_eq!(res.failed, 1);
+        assert_eq!(res.converted, 0);
+        assert!(mp4_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

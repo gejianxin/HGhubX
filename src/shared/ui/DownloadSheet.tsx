@@ -1,9 +1,14 @@
 import { useEffect, useState } from "react";
 import { Button, Input } from "./ios/controls";
 import { Sheet } from "./ui";
-import { isMobile } from "../api/api";
+import {
+  isMobile,
+  type BatchConvertResult,
+  type LocalVideoScanResult,
+} from "../api/api";
 import { useStore } from "../model/store";
 import {
+  batchConvertVideos,
   cancelAllDownloads,
   cancelDownload,
   convertDownload,
@@ -11,6 +16,7 @@ import {
   formatBytes,
   openDownloadDir,
   removeDownload,
+  scanLocalVideos,
   setDownloadDir,
   setDownloadFormat,
   startDownload,
@@ -33,20 +39,60 @@ const STATUS_LABEL: Record<string, string> = {
   cancelled: "已取消",
 };
 
+type TargetConvertFormat = "mp4" | "ts" | "mkv" | "mov";
+const CONVERT_FORMATS: TargetConvertFormat[] = ["mp4", "ts", "mkv", "mov"];
+
 export default function DownloadSheet({ open, onClose }: Props) {
   const { toast } = useStore();
   const { tasks, dir, format } = useDownloads();
+  const [tab, setTab] = useState<"queue" | "batch">("queue");
   const [editingDir, setEditingDir] = useState(false);
   const [dirDraft, setDirDraft] = useState("");
   const [savingDir, setSavingDir] = useState(false);
   const [convertingId, setConvertingId] = useState<string | null>(null);
 
+  const [scanDirDraft, setScanDirDraft] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<LocalVideoScanResult | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [targetFormat, setTargetFormat] = useState<TargetConvertFormat>("mp4");
+  const [deleteSource, setDeleteSource] = useState(false);
+  const [batchConverting, setBatchConverting] = useState(false);
+  const [batchResult, setBatchResult] = useState<BatchConvertResult | null>(null);
+
+  const runScan = (customDir?: string | null) => {
+    setScanning(true);
+    void scanLocalVideos(customDir ?? (scanDirDraft.trim() || null))
+      .then((res) => {
+        setScanResult(res);
+        setScanDirDraft(res.dir);
+        const defaultSelected = res.files
+          .filter((f) => f.ext !== targetFormat)
+          .map((f) => f.path);
+        setSelectedPaths(defaultSelected);
+      })
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : "扫描目录失败", "info");
+      })
+      .finally(() => setScanning(false));
+  };
+
   useEffect(() => {
     if (open) {
       syncDownloads();
       setEditingDir(false);
+      setBatchResult(null);
+      if (tab === "batch") {
+        runScan(scanDirDraft.trim() || dir || null);
+      }
     }
   }, [open]);
+
+  useEffect(() => {
+    if (open && tab === "batch" && !scanResult && !scanning) {
+      runScan(scanDirDraft.trim() || dir || null);
+    }
+  }, [tab, open]);
 
   const activeCount = tasks.filter((t) => t.status === "queued" || t.status === "downloading").length;
   const downloadingCount = tasks.filter((t) => t.status === "downloading").length;
@@ -81,6 +127,22 @@ export default function DownloadSheet({ open, onClose }: Props) {
           <div className="flex items-center gap-2 min-w-0">
             <IDownload size={18} className="text-primary shrink-0" />
             <h2 className="text-[15px] font-bold text-on truncate">下载管理</h2>
+            <div className="flex items-center gap-1 ml-1 bg-s2 rounded-full p-0.5">
+              <Button
+                variant={tab === "queue" ? "primary" : "secondary"}
+                onClick={() => setTab("queue")}
+                className="h-6 px-2.5 rounded-full text-[11.5px] pressable"
+              >
+                下载队列
+              </Button>
+              <Button
+                variant={tab === "batch" ? "primary" : "secondary"}
+                onClick={() => setTab("batch")}
+                className="h-6 px-2.5 rounded-full text-[11.5px] pressable"
+              >
+                批量转码
+              </Button>
+            </div>
           </div>
           <div className="flex items-center gap-1.5">
             {activeCount > 0 && (
@@ -111,73 +173,75 @@ export default function DownloadSheet({ open, onClose }: Props) {
           </div>
         </div>
 
-        {(dir || tasks.length > 0) && (
-          <div className="shrink-0 px-4 py-2 text-[11px] text-mut bg-s2/60 border-b border-line space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate flex-1" title={dir}>{dir ? `保存位置：${dir}` : ""}</span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setDirDraft(dir || "");
-                    setEditingDir((v) => !v);
-                  }}
-                  className="h-6 px-2 rounded-full text-[11px] pressable"
-                >
-                  {editingDir ? "取消" : "更改目录"}
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    const next = format === "mp4" ? "ts" : "mp4";
-                    void setDownloadFormat(next)
-                      .then((saved) => toast(`默认格式已设为 ${saved.toUpperCase()}`, "ok"))
-                      .catch((err) => toast(err instanceof Error ? err.message : "切换格式失败", "info"));
-                  }}
-                  className="h-6 px-2 rounded-full text-[11px] pressable"
-                >
-                  {format === "mp4" ? "格式：MP4" : "格式：TS"}
-                </Button>
-                {tasks.length > 0 && (
-                  <span className="tabular-nums">
-                    {downloadingCount > 0 ? `${downloadingCount} 下载中` : ""}
-                    {queuedCount > 0 ? `${downloadingCount > 0 ? " · " : ""}${queuedCount} 排队` : ""}
-                    {doneCount > 0 ? `${downloadingCount > 0 || queuedCount > 0 ? " · " : ""}${doneCount} 完成` : ""}
-                  </span>
+        {tab === "queue" ? (
+          <>
+            {(dir || tasks.length > 0) && (
+              <div className="shrink-0 px-4 py-2 text-[11px] text-mut bg-s2/60 border-b border-line space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate flex-1" title={dir}>{dir ? `保存位置：${dir}` : ""}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setDirDraft(dir || "");
+                        setEditingDir((v) => !v);
+                      }}
+                      className="h-6 px-2 rounded-full text-[11px] pressable"
+                    >
+                      {editingDir ? "取消" : "更改目录"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        const next = format === "mp4" ? "ts" : "mp4";
+                        void setDownloadFormat(next)
+                          .then((saved) => toast(`默认格式已设为 ${saved.toUpperCase()}`, "ok"))
+                          .catch((err) => toast(err instanceof Error ? err.message : "切换格式失败", "info"));
+                      }}
+                      className="h-6 px-2 rounded-full text-[11px] pressable"
+                    >
+                      {format === "mp4" ? "格式：MP4" : "格式：TS"}
+                    </Button>
+                    {tasks.length > 0 && (
+                      <span className="tabular-nums">
+                        {downloadingCount > 0 ? `${downloadingCount} 下载中` : ""}
+                        {queuedCount > 0 ? `${downloadingCount > 0 ? " · " : ""}${queuedCount} 排队` : ""}
+                        {doneCount > 0 ? `${downloadingCount > 0 || queuedCount > 0 ? " · " : ""}${doneCount} 完成` : ""}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {editingDir && (
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      value={dirDraft}
+                      onChange={(e) => setDirDraft(e.target.value)}
+                      placeholder="输入绝对路径，例如 D:\Downloads\HGhubX"
+                      className="flex-1 min-h-8 text-[12px]"
+                      disabled={savingDir}
+                    />
+                    <Button
+                      variant="primary"
+                      disabled={savingDir || !dirDraft.trim()}
+                      onClick={() => onSaveDir(dirDraft.trim())}
+                      className="h-8 px-2.5 rounded-full text-[11.5px] pressable"
+                    >
+                      保存
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={savingDir}
+                      onClick={() => onSaveDir(null)}
+                      className="h-8 px-2.5 rounded-full text-[11.5px] pressable"
+                    >
+                      恢复默认
+                    </Button>
+                  </div>
                 )}
               </div>
-            </div>
-            {editingDir && (
-              <div className="flex items-center gap-1.5">
-                <Input
-                  value={dirDraft}
-                  onChange={(e) => setDirDraft(e.target.value)}
-                  placeholder="输入绝对路径，例如 D:\Downloads\HGhubX"
-                  className="flex-1 min-h-8 text-[12px]"
-                  disabled={savingDir}
-                />
-                <Button
-                  variant="primary"
-                  disabled={savingDir || !dirDraft.trim()}
-                  onClick={() => onSaveDir(dirDraft.trim())}
-                  className="h-8 px-2.5 rounded-full text-[11.5px] pressable"
-                >
-                  保存
-                </Button>
-                <Button
-                  variant="secondary"
-                  disabled={savingDir}
-                  onClick={() => onSaveDir(null)}
-                  className="h-8 px-2.5 rounded-full text-[11.5px] pressable"
-                >
-                  恢复默认
-                </Button>
-              </div>
             )}
-          </div>
-        )}
 
-        <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5">
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5">
           {tasks.length === 0 ? (
             <div className="py-10 text-center text-[13px] text-mut">
               暂无下载任务。在视频播放页点击「下载」即可保存本地。
@@ -312,7 +376,192 @@ export default function DownloadSheet({ open, onClose }: Props) {
               );
             })
           )}
-        </div>
+            </div>
+          </>
+        ) : (
+          <div className="flex-1 flex flex-col min-h-0">
+            <div className="shrink-0 px-4 py-2.5 bg-s2/60 border-b border-line space-y-2">
+              <div className="flex items-center gap-1.5">
+                <Input
+                  value={scanDirDraft}
+                  onChange={(e) => setScanDirDraft(e.target.value)}
+                  placeholder={dir || "输入要扫描的本地视频目录绝对路径"}
+                  className="flex-1 min-h-8 text-[12px]"
+                  disabled={scanning || batchConverting}
+                />
+                <Button
+                  variant="secondary"
+                  disabled={scanning || batchConverting}
+                  onClick={() => runScan()}
+                  className="h-8 px-3 rounded-full text-[12px] pressable shrink-0"
+                >
+                  {scanning ? "扫描中…" : "扫描目录"}
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                <div className="flex items-center gap-1">
+                  <span className="text-mut mr-1">目标格式：</span>
+                  {CONVERT_FORMATS.map((fmt) => {
+                    const unsupported = !scanResult?.hasFfmpeg && fmt !== "mp4";
+                    return (
+                      <Button
+                        key={fmt}
+                        variant={targetFormat === fmt ? "primary" : "secondary"}
+                        disabled={batchConverting || unsupported}
+                        onClick={() => {
+                          setTargetFormat(fmt);
+                          if (scanResult) {
+                            setSelectedPaths(
+                              scanResult.files.filter((f) => f.ext !== fmt).map((f) => f.path),
+                            );
+                          }
+                        }}
+                        className="h-6 px-2.5 rounded-full text-[11px] uppercase pressable"
+                      >
+                        {fmt}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <label className="flex items-center gap-1.5 text-mut cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deleteSource}
+                    disabled={batchConverting}
+                    onChange={(e) => setDeleteSource(e.target.checked)}
+                    className="rounded border-line"
+                  />
+                  <span>转换后删除原文件</span>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[11px] text-mut">
+                <span>
+                  {scanResult?.hasFfmpeg
+                    ? "已检测到 ffmpeg，支持 MP4 / TS / MKV / MOV 无损封装互转"
+                    : "内置纯 Rust 转换器支持将 TS 无损封装为 MP4；安装 ffmpeg 后可互转更多格式"}
+                </span>
+                {scanResult && scanResult.files.length > 0 && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Button
+                      variant="secondary"
+                      disabled={batchConverting}
+                      onClick={() =>
+                        setSelectedPaths(
+                          scanResult.files.filter((f) => f.ext !== targetFormat).map((f) => f.path),
+                        )
+                      }
+                      className="h-6 px-2 rounded-full text-[11px] pressable"
+                    >
+                      全选可转换
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={batchConverting || selectedPaths.length === 0}
+                      onClick={() => setSelectedPaths([])}
+                      className="h-6 px-2 rounded-full text-[11px] pressable"
+                    >
+                      全不选
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+              {batchResult && (
+                <div className="rounded-[12px] bg-s2 p-3 border border-line/70 text-[12px] space-y-1">
+                  <div className="font-semibold text-on">
+                    批量转换完成：成功 {batchResult.converted} 个 · 跳过 {batchResult.skipped} 个 · 失败 {batchResult.failed} 个
+                  </div>
+                  {batchResult.items
+                    .filter((item) => item.status === "failed" && item.error)
+                    .slice(0, 3)
+                    .map((item) => (
+                      <div key={item.inputPath} className="text-danger text-[11px] break-all">
+                        {item.inputPath}：{item.error}
+                      </div>
+                    ))}
+                </div>
+              )}
+
+              {!scanResult || scanResult.files.length === 0 ? (
+                <div className="py-10 text-center text-[13px] text-mut">
+                  {scanning ? "正在扫描目录…" : "当前目录下未找到 .ts / .mp4 / .mkv / .mov 视频文件"}
+                </div>
+              ) : (
+                scanResult.files.map((file) => {
+                  const checked = selectedPaths.includes(file.path);
+                  const sameExt = file.ext === targetFormat;
+                  return (
+                    <label
+                      key={file.path}
+                      className={`flex items-center gap-3 rounded-[12px] bg-s2 px-3 py-2.5 border border-line/70 cursor-pointer ${
+                        sameExt ? "opacity-60" : ""
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={batchConverting}
+                        onChange={(e) => {
+                          setSelectedPaths((prev) =>
+                            e.target.checked
+                              ? [...prev, file.path]
+                              : prev.filter((p) => p !== file.path),
+                          );
+                        }}
+                        className="shrink-0 rounded border-line"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium text-on truncate" title={file.path}>
+                          {file.name}
+                        </div>
+                        <div className="text-[11px] text-mut mt-0.5 flex items-center gap-2">
+                          <span className="uppercase font-semibold">{file.ext}</span>
+                          <span className="tabular-nums">{formatBytes(file.bytes)}</span>
+                          {sameExt && <span>已是 {targetFormat.toUpperCase()}（将跳过）</span>}
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="shrink-0 px-4 py-3 border-t border-line bg-s1 flex items-center justify-between gap-2">
+              <span className="text-[12px] text-mut tabular-nums">
+                已选 {selectedPaths.length} 个文件
+              </span>
+              <Button
+                variant="primary"
+                disabled={batchConverting || selectedPaths.length === 0}
+                onClick={() => {
+                  setBatchConverting(true);
+                  setBatchResult(null);
+                  void batchConvertVideos(selectedPaths, targetFormat, deleteSource)
+                    .then((res) => {
+                      setBatchResult(res);
+                      if (res.failed === 0) {
+                        toast(`批量转换完成：成功 ${res.converted} 个`, "ok");
+                      } else {
+                        toast(`转换完成：成功 ${res.converted}，失败 ${res.failed}`, "info");
+                      }
+                      runScan(scanDirDraft.trim() || dir || null);
+                    })
+                    .catch((err) => {
+                      toast(err instanceof Error ? err.message : "批量转换失败", "info");
+                    })
+                    .finally(() => setBatchConverting(false));
+                }}
+                className="h-8 px-4 rounded-full text-[12.5px] font-medium pressable"
+              >
+                {batchConverting ? "正在批量转换…" : `开始批量转换 (${selectedPaths.length})`}
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     </Sheet>
   );
