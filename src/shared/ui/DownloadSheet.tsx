@@ -15,6 +15,7 @@ import {
   downloadProgressPct,
   formatBytes,
   openDownloadDir,
+  pickDownloadDir,
   removeDownload,
   scanLocalVideos,
   setDownloadDir,
@@ -49,6 +50,7 @@ export default function DownloadSheet({ open, onClose }: Props) {
   const [editingDir, setEditingDir] = useState(false);
   const [dirDraft, setDirDraft] = useState("");
   const [savingDir, setSavingDir] = useState(false);
+  const [pickingDir, setPickingDir] = useState(false);
   const [convertingId, setConvertingId] = useState<string | null>(null);
 
   const [scanDirDraft, setScanDirDraft] = useState("");
@@ -120,6 +122,36 @@ export default function DownloadSheet({ open, onClose }: Props) {
       .finally(() => setSavingDir(false));
   };
 
+  const onPickQueueDir = () => {
+    if (pickingDir || savingDir) return;
+    setPickingDir(true);
+    void pickDownloadDir(dirDraft.trim() || dir || null)
+      .then((picked) => {
+        if (!picked) return;
+        setDirDraft(picked);
+        onSaveDir(picked);
+      })
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : "选择目录失败", "info");
+      })
+      .finally(() => setPickingDir(false));
+  };
+
+  const onPickBatchDir = () => {
+    if (pickingDir || scanning || batchConverting) return;
+    setPickingDir(true);
+    void pickDownloadDir(scanDirDraft.trim() || dir || null)
+      .then((picked) => {
+        if (!picked) return;
+        setScanDirDraft(picked);
+        runScan(picked);
+      })
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : "选择目录失败", "info");
+      })
+      .finally(() => setPickingDir(false));
+  };
+
   return (
     <Sheet open={open} onClose={onClose} label="下载管理">
       <div className="flex flex-col max-h-[76vh]">
@@ -180,6 +212,14 @@ export default function DownloadSheet({ open, onClose }: Props) {
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate flex-1" title={dir}>{dir ? `保存位置：${dir}` : ""}</span>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      variant="secondary"
+                      disabled={pickingDir || savingDir}
+                      onClick={onPickQueueDir}
+                      className="h-6 px-2 rounded-full text-[11px] pressable"
+                    >
+                      {pickingDir ? "选择中…" : "选择文件夹"}
+                    </Button>
                     <Button
                       variant="secondary"
                       onClick={() => {
@@ -385,10 +425,18 @@ export default function DownloadSheet({ open, onClose }: Props) {
                 <Input
                   value={scanDirDraft}
                   onChange={(e) => setScanDirDraft(e.target.value)}
-                  placeholder={dir || "输入要扫描的本地视频目录绝对路径"}
+                  placeholder={dir || "输入或选择要扫描的本地视频目录"}
                   className="flex-1 min-h-8 text-[12px]"
                   disabled={scanning || batchConverting}
                 />
+                <Button
+                  variant="secondary"
+                  disabled={pickingDir || scanning || batchConverting}
+                  onClick={onPickBatchDir}
+                  className="h-8 px-3 rounded-full text-[12px] pressable shrink-0"
+                >
+                  {pickingDir ? "选择中…" : "选择文件夹"}
+                </Button>
                 <Button
                   variant="secondary"
                   disabled={scanning || batchConverting}

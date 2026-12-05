@@ -136,6 +136,10 @@ export async function openDownloadDir() {
   await api.downloadOpenDir();
 }
 
+export async function pickDownloadDir(initialDir?: string | null) {
+  return api.downloadPickDir(initialDir);
+}
+
 export async function setDownloadDir(dir: string | null) {
   const next = await api.downloadSetDir(dir);
   state = { ...state, dir: next };

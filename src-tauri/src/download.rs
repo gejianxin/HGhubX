@@ -1097,6 +1097,137 @@ pub async fn download_open_dir(app: &AppContext) -> Result<(), String> {
     open::that_detached(&dir).map_err(|e| format!("打开下载目录失败: {e}"))
 }
 
+#[cfg(target_os = "windows")]
+fn pick_directory_native(initial: Option<&str>) -> Result<Option<String>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _guard = ComGuard(hr.is_ok());
+
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            .map_err(|e| format!("初始化目录选择对话框失败: {e}"))?;
+        let opts = dialog
+            .GetOptions()
+            .map_err(|e| format!("读取对话框选项失败: {e}"))?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
+            .map_err(|e| format!("设置目录选择选项失败: {e}"))?;
+
+        if let Some(init) = initial.map(str::trim).filter(|s| !s.is_empty()) {
+            if Path::new(init).is_dir() {
+                let wide: Vec<u16> = init.encode_utf16().chain(std::iter::once(0)).collect();
+                if let Ok(folder_item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&folder_item);
+                }
+            }
+        }
+
+        match dialog.Show(None) {
+            Ok(()) => {
+                let item = dialog
+                    .GetResult()
+                    .map_err(|e| format!("获取所选目录失败: {e}"))?;
+                let pwstr = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .map_err(|e| format!("读取目录路径失败: {e}"))?;
+                let path = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if path.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(path))
+                }
+            }
+            Err(e) => {
+                if e.code().0 as u32 == 0x800704C7 {
+                    Ok(None)
+                } else {
+                    Err(format!("打开目录选择对话框失败: {e}"))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_directory_native(initial: Option<&str>) -> Result<Option<String>, String> {
+    let init = initial
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir());
+
+    let mut zenity = std::process::Command::new("zenity");
+    zenity.args(["--file-selection", "--directory", "--title=选择文件夹"]);
+    if let Some(dir) = init {
+        zenity.arg(format!("--filename={}/", dir.trim_end_matches('/')));
+    }
+    if let Ok(out) = zenity.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if s.is_empty() { None } else { Some(s) });
+        }
+        return Ok(None);
+    }
+
+    let mut kdialog = std::process::Command::new("kdialog");
+    kdialog.arg("--getexistingdirectory");
+    if let Some(dir) = init {
+        kdialog.arg(dir);
+    }
+    if let Ok(out) = kdialog.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if s.is_empty() { None } else { Some(s) });
+        }
+        return Ok(None);
+    }
+
+    Err("未检测到系统目录选择器（zenity / kdialog），请手动输入路径".into())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn pick_directory_native(_initial: Option<&str>) -> Result<Option<String>, String> {
+    Err("当前平台暂不支持系统目录选择对话框，请手动输入路径".into())
+}
+
+pub async fn download_pick_dir(
+    app: &AppContext,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let fallback_dir = resolve_download_dir(app).ok();
+    let initial = initial_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_dir.map(|p| p.to_string_lossy().into_owned()));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let res = pick_directory_native(initial.as_deref());
+        let _ = tx.send(res);
+    });
+    rx.await
+        .map_err(|_| "目录选择对话框线程异常退出".to_string())?
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalVideoFile {

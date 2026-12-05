@@ -604,6 +604,9 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await,
         ),
         "download_open_dir" => to_json(download::download_open_dir(&ctx).await),
+        "download_pick_dir" => to_json(
+            download::download_pick_dir(&ctx, opt_arg(&body, "initialDir", "initial_dir")?).await,
+        ),
         "app_exit" => {
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;

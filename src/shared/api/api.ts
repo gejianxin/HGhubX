@@ -345,6 +345,8 @@ export const api = {
     deleteSource = false,
   ) => call<BatchConvertResult>("download_batch_convert", { paths, format, deleteSource }),
   downloadOpenDir: () => call<void>("download_open_dir"),
+  downloadPickDir: (initialDir?: string | null) =>
+    call<string | null>("download_pick_dir", { initialDir: initialDir ?? null }),
 
   /* 官方语言包：仅拉取官方 Release 目录与下载校验，不开放任意第三方 URL / 文件导入 */
   i18nFetchRegistry: (forceRefresh = false) =>
