@@ -331,6 +331,11 @@ export const api = {
   downloadList: () => call<DownloadTask[]>("download_list"),
   downloadRemove: (id: string) => call<boolean>("download_remove", { id }),
   downloadDir: () => call<string>("download_dir"),
+  downloadSetDir: (dir: string | null) => call<string>("download_set_dir", { dir }),
+  downloadFormat: () => call<"ts" | "mp4">("download_format"),
+  downloadSetFormat: (format: "ts" | "mp4") => call<"ts" | "mp4">("download_set_format", { format }),
+  downloadConvert: (id: string, format: "mp4" | "ts" | "mkv" | "mov") =>
+    call<DownloadTask>("download_convert", { id, format }),
   downloadOpenDir: () => call<void>("download_open_dir"),
 };
 

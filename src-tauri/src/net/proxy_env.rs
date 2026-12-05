@@ -22,7 +22,55 @@ pub(super) fn system_explicit_proxy() -> Option<String> {
     if env_proxy_set() {
         return None;
     }
-    gnome_proxy()
+    windows_socks_proxy().or_else(gnome_proxy)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_socks_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").ok()?;
+    if enabled != 1 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 当系统代理仅配置了 `socks=...`（无 `http=`/`https=`）或直接写了 `socks5://...` 时，显式按 socks5h 走。
+    if trimmed.starts_with("socks5://") || trimmed.starts_with("socks5h://") {
+        return Some(trimmed.to_string());
+    }
+    let mut has_http = false;
+    let mut socks_val: Option<String> = None;
+    for part in trimmed.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            if matches!(k.as_str(), "http" | "https") && !v.is_empty() {
+                has_http = true;
+            } else if k == "socks" && !v.is_empty() {
+                socks_val = Some(v.to_string());
+            }
+        }
+    }
+    if !has_http {
+        if let Some(v) = socks_val {
+            let host_port = v.strip_prefix("socks5://").or_else(|| v.strip_prefix("socks5h://")).unwrap_or(&v);
+            return Some(format!("socks5h://{host_port}"));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_socks_proxy() -> Option<String> {
+    None
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]

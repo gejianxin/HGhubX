@@ -43,10 +43,22 @@ pub(crate) fn build_client(host: &str, addrs: &[SocketAddr], route: &ProxyRoute)
     if route.mode == crate::proxy::Mode::Off {
         builder = builder.no_proxy();
     } else if let Some(proxy) = &route.explicit {
-        let proxy = reqwest::Proxy::all(proxy).map_err(|_| "代理配置无效（已隐藏原始值）")?;
+        let proxy_url = socks_remote_dns(proxy);
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|_| "代理配置无效（已隐藏原始值）")?;
         builder = builder.no_proxy().proxy(proxy);
     }
     builder.build().map_err(|_| "无法创建 HTTP 客户端".to_string())
+}
+
+/// 将 `socks5://` / `socks4://` 升级为 `socks5h://` / `socks4a://`，让域名解析在代理端完成，避免本地 DNS 污染或不通导致 SOCKS5 失败。
+fn socks_remote_dns(proxy: &str) -> String {
+    if let Some(rest) = proxy.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if let Some(rest) = proxy.strip_prefix("socks4://") {
+        format!("socks4a://{rest}")
+    } else {
+        proxy.to_string()
+    }
 }
 
 /// One immutable selection is used for DNS, cache identity and client creation.

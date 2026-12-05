@@ -5,9 +5,10 @@ import { api, type DownloadTask } from "./shared/api/api";
 type Snapshot = {
   tasks: DownloadTask[];
   dir: string;
+  format: "ts" | "mp4";
 };
 
-let state: Snapshot = { tasks: [], dir: "" };
+let state: Snapshot = { tasks: [], dir: "", format: "ts" };
 const listeners = new Set<() => void>();
 let initialized = false;
 
@@ -43,6 +44,13 @@ export function syncDownloads() {
     .downloadDir()
     .then((dir) => {
       state = { ...state, dir };
+      emit();
+    })
+    .catch(() => {});
+  void api
+    .downloadFormat()
+    .then((format) => {
+      state = { ...state, format: format === "mp4" ? "mp4" : "ts" };
       emit();
     })
     .catch(() => {});
@@ -126,6 +134,26 @@ export async function removeDownload(id: string) {
 
 export async function openDownloadDir() {
   await api.downloadOpenDir();
+}
+
+export async function setDownloadDir(dir: string | null) {
+  const next = await api.downloadSetDir(dir);
+  state = { ...state, dir: next };
+  emit();
+  return next;
+}
+
+export async function setDownloadFormat(format: "ts" | "mp4") {
+  const next = await api.downloadSetFormat(format);
+  state = { ...state, format };
+  emit();
+  return next;
+}
+
+export async function convertDownload(id: string, format: "mp4" | "ts" | "mkv" | "mov" = "mp4") {
+  const updated = await api.downloadConvert(id, format);
+  upsertTask(updated);
+  return updated;
 }
 
 export function findTaskByUrl(tasks: DownloadTask[], url: string): DownloadTask | undefined {

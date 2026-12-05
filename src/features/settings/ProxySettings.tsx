@@ -134,7 +134,7 @@ export default function ProxySettings() {
         <div className="relative">
           <Input id="proxy-address" aria-label={tr("代理地址")} type={visible ? "text" : "password"} value={url}
             disabled={disabled} autoComplete="off" autoCapitalize="none" spellCheck={false}
-            placeholder="http://127.0.0.1:7890" aria-invalid={!!error} aria-describedby={`proxy-address-hint${error ? " proxy-form-error" : ""}`}
+            placeholder="http://127.0.0.1:7897 或 socks5://127.0.0.1:1080" aria-invalid={!!error} aria-describedby={`proxy-address-hint${error ? " proxy-form-error" : ""}`}
             className="w-full min-h-12 min-w-0 text-[14px]" style={{ paddingRight: 56 }}
             onChange={event => { setUrl(event.target.value); change(); }} />
           <Button className="ios-icon-button absolute right-1 top-1/2 -translate-y-1/2 text-mut"
@@ -142,7 +142,7 @@ export default function ProxySettings() {
             {visible ? <IEyeOff size={20} /> : <IEye size={20} />}
           </Button>
         </div>
-        <p id="proxy-address-hint" className="mt-2 text-[12px] text-mut leading-relaxed">{tr("支持 HTTP、HTTPS、SOCKS。手机上的 127.0.0.1 指手机自身；使用电脑代理时填写电脑的局域网地址。")}</p>
+        <p id="proxy-address-hint" className="mt-2 text-[12px] text-mut leading-relaxed">{tr("支持 HTTP、HTTPS、SOCKS5（如 socks5://127.0.0.1:1080，自动远程 DNS 解析）。手机上的 127.0.0.1 指手机自身；使用电脑代理时填写电脑的局域网地址。")}</p>
       </div>}
       {mode !== "custom" && <p className="text-[13px] text-mut leading-relaxed">{mode === "system" ? tr("沿用系统代理与环境变量；保存过的自定义地址仍会保留。") : tr("直接连接当前线路，忽略系统代理与环境变量；保存过的自定义地址仍会保留。")}</p>}
       {error && <p id="proxy-form-error" role="alert" className="text-[13px] text-danger break-words">{error}</p>}

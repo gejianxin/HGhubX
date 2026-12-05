@@ -1,15 +1,18 @@
-import { useEffect } from "react";
-import { Button } from "./ios/controls";
+import { useEffect, useState } from "react";
+import { Button, Input } from "./ios/controls";
 import { Sheet } from "./ui";
 import { isMobile } from "../api/api";
 import { useStore } from "../model/store";
 import {
   cancelAllDownloads,
   cancelDownload,
+  convertDownload,
   downloadProgressPct,
   formatBytes,
   openDownloadDir,
   removeDownload,
+  setDownloadDir,
+  setDownloadFormat,
   startDownload,
   startSeriesDownload,
   syncDownloads,
@@ -32,10 +35,17 @@ const STATUS_LABEL: Record<string, string> = {
 
 export default function DownloadSheet({ open, onClose }: Props) {
   const { toast } = useStore();
-  const { tasks, dir } = useDownloads();
+  const { tasks, dir, format } = useDownloads();
+  const [editingDir, setEditingDir] = useState(false);
+  const [dirDraft, setDirDraft] = useState("");
+  const [savingDir, setSavingDir] = useState(false);
+  const [convertingId, setConvertingId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) syncDownloads();
+    if (open) {
+      syncDownloads();
+      setEditingDir(false);
+    }
   }, [open]);
 
   const activeCount = tasks.filter((t) => t.status === "queued" || t.status === "downloading").length;
@@ -47,6 +57,21 @@ export default function DownloadSheet({ open, onClose }: Props) {
     void openDownloadDir().catch((err) => {
       toast(err instanceof Error ? err.message : "打开目录失败", "info");
     });
+  };
+
+  const onSaveDir = (nextDir: string | null) => {
+    if (savingDir) return;
+    setSavingDir(true);
+    void setDownloadDir(nextDir)
+      .then((saved) => {
+        setEditingDir(false);
+        setDirDraft(saved);
+        toast(`下载目录已更新为：${saved}`, "ok");
+      })
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : "修改下载目录失败", "info");
+      })
+      .finally(() => setSavingDir(false));
   };
 
   return (
@@ -87,14 +112,67 @@ export default function DownloadSheet({ open, onClose }: Props) {
         </div>
 
         {(dir || tasks.length > 0) && (
-          <div className="shrink-0 px-4 py-2 text-[11px] text-mut bg-s2/60 border-b border-line flex items-center justify-between gap-2">
-            <span className="truncate" title={dir}>{dir ? `保存位置：${dir}` : ""}</span>
-            {tasks.length > 0 && (
-              <span className="shrink-0 tabular-nums">
-                {downloadingCount > 0 ? `${downloadingCount} 下载中` : ""}
-                {queuedCount > 0 ? `${downloadingCount > 0 ? " · " : ""}${queuedCount} 排队` : ""}
-                {doneCount > 0 ? `${downloadingCount > 0 || queuedCount > 0 ? " · " : ""}${doneCount} 完成` : ""}
-              </span>
+          <div className="shrink-0 px-4 py-2 text-[11px] text-mut bg-s2/60 border-b border-line space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate flex-1" title={dir}>{dir ? `保存位置：${dir}` : ""}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setDirDraft(dir || "");
+                    setEditingDir((v) => !v);
+                  }}
+                  className="h-6 px-2 rounded-full text-[11px] pressable"
+                >
+                  {editingDir ? "取消" : "更改目录"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    const next = format === "mp4" ? "ts" : "mp4";
+                    void setDownloadFormat(next)
+                      .then((saved) => toast(`默认格式已设为 ${saved.toUpperCase()}`, "ok"))
+                      .catch((err) => toast(err instanceof Error ? err.message : "切换格式失败", "info"));
+                  }}
+                  className="h-6 px-2 rounded-full text-[11px] pressable"
+                >
+                  {format === "mp4" ? "格式：MP4" : "格式：TS"}
+                </Button>
+                {tasks.length > 0 && (
+                  <span className="tabular-nums">
+                    {downloadingCount > 0 ? `${downloadingCount} 下载中` : ""}
+                    {queuedCount > 0 ? `${downloadingCount > 0 ? " · " : ""}${queuedCount} 排队` : ""}
+                    {doneCount > 0 ? `${downloadingCount > 0 || queuedCount > 0 ? " · " : ""}${doneCount} 完成` : ""}
+                  </span>
+                )}
+              </div>
+            </div>
+            {editingDir && (
+              <div className="flex items-center gap-1.5">
+                <Input
+                  value={dirDraft}
+                  onChange={(e) => setDirDraft(e.target.value)}
+                  placeholder="输入绝对路径，例如 D:\Downloads\HGhubX"
+                  className="flex-1 min-h-8 text-[12px]"
+                  disabled={savingDir}
+                />
+                <Button
+                  variant="primary"
+                  disabled={savingDir || !dirDraft.trim()}
+                  onClick={() => onSaveDir(dirDraft.trim())}
+                  className="h-8 px-2.5 rounded-full text-[11.5px] pressable"
+                >
+                  保存
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={savingDir}
+                  onClick={() => onSaveDir(null)}
+                  className="h-8 px-2.5 rounded-full text-[11.5px] pressable"
+                >
+                  恢复默认
+                </Button>
+              </div>
             )}
           </div>
         )}
@@ -198,6 +276,26 @@ export default function DownloadSheet({ open, onClose }: Props) {
                             className="h-7 px-2.5 rounded-full text-[12px] pressable"
                           >
                             重试
+                          </Button>
+                        )}
+                        {task.status === "done" && task.filePath && !task.filePath.toLowerCase().endsWith(".mp4") && (
+                          <Button
+                            variant="secondary"
+                            disabled={convertingId === task.id}
+                            onClick={() => {
+                              setConvertingId(task.id);
+                              void convertDownload(task.id, "mp4")
+                                .then((next) => {
+                                  toast(`已转换为 MP4：${next.filePath}`, "ok");
+                                })
+                                .catch((err) => {
+                                  toast(err instanceof Error ? err.message : "转换 MP4 失败", "info");
+                                })
+                                .finally(() => setConvertingId(null));
+                            }}
+                            className="h-7 px-2.5 rounded-full text-[12px] pressable"
+                          >
+                            {convertingId === task.id ? "转换中…" : "转 MP4"}
                           </Button>
                         )}
                         <Button

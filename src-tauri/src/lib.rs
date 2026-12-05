@@ -16,6 +16,7 @@ mod net_diag;
 mod network_policy;
 mod playback_log;
 mod proxy;
+mod remux;
 mod session;
 mod source;
 mod updater;
@@ -540,6 +541,17 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
         "download_list" => to_json(download::download_list().await),
         "download_remove" => to_json(download::download_remove(arg(&body, "id", "id")?).await),
         "download_dir" => to_json(download::download_dir(&ctx).await),
+        "download_set_dir" => to_json(download::download_set_dir(&ctx, opt_arg(&body, "dir", "dir")?).await),
+        "download_format" => to_json(download::download_get_format().await),
+        "download_set_format" => to_json(download::download_set_format(arg(&body, "format", "format")?).await),
+        "download_convert" => to_json(
+            download::download_convert(
+                &ctx,
+                arg(&body, "id", "id")?,
+                arg(&body, "format", "format")?,
+            )
+            .await,
+        ),
         "download_open_dir" => to_json(download::download_open_dir(&ctx).await),
         "app_exit" => {
             tokio::spawn(async {
@@ -733,6 +745,7 @@ async fn prepare_server(requested_port: Option<u16>) -> (tokio::net::TcpListener
     net::bind_base(&data_dir);
     cache::bind(&data_dir);
     playback_log::bind(&data_dir);
+    download::bind(&data_dir);
     source::bind(&data_dir);
 
     let api = Arc::new(Api::new());

@@ -7,7 +7,7 @@ use crate::net::fetch_bytes;
 use aes::cipher::{BlockDecrypt, KeyInit};
 use aes::Aes128;
 use once_cell::sync::Lazy;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -21,6 +21,81 @@ const MAX_CONCURRENT_TASKS: usize = 2;
 const MAX_CONCURRENT_SEGMENTS: usize = 3;
 const SEGMENT_MAX_RETRIES: usize = 3;
 const MAX_TASKS_HISTORY: usize = 200;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DownloadConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dir: Option<String>,
+    #[serde(default = "default_format")]
+    format: String,
+}
+
+fn default_format() -> String {
+    "ts".to_string()
+}
+
+struct DownloadConfigState {
+    path: Option<PathBuf>,
+    config: DownloadConfig,
+}
+
+static CONFIG: Lazy<Mutex<DownloadConfigState>> = Lazy::new(|| {
+    Mutex::new(DownloadConfigState {
+        path: None,
+        config: DownloadConfig {
+            dir: None,
+            format: default_format(),
+        },
+    })
+});
+
+pub fn bind(data_dir: &Path) {
+    let path = data_dir.join("download_config.json");
+    let loaded = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DownloadConfig>(&s).ok())
+        .map(|mut c| {
+            if c.format != "mp4" {
+                c.format = default_format();
+            }
+            c
+        })
+        .unwrap_or_else(|| DownloadConfig {
+            dir: None,
+            format: default_format(),
+        });
+    if let Ok(mut guard) = CONFIG.lock() {
+        guard.path = Some(path);
+        guard.config = loaded;
+    }
+}
+
+fn save_config_locked(state: &DownloadConfigState) -> Result<(), String> {
+    let Some(path) = state.path.as_ref() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(&state.config)
+        .map_err(|e| format!("序列化下载配置失败: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("写入下载配置失败: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存下载配置失败: {e}"));
+    }
+    Ok(())
+}
+
+fn current_format() -> String {
+    CONFIG
+        .lock()
+        .ok()
+        .map(|g| g.config.format.clone())
+        .filter(|f| f == "mp4")
+        .unwrap_or_else(default_format)
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -67,7 +142,13 @@ fn next_task_id() -> String {
 }
 
 fn resolve_download_dir(ctx: &AppContext) -> Result<PathBuf, String> {
-    let base = ctx.download_dir.clone();
+    let custom = CONFIG
+        .lock()
+        .ok()
+        .and_then(|g| g.config.dir.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base = custom.map(PathBuf::from).unwrap_or_else(|| ctx.download_dir.clone());
     fs::create_dir_all(&base).map_err(|e| format!("创建下载目录失败: {e}"))?;
     Ok(base)
 }
@@ -659,6 +740,22 @@ async fn run_download_inner(
         format!("保存文件失败: {e}")
     })?;
 
+    if ext == "ts" && current_format() == "mp4" {
+        let src_path = target.clone();
+        if let Ok(Ok(mp4_path)) =
+            tokio::task::spawn_blocking(move || crate::remux::convert_video_file(&src_path, "mp4"))
+                .await
+        {
+            let _ = fs::remove_file(&target);
+            let final_bytes = fs::metadata(&mp4_path).map(|m| m.len()).unwrap_or(written_bytes);
+            return Ok((
+                mp4_path.to_string_lossy().into_owned(),
+                final_bytes,
+                total,
+            ));
+        }
+    }
+
     Ok((target.to_string_lossy().into_owned(), written_bytes, total))
 }
 
@@ -910,6 +1007,89 @@ pub async fn download_remove(id: String) -> Result<bool, String> {
 pub async fn download_dir(app: &AppContext) -> Result<String, String> {
     let dir = resolve_download_dir(app)?;
     Ok(dir.to_string_lossy().into_owned())
+}
+
+pub async fn download_set_dir(app: &AppContext, dir: Option<String>) -> Result<String, String> {
+    let trimmed = dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let target = match &trimmed {
+        Some(custom) => {
+            let path = PathBuf::from(custom);
+            if !path.is_absolute() {
+                return Err("请填写完整的绝对路径（例如 D:\\Downloads\\HGhubX）".into());
+            }
+            fs::create_dir_all(&path).map_err(|e| format!("无法创建或访问该目录: {e}"))?;
+            path
+        }
+        None => {
+            let def = app.download_dir.clone();
+            fs::create_dir_all(&def).map_err(|e| format!("创建默认下载目录失败: {e}"))?;
+            def
+        }
+    };
+    {
+        let mut guard = CONFIG.lock().map_err(|_| "下载配置锁失败".to_string())?;
+        guard.config.dir = trimmed;
+        save_config_locked(&guard)?;
+    }
+    Ok(target.to_string_lossy().into_owned())
+}
+
+pub async fn download_get_format() -> Result<String, String> {
+    Ok(current_format())
+}
+
+pub async fn download_set_format(format: String) -> Result<String, String> {
+    let fmt = format.trim().to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "ts" | "mp4") {
+        return Err("默认下载格式只支持 ts 或 mp4".into());
+    }
+    let mut guard = CONFIG.lock().map_err(|_| "下载配置锁失败".to_string())?;
+    guard.config.format = fmt.clone();
+    save_config_locked(&guard)?;
+    Ok(fmt)
+}
+
+pub async fn download_convert(
+    app: &AppContext,
+    id: String,
+    format: String,
+) -> Result<DownloadTask, String> {
+    let src_path = {
+        let tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = tasks
+            .iter()
+            .find(|e| e.task.id == id)
+            .ok_or_else(|| "下载任务不存在".to_string())?;
+        if entry.task.status != "done" {
+            return Err("仅支持转换已完成的下载任务".into());
+        }
+        if entry.task.file_path.trim().is_empty() {
+            return Err("该任务没有可转换的本地文件".into());
+        }
+        PathBuf::from(&entry.task.file_path)
+    };
+
+    let fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    let out_path = tokio::task::spawn_blocking(move || crate::remux::convert_video_file(&src_path, &fmt))
+        .await
+        .map_err(|e| format!("格式转换任务异常: {e}"))??;
+    let out_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let out_str = out_path.to_string_lossy().into_owned();
+
+    update_task(&app, &id, |t| {
+        t.file_path = out_str.clone();
+        if out_bytes > 0 {
+            t.bytes = out_bytes;
+        }
+    });
+    let updated = TASKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|e| e.task.id == id)
+        .map(|e| e.task.clone())
+        .ok_or_else(|| "更新任务状态失败".to_string())?;
+    Ok(updated)
 }
 
 pub async fn download_open_dir(app: &AppContext) -> Result<(), String> {
