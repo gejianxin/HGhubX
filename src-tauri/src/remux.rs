@@ -8,8 +8,20 @@ use std::process::Command;
 const TS_PACKET_SIZE: usize = 188;
 const TS_SYNC_BYTE: u8 = 0x47;
 
+fn silent_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn has_ffmpeg() -> bool {
-    Command::new("ffmpeg")
+    silent_command("ffmpeg")
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -53,18 +65,18 @@ pub fn convert_video_file(input: &Path, target_ext: &str) -> Result<PathBuf, Str
     }
 
     let output = unique_converted_path(input, &ext);
-    if has_ffmpeg() {
-        if let Ok(()) = convert_with_ffmpeg(input, &output, &current_ext, &ext) {
+    if ext == "mp4" && is_mpeg_ts(input) {
+        if remux_ts_to_mp4(input, &output).is_ok() {
             return Ok(output);
         }
         let _ = fs::remove_file(&output);
     }
 
-    if ext == "mp4" && is_mpeg_ts(input) {
-        remux_ts_to_mp4(input, &output).inspect_err(|_| {
-            let _ = fs::remove_file(&output);
-        })?;
-        return Ok(output);
+    if has_ffmpeg() {
+        if let Ok(()) = convert_with_ffmpeg(input, &output, &current_ext, &ext) {
+            return Ok(output);
+        }
+        let _ = fs::remove_file(&output);
     }
 
     Err("当前环境未检测到 ffmpeg；内置纯 Rust 转换器支持将 TS 转换为 MP4，其他格式请安装 ffmpeg 后重试".into())
@@ -76,7 +88,7 @@ fn convert_with_ffmpeg(
     src_ext: &str,
     dst_ext: &str,
 ) -> Result<(), String> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = silent_command("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(input)
         .args(["-c", "copy"]);
