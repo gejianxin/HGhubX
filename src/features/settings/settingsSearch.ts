@@ -120,6 +120,7 @@ const BASE_KEYWORDS: Record<SettingGroup, KeywordSpec> = {
       N_("settings.clearCache"),
       N_("settings.unlimited"),
     ],
+    raw: ["下载", "下载管理", "默认下载格式", "默认下载目录", "批量转码", "MP4", "TS"],
   },
   diagnostics: {
     localized: [

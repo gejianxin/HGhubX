@@ -111,6 +111,10 @@ CI 是验证记录。命令写了不等于已经运行；报告里必须写清�
     `net/client.rs` 的 `socks5://`/`socks4://` 远程 DNS 升级与 `net/proxy_env.rs` 的系统 SOCKS 代理读取；
     `download.rs` 的自定义下载目录持久化（`download_config.json`、`download_set_dir`）与前端「更改目录」入口；
     `remux.rs` 的纯 Rust TS→MP4 无损封装（及可选 `ffmpeg` 转换）与 `download_format`/`download_convert` 能力。
+15. **保留离线下载、全集下载与全局下载选项。** 同步上游或重构时必须保留：
+    `download.rs` 的单集下载（`download_start`）、全集批量下载（`download_series`）、本地目录扫描与批量转码（`download_scan_local_videos`、`download_batch_convert`）及原生目录选择器（`download_pick_dir`）；
+    前端 `Feed`、`Player`、`Posts`、`VideoDetailsPanel`、`EpisodesPanel` 中的单集「下载」与「下载全集」入口，以及 `DesktopChrome`、`Settings`（全局默认下载目录、默认下载格式、下载管理与批量转码）和 `DownloadSheet` 入口；
+    Windows 下视频转换不得弹出控制台窗口（`TS → MP4` 优先进程内纯 Rust 封装，`ffmpeg` 须带 `CREATE_NO_WINDOW`）。
 
 ## 变更协议
 

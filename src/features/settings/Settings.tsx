@@ -1,4 +1,4 @@
-import { Button, SegmentedControl, TextArea } from "../../shared/ui/ios/controls";
+import { Button, Input, SegmentedControl, TextArea } from "../../shared/ui/ios/controls";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, APP_VERSION, hostOf, isMobile, isPictureEnhanceSupported, logLine, platform, type CacheStatsReport } from "../../shared/api/api";
 import { useStore } from "../../shared/model/store";
@@ -32,7 +32,14 @@ import PlaybackControlSettings from "./PlaybackControlSettings";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { IBack, IBoltF, IBroom, IChevR, ICompress, IClose, IDownload, IFileText, IFilm, IFilter, IGlobe, IHeart, IHome, IInfo, ILayers, ILink, ILockF, IMoon, IRefresh, IScan, ISearch, ISettings, IShare, ISpark, ISun, IVol, IVolMute } from "../../shared/ui/icons";
 import DownloadSheet from "../../shared/ui/DownloadSheet";
-import { useDownloads } from "../../downloads";
+import {
+  openDownloadDir,
+  pickDownloadDir,
+  setDownloadDir,
+  setDownloadFormat,
+  syncDownloads,
+  useDownloads,
+} from "../../downloads";
 import { formatLocaleOptionSummary, tr, trDynamic, useLocaleCatalog } from "../../shared/i18n";
 import LanguageSettings from "./LanguageSettings";
 import { matchSettingGroups, SETTING_GROUP_TITLES, type SettingGroup } from "./settingsSearch";
@@ -58,8 +65,13 @@ export default function Settings({ onBack, wide, initialSection }: { onBack: () 
   const [agreementOpen, setAgreementOpen] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
-  const { tasks: downloadTasks } = useDownloads();
+  const { tasks: downloadTasks, dir: downloadDir, format: downloadFormat } = useDownloads();
   const activeDownloads = downloadTasks.filter((t) => t.status === "queued" || t.status === "downloading").length;
+  const [downloadDirEditing, setDownloadDirEditing] = useState(false);
+  const [downloadDirDraft, setDownloadDirDraft] = useState("");
+  const [downloadPickingDir, setDownloadPickingDir] = useState(false);
+  const [downloadSavingDir, setDownloadSavingDir] = useState(false);
+  const [downloadSavingFormat, setDownloadSavingFormat] = useState(false);
   const [lineOpen, setLineOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
@@ -111,7 +123,7 @@ export default function Settings({ onBack, wide, initialSection }: { onBack: () 
     return () => cancelAnimationFrame(frame);
   }, [initialGroup]);
 
-  useEffect(() => { void initPlaybackLog(); }, []);
+  useEffect(() => { syncDownloads(); void initPlaybackLog(); }, []);
 
   const readLine = () => { api.lineState().then((state) => { setLineBase(state.base); setLineError(""); setLineLoaded(true); }).catch(() => setLineError(tr("settings.failedToReadLineTapTo"))); };
   const readSource = () => {
@@ -588,11 +600,135 @@ export default function Settings({ onBack, wide, initialSection }: { onBack: () 
                 ))}
               </SegmentedControl>
             </div>
+            <div className="ios-settings-row flex-wrap">
+              <span className="ios-setting-icon"><IDownload size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">默认下载格式</div>
+                <div className="text-[12px] text-mut">离线下载完成后的默认保存封装格式</div>
+              </div>
+              <SegmentedControl className="w-full" aria-label="默认下载格式" activeIndex={downloadFormat === "mp4" ? 1 : 0}>
+                {(["ts", "mp4"] as const).map((fmt) => (
+                  <Button key={fmt} type="button" disabled={downloadSavingFormat} aria-pressed={downloadFormat === fmt}
+                    onClick={() => {
+                      if (downloadSavingFormat || downloadFormat === fmt) return;
+                      setDownloadSavingFormat(true);
+                      void setDownloadFormat(fmt)
+                        .then((saved) => toast(`默认下载格式已设为 ${saved.toUpperCase()}`, "ok"))
+                        .catch((e) => toast(e instanceof Error ? e.message : "切换格式失败", "info"))
+                        .finally(() => setDownloadSavingFormat(false));
+                    }}>
+                    {fmt === "ts" ? "TS（原片分片）" : "MP4（自动封装）"}
+                  </Button>
+                ))}
+              </SegmentedControl>
+            </div>
+            <div className="ios-settings-row flex-wrap">
+              <span className="ios-setting-icon"><ILayers size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">默认下载目录</div>
+                <div className="text-[12px] text-mut truncate" title={downloadDir}>{downloadDir || "正在读取默认目录…"}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  variant="secondary"
+                  disabled={downloadPickingDir || downloadSavingDir}
+                  onClick={() => {
+                    if (downloadPickingDir || downloadSavingDir) return;
+                    setDownloadPickingDir(true);
+                    void pickDownloadDir(downloadDirDraft.trim() || downloadDir || null)
+                      .then((picked) => {
+                        if (!picked) return;
+                        setDownloadDirDraft(picked);
+                        setDownloadSavingDir(true);
+                        return setDownloadDir(picked)
+                          .then((saved) => {
+                            setDownloadDirEditing(false);
+                            toast(`下载目录已更新为：${saved}`, "ok");
+                          })
+                          .finally(() => setDownloadSavingDir(false));
+                      })
+                      .catch((e) => toast(e instanceof Error ? e.message : "选择目录失败", "info"))
+                      .finally(() => setDownloadPickingDir(false));
+                  }}
+                  className="h-7 px-2.5 rounded-full text-[12px] pressable"
+                >
+                  {downloadPickingDir ? "选择中…" : "选择文件夹"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setDownloadDirDraft(downloadDir || "");
+                    setDownloadDirEditing((v) => !v);
+                  }}
+                  className="h-7 px-2.5 rounded-full text-[12px] pressable"
+                >
+                  {downloadDirEditing ? "取消" : "更改目录"}
+                </Button>
+                {!isMobile && downloadDir && (
+                  <Button
+                    variant="secondary"
+                    onClick={() => void openDownloadDir().catch((e) => toast(e instanceof Error ? e.message : "打开目录失败", "info"))}
+                    className="h-7 px-2.5 rounded-full text-[12px] pressable"
+                  >
+                    打开文件夹
+                  </Button>
+                )}
+              </div>
+              {downloadDirEditing && (
+                <div className="w-full flex items-center gap-1.5 mt-2">
+                  <Input
+                    value={downloadDirDraft}
+                    onChange={(e) => setDownloadDirDraft(e.target.value)}
+                    placeholder="输入绝对路径，例如 D:\Videos\HGhubX"
+                    className="flex-1 min-h-8 text-[12px]"
+                    disabled={downloadSavingDir}
+                  />
+                  <Button
+                    variant="primary"
+                    disabled={downloadSavingDir || !downloadDirDraft.trim()}
+                    onClick={() => {
+                      if (downloadSavingDir) return;
+                      setDownloadSavingDir(true);
+                      void setDownloadDir(downloadDirDraft.trim())
+                        .then((saved) => {
+                          setDownloadDirEditing(false);
+                          setDownloadDirDraft(saved);
+                          toast(`下载目录已更新为：${saved}`, "ok");
+                        })
+                        .catch((e) => toast(e instanceof Error ? e.message : "修改下载目录失败", "info"))
+                        .finally(() => setDownloadSavingDir(false));
+                    }}
+                    className="h-8 px-2.5 rounded-full text-[12px] pressable"
+                  >
+                    保存
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    disabled={downloadSavingDir}
+                    onClick={() => {
+                      if (downloadSavingDir) return;
+                      setDownloadSavingDir(true);
+                      void setDownloadDir(null)
+                        .then((saved) => {
+                          setDownloadDirEditing(false);
+                          setDownloadDirDraft(saved);
+                          toast(`已恢复默认目录：${saved}`, "ok");
+                        })
+                        .catch((e) => toast(e instanceof Error ? e.message : "恢复默认目录失败", "info"))
+                        .finally(() => setDownloadSavingDir(false));
+                    }}
+                    className="h-8 px-2.5 rounded-full text-[12px] pressable"
+                  >
+                    恢复默认
+                  </Button>
+                </div>
+              )}
+            </div>
             <Button onClick={() => setDownloadOpen(true)} className="ios-settings-row text-left pressable">
               <span className="ios-setting-icon"><IDownload size={16} /></span>
               <div className="flex-1 min-w-0">
-                <div className="text-[14px] text-on">下载管理</div>
-                <div className="text-[12px] text-mut">{activeDownloads > 0 ? `正在下载 ${activeDownloads} 个任务` : "查看离线视频、目录与格式转换"}</div>
+                <div className="text-[14px] text-on">下载管理与批量转码</div>
+                <div className="text-[12px] text-mut">{activeDownloads > 0 ? `正在下载 ${activeDownloads} 个任务` : "查看离线下载队列、全集任务与本地视频批量转码"}</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </Button>
