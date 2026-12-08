@@ -1,9 +1,15 @@
 //! Tauri commands and active-source dispatch helpers.
 
 use super::manifest::{
-    decode_package_input, encode_share_code, validate_package, MAX_PACKAGE_JSON_BYTES,
+    decode_package_input, decode_share_bundle_entry,
+    encode_share_bundle_chunks_from_raw_with_progress, encode_share_code_from_raw_json,
+    validate_package, DecodedShareBundle, ShareBundleIndex, SourcePackage,
+    MAX_IMPORT_PAYLOAD_BYTES, MAX_SHARE_BUNDLE_SOURCES, SHARE_BUNDLE_PREFIX, SHARE_CODE_PREFIX,
 };
-use super::runtime::{host_http_request, invoke_source, invoke_source_for_check};
+use super::runtime::{
+    host_http_request, invoke_source, invoke_source_for_check, invoke_source_init_ephemeral,
+};
+use super::share_link::emit_transfer_progress;
 use super::store::{InstalledSourceSummary, SourceStateSnapshot};
 use super::subscription::{
     build_maccms_package, parse_subscription, probe_maccms_channels, probe_maccms_site,
@@ -83,7 +89,8 @@ fn expand_import_urls(trimmed: &str) -> Option<Vec<String>> {
     }
     // Bare host/path shorthand (e.g. `example.com/source.json`)
     if !trimmed.starts_with('{')
-        && !trimmed.starts_with("hghubx-src://")
+        && !trimmed.starts_with(SHARE_CODE_PREFIX)
+        && !trimmed.starts_with(SHARE_BUNDLE_PREFIX)
         && !trimmed.chars().any(char::is_whitespace)
     {
         if let Some((host, path)) = trimmed.split_once('/') {
@@ -95,7 +102,10 @@ fn expand_import_urls(trimmed: &str) -> Option<Vec<String>> {
     None
 }
 
-async fn resolve_raw_input(input: &str) -> Result<String, String> {
+async fn resolve_raw_input_with_progress(
+    input: &str,
+    app: Option<&crate::app_context::AppContext>,
+) -> Result<String, String> {
     let trimmed = input.trim();
     if let Some(inner) = parse_deep_link_target(trimmed) {
         if !inner.starts_with("http://")
@@ -106,7 +116,10 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
         }
     }
     if let Some(urls) = expand_import_urls(trimmed) {
-        let mut last_err = String::from("拉取远程视频源失败");
+        if let Some(handle) = app {
+            emit_transfer_progress(handle, "import", "fetching", 0, 1, None);
+        }
+        let mut last_err = crate::i18n_err::key("error.sourceFetchRemoteFailed");
         for url in urls {
             match host_http_request(
                 "GET",
@@ -114,8 +127,8 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
                 &HashMap::new(),
                 None,
                 None,
-                MAX_PACKAGE_JSON_BYTES * 2,
-                15,
+                MAX_IMPORT_PAYLOAD_BYTES,
+                30,
             )
             .await
             {
@@ -137,11 +150,11 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
                             || head.get(..14).is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
                             || head.get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"<html"));
                         if looks_html {
-                            return Err("该链接返回的是网页而非视频源文件，请填写原始文件链接或直接粘贴分享口令".into());
+                            return Err("SOURCE_IMPORT_HTML_PAGE".into());
                         }
                         return Ok(text.to_string());
                     }
-                    last_err = format!("拉取远程视频源失败（HTTP {status}）");
+                    last_err = format!("SOURCE_IMPORT_HTTP:{status}");
                 }
                 Err(e) => last_err = e,
             }
@@ -151,26 +164,44 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+async fn resolve_raw_input(input: &str) -> Result<String, String> {
+    resolve_raw_input_with_progress(input, None).await
+}
+
 pub(crate) async fn import_source_raw(
     input: &str,
     activate: bool,
 ) -> Result<InstalledSourceSummary, String> {
     let raw = resolve_raw_input(input).await?;
-    if parse_subscription(&raw, &HashSet::new())?.is_some() {
-        return Err("这是订阅清单，暂不支持在此直接导入；请在手机/电脑端「视频源管理」中导入订阅后，再推送或同步到电视".into());
-    }
-    let pkg = Arc::new(decode_package_input(&raw)?);
-    validate_package(&pkg)?;
     let store = store_arc();
-    let sig_info = verify_package(&pkg, store.allow_untrusted())?;
+    let allow_untrusted = store.allow_untrusted();
+    let (pkg, sig_info) = tokio::task::spawn_blocking(move || {
+        if parse_subscription(&raw, &HashSet::new())?.is_some() {
+            return Err(crate::i18n_err::key("error.sourceSubscriptionNotSupportedDirect"));
+        }
+        if decode_share_bundle_entry(&raw)?.is_some() {
+            return Err(crate::i18n_err::key("error.sourceBundleNotSupportedDirect"));
+        }
+        let pkg = Arc::new(decode_package_input(&raw)?);
+        validate_package(&pkg)?;
+        let sig_info = verify_package(&pkg, allow_untrusted)?;
+        Ok((pkg, sig_info))
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     // Smoke-test loading & optional init() inside QuickJS before installing!
     invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
-    let summary = store.install(pkg, sig_info, activate)?;
-    if activate {
-        let _ = store.activate(Some(summary.id.clone()));
-        sync_active_source_side_effects();
-        return Ok(InstalledSourceSummary { active: true, ..summary });
-    }
+    let install_store = store.clone();
+    let summary = tokio::task::spawn_blocking(move || -> Result<InstalledSourceSummary, String> {
+        let mut summary = install_store.install(pkg, sig_info, activate)?;
+        if activate && !summary.active {
+            let _ = install_store.activate(Some(summary.id.clone()));
+            summary.active = true;
+        }
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     sync_active_source_side_effects();
     Ok(summary)
 }
@@ -180,10 +211,28 @@ pub async fn source_state() -> Result<SourceStateSnapshot, String> {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleImportFailure {
+    pub id: String,
+    pub name: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SourceResolveResult {
-    Imported { summary: Box<InstalledSourceSummary> },
-    Subscription { preview: SubscriptionPreview },
+    Imported {
+        summary: Box<InstalledSourceSummary>,
+    },
+    #[serde(rename_all = "camelCase")]
+    BundleImported {
+        imported: Vec<InstalledSourceSummary>,
+        failed: Vec<BundleImportFailure>,
+        active_source_id: Option<String>,
+    },
+    Subscription {
+        preview: SubscriptionPreview,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,40 +251,291 @@ pub struct SubscriptionImportOutcome {
     pub active_source_id: Option<String>,
 }
 
+async fn import_bundle_packages(
+    app: &crate::app_context::AppContext,
+    pkgs: Vec<SourcePackage>,
+    activate_first: bool,
+    base_pct: u8,
+) -> Result<SourceResolveResult, String> {
+    let mut unique = Vec::with_capacity(pkgs.len());
+    let mut seen = HashSet::with_capacity(pkgs.len());
+    for pkg in pkgs {
+        let id = pkg.manifest.id.trim();
+        if id.is_empty() || seen.insert(id.to_string()) {
+            unique.push(pkg);
+        }
+    }
+    if unique.len() == 1 {
+        emit_transfer_progress(app, "import", "installing", 1, 1, None);
+        let pkg = Arc::new(unique.into_iter().next().expect("checked non-empty"));
+        validate_package(&pkg)?;
+        let store = store_arc();
+        let sig_info = verify_package(&pkg, store.allow_untrusted())?;
+        invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
+        let install_store = store.clone();
+        let summary = tokio::task::spawn_blocking(move || -> Result<InstalledSourceSummary, String> {
+            let mut summary = install_store.install(pkg, sig_info, activate_first)?;
+            if activate_first && !summary.active {
+                let _ = install_store.activate(Some(summary.id.clone()));
+                summary.active = true;
+            }
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+        emit_transfer_progress(app, "import", "installing", 1, 1, Some(100));
+        sync_active_source_side_effects();
+        return Ok(SourceResolveResult::Imported {
+            summary: Box::new(summary),
+        });
+    }
+
+    let total = unique.len();
+    emit_transfer_progress(app, "import", "installing", 0, total, Some(base_pct));
+    let store = store_arc();
+    let allow_untrusted = store.allow_untrusted();
+    let concurrency = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 8);
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut join_set = JoinSet::new();
+    for (idx, pkg) in unique.into_iter().enumerate() {
+        let permit_sem = Arc::clone(&sem);
+        let store_ref = store.clone();
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok();
+            let id = pkg.manifest.id.clone();
+            let display = if !pkg.manifest.name.trim().is_empty() {
+                pkg.manifest.name.trim().to_string()
+            } else if !id.trim().is_empty() {
+                id.trim().to_string()
+            } else {
+                format!("#{}", idx + 1)
+            };
+            let pkg = Arc::new(pkg);
+            if let Err(error) = validate_package(&pkg) {
+                return (idx, Err(BundleImportFailure { id, name: display, error }));
+            }
+            let sig_info = match verify_package(&pkg, allow_untrusted) {
+                Ok(s) => s,
+                Err(error) => return (idx, Err(BundleImportFailure { id, name: display, error })),
+            };
+            if let Err(error) =
+                invoke_source_init_ephemeral(store_ref, Arc::clone(&pkg), Some(6)).await
+            {
+                return (idx, Err(BundleImportFailure { id, name: display, error }));
+            }
+            (idx, Ok((pkg, sig_info, display)))
+        });
+    }
+
+    let mut outcomes = Vec::with_capacity(total);
+    let mut done = 0usize;
+    let mut last_emit = Instant::now();
+    let span = 95u8.saturating_sub(base_pct) as usize;
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(entry) = res {
+            outcomes.push(entry);
+        }
+        done += 1;
+        if done == total || total <= 25 || last_emit.elapsed() >= std::time::Duration::from_millis(50) {
+            let pct = base_pct + ((done * span) / total.max(1)) as u8;
+            emit_transfer_progress(app, "import", "installing", done, total, Some(pct));
+            last_emit = Instant::now();
+        }
+    }
+    outcomes.sort_by_key(|(idx, _)| *idx);
+
+    let mut imported = Vec::new();
+    let mut failed = Vec::new();
+    let mut ready = Vec::new();
+    let mut ready_displays = Vec::new();
+    for (_, outcome) in outcomes {
+        match outcome {
+            Ok((pkg, sig_info, display)) => {
+                ready.push((pkg, sig_info));
+                ready_displays.push(display);
+            }
+            Err(failure) => failed.push(failure),
+        }
+    }
+    if !ready.is_empty() {
+        let install_store = store.clone();
+        let batch_outcomes =
+            tokio::task::spawn_blocking(move || install_store.install_many(ready, activate_first))
+                .await
+                .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+        for ((id, res), display) in batch_outcomes.into_iter().zip(ready_displays) {
+            match res {
+                Ok(summary) => imported.push(summary),
+                Err(error) => failed.push(BundleImportFailure { id, name: display, error }),
+            }
+        }
+    }
+
+    if !imported.is_empty() {
+        sync_active_source_side_effects();
+    }
+    emit_transfer_progress(app, "import", "installing", total, total, Some(100));
+    let active_source_id = store.snapshot().active_source_id;
+    Ok(SourceResolveResult::BundleImported {
+        imported,
+        failed,
+        active_source_id,
+    })
+}
+
+async fn resolve_share_bundle_index(
+    app: &crate::app_context::AppContext,
+    index: ShareBundleIndex,
+    activate: bool,
+) -> Result<SourceResolveResult, String> {
+    let total_parts = index.parts.len();
+    emit_transfer_progress(app, "import", "fetchingParts", 0, total_parts, Some(5));
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set = JoinSet::new();
+    for (idx, url) in index.parts.into_iter().enumerate() {
+        let permit_sem = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok();
+            let raw = super::share_link::fetch_share_part(&url, idx + 1, total_parts).await?;
+            let pkgs = tokio::task::spawn_blocking(move || match decode_share_bundle_entry(&raw)? {
+                Some(DecodedShareBundle::Sources(pkgs)) => Ok(pkgs),
+                Some(DecodedShareBundle::Index(_)) => Err(crate::i18n_err::key(
+                    "error.sourceShareBundleNestedNotAllowed",
+                )),
+                None => Ok(vec![decode_package_input(&raw)?]),
+            })
+            .await
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeDecompressFailed"))??;
+            Ok::<(usize, Vec<SourcePackage>), String>((idx, pkgs))
+        });
+    }
+
+    let mut fetched: Vec<(usize, Vec<SourcePackage>)> = Vec::with_capacity(total_parts);
+    let mut done_parts = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(part)) => {
+                fetched.push(part);
+                done_parts += 1;
+                let pct = 5 + ((done_parts * 30) / total_parts.max(1)) as u8;
+                emit_transfer_progress(app, "import", "fetchingParts", done_parts, total_parts, Some(pct));
+            }
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                return Err(err);
+            }
+            Err(_) => {
+                join_set.abort_all();
+                return Err(crate::i18n_err::key("error.sourceFetchRemoteFailed"));
+            }
+        }
+    }
+
+    fetched.sort_by_key(|(idx, _)| *idx);
+    let mut all_pkgs = Vec::new();
+    for (_, pkgs) in fetched {
+        if all_pkgs.len().saturating_add(pkgs.len()) > MAX_SHARE_BUNDLE_SOURCES {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceShareBundleTooMany",
+                MAX_SHARE_BUNDLE_SOURCES,
+            ));
+        }
+        all_pkgs.extend(pkgs);
+    }
+    if all_pkgs.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    import_bundle_packages(app, all_pkgs, activate, 35).await
+}
+
 pub async fn source_import(input: String, activate: Option<bool>) -> Result<InstalledSourceSummary, String> {
     import_source_raw(&input, activate.unwrap_or(false)).await
 }
 
-pub async fn source_resolve_import(
-    input: String,
-    activate: Option<bool>,
+enum ParsedImportPayload {
+    Subscription(Box<SubscriptionPreview>),
+    Bundle(DecodedShareBundle),
+    Single(Arc<SourcePackage>),
+}
+
+async fn resolve_import_raw(
+    app: &crate::app_context::AppContext,
+    raw: Arc<String>,
+    activate: bool,
 ) -> Result<SourceResolveResult, String> {
-    let raw = resolve_raw_input(&input).await?;
+    emit_transfer_progress(app, "import", "parsing", 0, 0, None);
     let installed_ids: HashSet<String> = store_arc()
         .snapshot()
         .sources
         .into_iter()
         .map(|s| s.id)
         .collect();
-    if let Some(preview) = parse_subscription(&raw, &installed_ids)? {
-        return Ok(SourceResolveResult::Subscription { preview });
-    }
-    let pkg = Arc::new(decode_package_input(&raw)?);
+    let parsed = tokio::task::spawn_blocking(move || -> Result<ParsedImportPayload, String> {
+        let text = raw.as_str();
+        if let Some(preview) = parse_subscription(text, &installed_ids)? {
+            return Ok(ParsedImportPayload::Subscription(Box::new(preview)));
+        }
+        if let Some(bundle) = decode_share_bundle_entry(text)? {
+            return Ok(ParsedImportPayload::Bundle(bundle));
+        }
+        Ok(ParsedImportPayload::Single(Arc::new(decode_package_input(text)?)))
+    })
+    .await
+    .map_err(|_| crate::i18n_err::key("error.sourceShareCodeDecompressFailed"))??;
+
+    let pkg = match parsed {
+        ParsedImportPayload::Subscription(preview) => {
+            return Ok(SourceResolveResult::Subscription { preview: *preview });
+        }
+        ParsedImportPayload::Bundle(DecodedShareBundle::Sources(bundle_pkgs)) => {
+            return import_bundle_packages(app, bundle_pkgs, activate, 5).await;
+        }
+        ParsedImportPayload::Bundle(DecodedShareBundle::Index(index)) => {
+            return resolve_share_bundle_index(app, index, activate).await;
+        }
+        ParsedImportPayload::Single(pkg) => pkg,
+    };
+    emit_transfer_progress(app, "import", "installing", 1, 1, None);
     validate_package(&pkg)?;
     let store = store_arc();
     let sig_info = verify_package(&pkg, store.allow_untrusted())?;
     invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
-    let should_activate = activate.unwrap_or(false);
-    let summary = store.install(pkg, sig_info, should_activate)?;
-    if should_activate {
-        let _ = store.activate(Some(summary.id.clone()));
-        sync_active_source_side_effects();
-        return Ok(SourceResolveResult::Imported {
-            summary: Box::new(InstalledSourceSummary { active: true, ..summary }),
-        });
-    }
+    let install_store = store.clone();
+    let summary = tokio::task::spawn_blocking(move || -> Result<InstalledSourceSummary, String> {
+        let mut summary = install_store.install(pkg, sig_info, activate)?;
+        if activate && !summary.active {
+            let _ = install_store.activate(Some(summary.id.clone()));
+            summary.active = true;
+        }
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    emit_transfer_progress(app, "import", "installing", 1, 1, Some(100));
     sync_active_source_side_effects();
     Ok(SourceResolveResult::Imported { summary: Box::new(summary) })
+}
+
+pub async fn source_resolve_import(
+    app: &crate::app_context::AppContext,
+    input: String,
+    activate: Option<bool>,
+) -> Result<SourceResolveResult, String> {
+    let raw = resolve_raw_input_with_progress(&input, Some(&app)).await?;
+    resolve_import_raw(&app, Arc::new(raw), activate.unwrap_or(false)).await
+}
+
+pub async fn source_resolve_file_import(
+    app: &crate::app_context::AppContext,
+    id: String,
+    activate: Option<bool>,
+) -> Result<SourceResolveResult, String> {
+    emit_transfer_progress(&app, "import", "parsing", 0, 0, None);
+    let raw = super::file_import::read_payload_for_import(&app, &id).await?;
+    resolve_import_raw(&app, raw, activate.unwrap_or(false)).await
 }
 
 pub async fn source_probe_subscription(
@@ -245,7 +545,10 @@ pub async fn source_probe_subscription(
         return Ok(Vec::new());
     }
     if items.len() > MAX_SUBSCRIPTION_ITEMS {
-        return Err(format!("单次最多检测 {MAX_SUBSCRIPTION_ITEMS} 个站点"));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceProbeLimitExceeded",
+            MAX_SUBSCRIPTION_ITEMS,
+        ));
     }
     let sem = Arc::new(Semaphore::new(6));
     let mut join_set = JoinSet::new();
@@ -269,16 +572,22 @@ pub async fn source_probe_subscription(
 }
 
 pub async fn source_import_subscription(
+    app: &crate::app_context::AppContext,
     items: Vec<SubscriptionSiteInput>,
     activate_first: Option<bool>,
 ) -> Result<SubscriptionImportOutcome, String> {
     if items.is_empty() {
-        return Err("请至少选择一个站点".into());
+        return Err(crate::i18n_err::key("error.sourceSelectAtLeastOneSite"));
     }
     if items.len() > MAX_SUBSCRIPTION_ITEMS {
-        return Err(format!("单次最多导入 {MAX_SUBSCRIPTION_ITEMS} 个站点"));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceImportLimitExceeded",
+            MAX_SUBSCRIPTION_ITEMS,
+        ));
     }
 
+    let total = items.len();
+    emit_transfer_progress(&app, "import", "parsing", 0, total, Some(2));
     // Probe each selected site's MacCMS categories concurrently (bounded) so category shelves
     // appear immediately; timeouts fall back cleanly to `catalog: None`.
     let sem = Arc::new(Semaphore::new(4));
@@ -298,77 +607,82 @@ pub async fn source_import_subscription(
         });
     }
 
-    let mut probed = Vec::new();
+    let mut probed = Vec::with_capacity(total);
+    let mut probed_done = 0usize;
     while let Some(res) = join_set.join_next().await {
         if let Ok(entry) = res {
             probed.push(entry);
         }
+        probed_done += 1;
+        let pct = 2 + ((probed_done * 43) / total.max(1)) as u8;
+        emit_transfer_progress(&app, "import", "parsing", probed_done, total, Some(pct));
     }
     probed.sort_by_key(|(idx, _, _)| *idx);
 
     let store = store_arc();
     let allow_untrusted = store.allow_untrusted();
-    let mut imported = Vec::new();
-    let mut failed = Vec::new();
     let should_activate_first = activate_first.unwrap_or(true);
-    let mut activated_id: Option<String> = None;
+    emit_transfer_progress(&app, "import", "installing", 0, total, Some(45));
 
-    for (_, site, catalog) in probed {
-        let pkg = match build_maccms_package(&site, catalog) {
-            Ok(p) => Arc::new(p),
-            Err(error) => {
-                failed.push(SubscriptionImportFailure {
-                    name: site.name,
-                    api: site.api,
-                    error,
-                });
-                continue;
+    // Built-in MacCMS packages share the static pure adapter script whose `init()` is a constant
+    // no-op (`return { ok: true, protocol: "maccms-v10" }`), so batch-build, verify, write
+    // `package.json` in parallel off the async worker, and persist `registry.json` once atomically.
+    let install_store = store.clone();
+    let (imported, failed) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<InstalledSourceSummary>, Vec<SubscriptionImportFailure>), String> {
+            let mut imported = Vec::new();
+            let mut failed = Vec::new();
+            let mut ready = Vec::with_capacity(probed.len());
+            let mut ready_sites: Vec<(String, String)> = Vec::with_capacity(probed.len());
+
+            for (_, site, catalog) in probed {
+                let pkg = match build_maccms_package(&site, catalog) {
+                    Ok(p) => Arc::new(p),
+                    Err(error) => {
+                        failed.push(SubscriptionImportFailure {
+                            name: site.name,
+                            api: site.api,
+                            error,
+                        });
+                        continue;
+                    }
+                };
+                let sig_info = match verify_package(&pkg, allow_untrusted) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        failed.push(SubscriptionImportFailure {
+                            name: site.name,
+                            api: site.api,
+                            error,
+                        });
+                        continue;
+                    }
+                };
+                ready.push((pkg, sig_info));
+                ready_sites.push((site.name, site.api));
             }
-        };
-        let sig_info = match verify_package(&pkg, allow_untrusted) {
-            Ok(s) => s,
-            Err(error) => {
-                failed.push(SubscriptionImportFailure {
-                    name: site.name,
-                    api: site.api,
-                    error,
-                });
-                continue;
-            }
-        };
-        if let Err(error) = invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await {
-            failed.push(SubscriptionImportFailure {
-                name: site.name,
-                api: site.api,
-                error,
-            });
-            continue;
-        }
-        let activate_this = should_activate_first && activated_id.is_none();
-        match store.install(pkg, sig_info, activate_this) {
-            Ok(mut summary) => {
-                if activate_this {
-                    let _ = store.activate(Some(summary.id.clone()));
-                    summary.active = true;
-                    activated_id = Some(summary.id.clone());
+
+            if !ready.is_empty() {
+                let batch_outcomes = install_store.install_many(ready, should_activate_first)?;
+                for ((_, res), (name, api)) in batch_outcomes.into_iter().zip(ready_sites) {
+                    match res {
+                        Ok(summary) => imported.push(summary),
+                        Err(error) => failed.push(SubscriptionImportFailure { name, api, error }),
+                    }
                 }
-                imported.push(summary);
             }
-            Err(error) => {
-                failed.push(SubscriptionImportFailure {
-                    name: site.name,
-                    api: site.api,
-                    error,
-                });
-            }
-        }
-    }
+            Ok((imported, failed))
+        },
+    )
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
 
+    emit_transfer_progress(&app, "import", "installing", total, total, Some(100));
     if imported.is_empty() {
         let first_err = failed
             .first()
             .map(|f| f.error.clone())
-            .unwrap_or_else(|| "导入失败".into());
+            .unwrap_or_else(|| crate::i18n_err::key("error.sourceImportFailed"));
         return Err(first_err);
     }
 
@@ -382,73 +696,184 @@ pub async fn source_import_subscription(
 }
 
 fn sync_active_source_side_effects() {
+    super::runtime::cancel_active_source_calls();
     crate::media::clear_caches();
     let origin = active_default_origin();
     crate::net::sync_base_for_source(&origin, false);
 }
 
-pub async fn source_activate(id: Option<String>) -> Result<SourceStateSnapshot, String> {
-    let snap = store_arc().activate(id)?;
+pub async fn source_activate(
+    app: &crate::app_context::AppContext,
+    id: Option<String>,
+) -> Result<SourceStateSnapshot, String> {
+    let store = store_arc();
+    let snap = tokio::task::spawn_blocking(move || store.activate(id))
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
+    super::browser_fetch::clear_all(Some(&app));
     sync_active_source_side_effects();
     Ok(snap)
 }
 
 pub async fn source_rollback(id: String) -> Result<InstalledSourceSummary, String> {
-    let res = store_arc().rollback(&id)?;
+    let store = store_arc();
+    let res = tokio::task::spawn_blocking(move || store.rollback(&id))
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     sync_active_source_side_effects();
     Ok(res)
 }
 
-pub async fn source_remove(id: String) -> Result<SourceStateSnapshot, String> {
-    let snap = store_arc().remove(&id)?;
+pub async fn source_remove(app: &crate::app_context::AppContext, id: String) -> Result<SourceStateSnapshot, String> {
+        let store = store_arc();
+    let session = Some(Arc::clone(&app.api.session));
+    let removed_id = id.clone();
+    let (snap, removed) = tokio::task::spawn_blocking(move || -> Result<(SourceStateSnapshot, bool), String> {
+        let snap = store.remove(&id)?;
+        let removed = !snap.sources.iter().any(|s| s.id == id);
+        if removed {
+            if let Some(session) = session {
+                session.remove_source(&id);
+            }
+        }
+        Ok((snap, removed))
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    if removed {
+        super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
+        super::browser_fetch::clear_for_source(Some(&app), &removed_id);
+    }
     sync_active_source_side_effects();
     Ok(snap)
 }
 
-pub async fn source_remove_many(ids: Vec<String>) -> Result<SourceStateSnapshot, String> {
-    let (snap, _) = store_arc().remove_many(&ids)?;
+pub async fn source_remove_many(
+    app: &crate::app_context::AppContext,
+    ids: Vec<String>,
+) -> Result<SourceStateSnapshot, String> {
+        let store = store_arc();
+    let session = Some(Arc::clone(&app.api.session));
+    let removed_ids = ids.clone();
+    let snap = tokio::task::spawn_blocking(move || -> Result<SourceStateSnapshot, String> {
+        let mut before_ids: HashSet<String> = store
+            .snapshot()
+            .sources
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let (snap, _) = store.remove_many(&ids)?;
+        if let Some(session) = session {
+            let remaining: HashSet<&str> = snap.sources.iter().map(|s| s.id.as_str()).collect();
+            for id in &ids {
+                if before_ids.remove(id) && !remaining.contains(id.as_str()) {
+                    session.remove_source(id);
+                }
+            }
+        }
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
+    for removed_id in &removed_ids {
+        super::browser_fetch::clear_for_source(Some(&app), removed_id);
+    }
     sync_active_source_side_effects();
     Ok(snap)
 }
 
 pub async fn source_set_allow_untrusted(allow: bool) -> Result<SourceStateSnapshot, String> {
-    store_arc().set_allow_untrusted(allow)
+    let store = store_arc();
+    tokio::task::spawn_blocking(move || store.set_allow_untrusted(allow))
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?
 }
 
-pub async fn source_export_share_code(id: String) -> Result<String, String> {
-    let pkg = store_arc()
-        .get_package(&id)
-        .ok_or_else(|| "视频源不存在".to_string())?;
-    encode_share_code(&pkg)
+pub async fn source_create_share_link(
+    app: &crate::app_context::AppContext,
+    ids: Vec<String>,
+) -> Result<String, String> {
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            unique_ids.push(trimmed.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceSelectAtLeastOne"));
+    }
+    if unique_ids.len() > MAX_SHARE_BUNDLE_SOURCES {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareLimitExceeded",
+            MAX_SHARE_BUNDLE_SOURCES,
+        ));
+    }
+    let store = store_arc();
+    let total_sources = unique_ids.len();
+    if total_sources == 1 {
+        emit_transfer_progress(&app, "export", "packing", 0, 1, None);
+        let payload = tokio::task::spawn_blocking(move || {
+            let raw_list = store.read_package_json_bytes_for_share(&unique_ids, |_, _, _| {})?;
+            encode_share_code_from_raw_json(&raw_list[0])
+        })
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))??;
+        emit_transfer_progress(&app, "export", "uploading", 1, 1, None);
+        let url = super::share_link::upload_share_link(&payload).await?;
+        emit_transfer_progress(&app, "export", "uploading", 1, 1, Some(100));
+        return Ok(url);
+    }
+    let pack_app = (*app).clone();
+    let chunks = tokio::task::spawn_blocking(move || {
+        let raw_list = store.read_package_json_bytes_for_share(&unique_ids, |current, total, pct| {
+            emit_transfer_progress(&pack_app, "export", "packing", current, total, Some(pct));
+        })?;
+        encode_share_bundle_chunks_from_raw_with_progress(&raw_list, |current, total, pct| {
+            emit_transfer_progress(&pack_app, "export", "packing", current, total, Some(pct));
+        })
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))??;
+    super::share_link::upload_share_chunks(&app, chunks, total_sources).await
 }
 
 pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, String> {
     let store = store_arc();
-    let current = store
-        .get_package(&id)
-        .ok_or_else(|| "视频源不存在".to_string())?;
+    let current = {
+        let read_store = store.clone();
+        let read_id = id.clone();
+        tokio::task::spawn_blocking(move || read_store.get_package(&read_id))
+            .await
+            .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?
+            .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?
+    };
     if current.update_urls.is_empty() {
-        return Err("该视频源未配置更新链接（updateUrls）；请直接复制新口令覆盖导入".into());
+        return Err(crate::i18n_err::key("error.sourceNoUpdateUrls"));
     }
     let from_version = current.manifest.version.clone();
-    let mut last_err = String::from("所有更新链接均不可用");
+    let allow_untrusted = store.allow_untrusted();
+    let mut last_err = crate::i18n_err::key("error.sourceAllUpdateUrlsUnavailable");
     for url in &current.update_urls {
         match resolve_raw_input(url).await {
             Ok(raw) => {
-                let candidate = match decode_package_input(&raw) {
-                    Ok(p) => Arc::new(p),
-                    Err(e) => { last_err = e; continue; }
-                };
-                if candidate.manifest.id != id {
-                    last_err = "远程视频源 id 与当前源不一致，已拒绝覆盖".into();
-                    continue;
-                }
-                if let Err(e) = validate_package(&candidate) {
-                    last_err = e;
-                    continue;
-                }
-                let sig_info = match verify_package(&candidate, store.allow_untrusted()) {
-                    Ok(s) => s,
+                let expected_id = id.clone();
+                let parsed = tokio::task::spawn_blocking(move || {
+                    let candidate = Arc::new(decode_package_input(&raw)?);
+                    if candidate.manifest.id != expected_id {
+                        return Err(crate::i18n_err::key("error.sourceUpdateIdMismatch"));
+                    }
+                    validate_package(&candidate)?;
+                    let sig_info = verify_package(&candidate, allow_untrusted)?;
+                    Ok((candidate, sig_info))
+                })
+                .await
+                .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?;
+                let (candidate, sig_info) = match parsed {
+                    Ok(pair) => pair,
                     Err(e) => { last_err = e; continue; }
                 };
                 if !store.is_newer_than_installed(&id, &candidate.manifest.version) {
@@ -457,7 +882,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                         .sources
                         .into_iter()
                         .find(|s| s.id == id)
-                        .ok_or_else(|| "视频源不存在".to_string())?;
+                        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
                     return Ok(SourceUpdateOutcome {
                         updated: false,
                         from_version: from_version.clone(),
@@ -466,13 +891,17 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                     });
                 }
                 if let Err(e) = invoke_source(store.clone(), Arc::clone(&candidate), "init", json!({}), Some(6)).await {
-                    last_err = format!("新版视频源初始化失败，已保留旧版：{e}");
+                    last_err = crate::i18n_err::fmt1("error.sourceUpdateInitFailed", e);
                     continue;
                 }
                 let origins_changed = current.manifest.network.origins != candidate.manifest.network.origins;
                 let to_version = candidate.manifest.version.clone();
-                let summary = store.install(candidate, sig_info, false)?;
+                let install_store = store.clone();
+                let summary = tokio::task::spawn_blocking(move || install_store.install(candidate, sig_info, false))
+                    .await
+                    .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
                 if summary.active {
+                    super::runtime::cancel_active_source_calls();
                     crate::media::clear_caches();
                     if origins_changed || crate::net::base().is_empty() {
                         crate::net::sync_base_for_source(&active_default_origin(), false);
@@ -493,9 +922,14 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
 
 pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTestOutcome, String> {
     let store = store_arc();
-    let pkg = store
-        .get_package(&id)
-        .ok_or_else(|| "视频源不存在".to_string())?;
+    let pkg = {
+        let read_store = store.clone();
+        let read_id = id.clone();
+        tokio::task::spawn_blocking(move || read_store.get_package(&read_id))
+            .await
+            .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))?
+            .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?
+    };
     let started = Instant::now();
     let q = query.unwrap_or_default().trim().to_string();
     let (method, input) = if !q.is_empty() {
@@ -513,7 +947,10 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
     };
     let result = invoke_source_for_check(store, pkg, method, input).await.and_then(|val| {
         let items = val.get("items").and_then(Value::as_array)
-            .ok_or_else(|| "视频源返回的数据缺少条目列表".to_string())?;
+            .ok_or_else(|| crate::i18n_err::key("error.sourceMissingItemsList"))?;
+        if method != "search" && items.is_empty() {
+            return Err(crate::i18n_err::key("error.sourceEmptyItemsList"));
+        }
         let sample_title = items.first()
             .and_then(|v| v.get("title").or_else(|| v.get("name")))
             .and_then(Value::as_str)
@@ -540,8 +977,32 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
 pub(crate) fn active_origins() -> Vec<String> {
     store_arc()
         .active_package()
-        .map(|p| p.manifest.network.origins.clone())
+        .map(|p| {
+            p.manifest
+                .network
+                .origins
+                .iter()
+                .filter(|o| !super::manifest::is_wildcard_origin(o))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+pub(crate) fn installed_source_origins() -> Vec<(String, Vec<String>)> {
+    store_arc()
+        .snapshot()
+        .sources
+        .into_iter()
+        .map(|s| {
+            let origins = s
+                .origins
+                .into_iter()
+                .filter(|o| !super::manifest::is_wildcard_origin(o))
+                .collect();
+            (s.id, origins)
+        })
+        .collect()
 }
 
 pub(crate) fn active_allowed_origins() -> Vec<String> {
@@ -623,13 +1084,26 @@ pub(crate) fn accepts_persisted_line(
         return false;
     };
     let normalize = |raw: &String| crate::net::normalize_base(raw).unwrap_or_else(|| raw.trim_end_matches('/').to_string());
-    let active_origins: Vec<String> = active.origins.iter().map(normalize).collect();
-    let inactive_origins: Vec<String> = snap
-        .sources
+    let active_origins: Vec<String> = active
+        .origins
         .iter()
-        .filter(|s| s.id != active.id)
-        .flat_map(|s| s.origins.iter().map(normalize))
+        .filter(|o| !super::manifest::is_wildcard_origin(o))
+        .map(normalize)
         .collect();
+    let inactive_origins: Vec<String> = if boot && saved_source_id.is_none() {
+        snap.sources
+            .iter()
+            .filter(|s| s.id != active.id)
+            .flat_map(|s| {
+                s.origins
+                    .iter()
+                    .filter(|o| !super::manifest::is_wildcard_origin(o))
+                    .map(normalize)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     persisted_line_matches_source(&PersistedLineMatch {
         base,
         custom,
@@ -643,10 +1117,22 @@ pub(crate) fn accepts_persisted_line(
     })
 }
 
-pub(crate) fn active_image_decrypt() -> Option<([u8; 16], [u8; 16])> {
+pub(crate) fn active_image_decrypt() -> Option<super::manifest::ImageDecryptSpec> {
     let pkg = store_arc().active_package()?;
     let cfg = pkg.manifest.media.as_ref()?.image_decrypt.as_ref()?;
-    super::manifest::parse_image_decrypt_bytes(cfg).ok()
+    super::manifest::parse_image_decrypt(cfg).ok()
+}
+
+pub(crate) fn active_image_headers() -> Option<super::manifest::ImageHeadersPolicy> {
+    let pkg = store_arc().active_package()?;
+    let media = pkg.manifest.media.as_ref()?;
+    super::manifest::parse_image_headers(media, &pkg.manifest.network).ok().flatten()
+}
+
+pub(crate) fn active_hls_unwrap() -> Option<super::manifest::HlsUnwrapSpec> {
+    let pkg = store_arc().active_package()?;
+    let cfg = pkg.manifest.media.as_ref()?.hls_unwrap.as_ref()?;
+    super::manifest::parse_hls_unwrap(cfg).ok()
 }
 
 pub(crate) async fn invoke_active(
@@ -655,11 +1141,51 @@ pub(crate) async fn invoke_active(
     auth_token: Option<String>,
     base_override: Option<String>,
 ) -> Result<Value, String> {
+    let active_epoch = super::runtime::active_source_epoch();
     let store = store_arc();
     let pkg = store
         .active_package()
-        .ok_or_else(|| "尚未导入视频源，请先在「视频源」中导入口令或链接".to_string())?;
-    super::runtime::invoke_source_with_ctx(store, pkg, method, input, auth_token, base_override, None).await
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotImportedYet"))?;
+    super::runtime::invoke_active_source_with_ctx(
+        store,
+        pkg,
+        method,
+        input,
+        auth_token,
+        base_override,
+        None,
+        active_epoch,
+    )
+    .await
+}
+
+pub(crate) async fn invoke_active_with_fallback(
+    method: &str,
+    input: Value,
+    fallback_method: &str,
+    fallback_input: Value,
+    auth_token: Option<String>,
+    base_override: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<Value, String> {
+    let active_epoch = super::runtime::active_source_epoch();
+    let store = store_arc();
+    let pkg = store
+        .active_package()
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotImportedYet"))?;
+    super::runtime::invoke_source_with_fallback(
+        store,
+        pkg,
+        method,
+        input,
+        fallback_method,
+        fallback_input,
+        auth_token,
+        base_override,
+        timeout_secs,
+        Some(active_epoch),
+    )
+    .await
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<&Value> {
@@ -687,8 +1213,15 @@ pub(crate) fn normalize_play_info(info: &mut Value) {
             obj.insert("video_url".into(), hevc);
         }
     }
+    if let Some(clean_headers) = obj
+        .remove("headers")
+        .and_then(|raw| crate::media_referer::sanitize_play_headers_json(&raw))
+    {
+        obj.insert("headers".into(), clean_headers);
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn has_play_url(info: &Value) -> bool {
     non_empty_str(info.get("video_url")).is_some() || non_empty_str(info.get("video_url_hevc")).is_some()
 }

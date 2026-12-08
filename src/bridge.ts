@@ -3,6 +3,8 @@
  * Communicates with the same-origin local Axum server on 127.0.0.1.
  */
 
+export type UnlistenFn = () => void;
+
 export function isTauri(): boolean {
   return false;
 }
@@ -116,6 +118,8 @@ export function getCurrentWindow() {
   return {
     isMaximized: async () => false,
     isFullscreen: async () => Boolean(typeof document !== "undefined" && document.fullscreenElement),
+    isAlwaysOnTop: async () => false,
+    setAlwaysOnTop: async (_alwaysOnTop: boolean) => {},
     setFullscreen: async (_fs: boolean) => {},
     toggleMaximize: async () => {},
     minimize: async () => {},

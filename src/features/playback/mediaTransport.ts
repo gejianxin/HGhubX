@@ -13,10 +13,9 @@ const HLS_PLAYLIST_EXT_RE = /\.(?:m3u8|m3u)$/i;
  */
 export function isDirectMediaUrl(src: string, preferDirect = false): boolean {
   try {
-    const parsed = new URL(src, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
-    if (parsed.pathname.startsWith(`${LOCAL}/`) || parsed.href.startsWith(`${LOCAL}/`)) {
-      const sub = parsed.pathname.startsWith(`${LOCAL}/`) ? parsed.pathname.slice(LOCAL.length) : parsed.pathname;
-      return sub === "/seg";
+    const parsed = new URL(src);
+    if (parsed.href.startsWith(`${LOCAL}/`)) {
+      return parsed.pathname === "/seg";
     }
     if (HLS_PLAYLIST_EXT_RE.test(parsed.pathname)) return false;
     if (DIRECT_MEDIA_EXT_RE.test(parsed.pathname)) return true;
@@ -31,11 +30,10 @@ export function playbackSource(src: string, hlsSupported: boolean, preferDirect 
   let route = "";
   let direct = false;
   try {
-    const source = new URL(src, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
-    const sub = source.pathname.startsWith(`${LOCAL}/`) ? source.pathname.slice(LOCAL.length) : source.pathname;
-    if ((source.pathname.startsWith(`${LOCAL}/`) || source.href.startsWith(`${LOCAL}/`)) && (sub === "/hls" || sub === "/seg")) {
-      route = `${sub}${source.search}${source.hash}`;
-      direct = sub === "/seg";
+    const source = new URL(src);
+    if (source.href.startsWith(`${LOCAL}/`) && (source.pathname === "/hls" || source.pathname === "/seg")) {
+      route = `${source.pathname}${source.search}${source.hash}`;
+      direct = source.pathname === "/seg";
     }
   } catch { /* An unwrapped source is passed intact to the local media route. */ }
   if (!route) {
@@ -48,6 +46,16 @@ export function playbackSource(src: string, hlsSupported: boolean, preferDirect 
   return { engine: hlsSupported && !direct ? "hls.js" : "native", url, route };
 }
 
+/** Detach media source and reset the element so hardware decoders and MSE buffers release. */
+export function releaseMediaElement(video: HTMLVideoElement): void {
+  video.pause();
+  if ("srcObject" in video && video.srcObject !== null) {
+    try { video.srcObject = null; } catch { /* ignore */ }
+  }
+  video.removeAttribute("src");
+  video.load();
+}
+
 /** Native AVFoundation cannot fetch WKURLSchemeHandler's hg:// resources. */
 export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSource, callbacks: {
   isCurrent: () => boolean;
@@ -56,11 +64,7 @@ export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSour
 }) {
   let disposed = false;
   const current = () => !disposed && callbacks.isCurrent();
-  const clear = () => {
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
-  };
+  const clear = () => releaseMediaElement(video);
   clear();
   const attach = (url: string) => {
     if (!current()) return;

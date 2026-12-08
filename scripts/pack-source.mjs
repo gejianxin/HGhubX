@@ -16,7 +16,7 @@ import zlib from "node:zlib";
 import { checkSourceScriptSyntax, validateSourcePackage } from "./lib/source-preflight.mjs";
 
 const DEFAULT_KEY_ID = "custom";
-const MAX_INPUT_BYTES = 512 * 1024;
+const MAX_INPUT_BYTES = 2 * 1024 * 1024;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 function sha256Hex(text) {
@@ -26,25 +26,58 @@ function sha256Hex(text) {
 function canonicalPayload(pkg) {
   const m = pkg.manifest;
   const net = m.network || {};
-  const d = m.media?.imageDecrypt;
-  const imgdec = d ? `${d.algorithm}:${d.key}:${d.iv}` : "";
-  return Buffer.from(
-    [
-      "hghubx-source-v1",
-      `id=${m.id}`,
-      `version=${m.version}`,
-      `api=${m.apiVersion}`,
-      `runtime=${m.runtime.kind}`,
-      `origins=${(net.origins || []).join(",")}`,
-      `media=${(net.mediaOrigins || []).join(",")}`,
-      `publish=${(net.publishOrigins || []).join(",")}`,
-      `updates=${(pkg.updateUrls || []).join(",")}`,
-      `imgdec=${imgdec}`,
-      `code_sha256=${sha256Hex(pkg.code)}`,
-      "",
-    ].join("\n"),
-    "utf8",
-  );
+  const media = m.media || {};
+  const d = media.imageDecrypt;
+  const imgdec = d ? `${d.algorithm}:${d.key ?? ""}:${d.iv ?? ""}` : "";
+  const u = media.hlsUnwrap;
+  const lines = [
+    "hghubx-source-v1",
+    `id=${m.id}`,
+    `version=${m.version}`,
+    `api=${m.apiVersion}`,
+    `runtime=${m.runtime.kind}`,
+    `origins=${(net.origins || []).join(",")}`,
+    `media=${(net.mediaOrigins || []).join(",")}`,
+    `publish=${(net.publishOrigins || []).join(",")}`,
+    `updates=${(pkg.updateUrls || []).join(",")}`,
+    `imgdec=${imgdec}`,
+    `code_sha256=${sha256Hex(pkg.code)}`,
+  ];
+  if (u) {
+    lines.push(`hlsunwrap=${u.kind}:${u.chunk ?? ""}:${u.encoding ?? ""}`);
+  }
+  if (typeof net.mode === "string" && net.mode.trim().toLowerCase() === "browser") {
+    lines.push("netmode=browser");
+  }
+  if (d) {
+    const opts = [];
+    if (d.keyEncoding !== undefined && d.keyEncoding !== null) opts.push(`enc=${d.keyEncoding}`);
+    if (d.offset !== undefined && d.offset !== null) opts.push(`offset=${d.offset}`);
+    if (d.limit !== undefined && d.limit !== null) opts.push(`limit=${d.limit}`);
+    if (d.stripBytes !== undefined && d.stripBytes !== null) opts.push(`strip=${d.stripBytes}`);
+    if (d.maxScanBytes !== undefined && d.maxScanBytes !== null) opts.push(`scan=${d.maxScanBytes}`);
+    if (opts.length) lines.push(`imgdec_opts=${opts.join(",")}`);
+  }
+  if (u) {
+    const opts = [];
+    if (u.stripBytes !== undefined && u.stripBytes !== null) opts.push(`strip=${u.stripBytes}`);
+    if (u.maxScanBytes !== undefined && u.maxScanBytes !== null) opts.push(`scan=${u.maxScanBytes}`);
+    if (u.allowFmp4 !== undefined && u.allowFmp4 !== null) opts.push(`fmp4=${u.allowFmp4 ? 1 : 0}`);
+    if (opts.length) lines.push(`hlsunwrap_opts=${opts.join(",")}`);
+  }
+  if (Array.isArray(media.imageHosts) && media.imageHosts.length > 0) {
+    lines.push(`imghosts=${media.imageHosts.join(",")}`);
+  }
+  if (media.imageHeaders && typeof media.imageHeaders === "object" && !Array.isArray(media.imageHeaders)) {
+    const entries = Object.entries(media.imageHeaders)
+      .map(([k, v]) => [k.trim().toLowerCase(), k, typeof v === "string" ? v.trim() : ""])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+    for (const [lowerKey, , val] of entries) {
+      lines.push(`imgheader.${lowerKey}=${val}`);
+    }
+  }
+  lines.push("");
+  return Buffer.from(lines.join("\n"), "utf8");
 }
 
 function encodeShareCode(pkg) {
@@ -112,10 +145,10 @@ function buildPackage(dir) {
     const entryPath = fs.realpathSync(path.resolve(sourceRoot, entryFile));
     const relative = path.relative(sourceRoot, entryPath);
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("outside");
-    if (fs.statSync(entryPath).size > 256 * 1024) throw new Error("oversize");
+    if (fs.statSync(entryPath).size > MAX_INPUT_BYTES) throw new Error("oversize");
     code = fs.readFileSync(entryPath, "utf8");
   } catch {
-    throw new Error("入口文件读取失败、不在源目录内或超过 256 KiB");
+    throw new Error("入口文件读取失败、不在源目录内或超过 2 MiB");
   }
   const metadata = { ...manifest };
   const updateUrls = manifest.updateUrls === undefined ? [] : manifest.updateUrls;
@@ -144,8 +177,8 @@ function verifyIncludedSignature(pkg) {
 }
 
 function checkOutputSizes(jsonText, shareCode) {
-  if (Buffer.byteLength(jsonText) > MAX_INPUT_BYTES) throw new Error("输出 JSON 超过 512 KiB");
-  if (Buffer.byteLength(shareCode) > MAX_INPUT_BYTES) throw new Error("分享口令超过 512 KiB");
+  if (Buffer.byteLength(jsonText) > MAX_INPUT_BYTES) throw new Error("输出 JSON 超过 2 MiB");
+  if (Buffer.byteLength(shareCode) > MAX_INPUT_BYTES) throw new Error("分享口令超过 2 MiB");
 }
 
 function main(argv) {

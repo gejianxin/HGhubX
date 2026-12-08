@@ -1,15 +1,15 @@
-import { MediaCard } from "../../shared/ui/cards";
+import { MediaCard, VirtualMediaGrid } from "../../shared/ui/cards";
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, cover, fmt, isMobile } from "../../shared/api/api";
 import type { Post, PostCategory } from "../../shared/api/types";
-import { ACTION_TOAST_SLOT, useStore } from "../../shared/model/store";
+import { ACTION_TOAST_SLOT, useAccount, useNavigationActions, usePlaybackAudio, usePreferences, useSourceState, useToast } from "../../shared/model/store";
 import { copyText } from "../../shared/lib/clipboard";
-import { Empty, Img, Sheet } from "../../shared/ui/ui";
+import { Empty, Img, PosterGridSkeleton, Sheet } from "../../shared/ui/ui";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
-import { Player } from "../playback";
-import { IBack, IComment, IDownload, IFireF, IFlame, IHeart, IHeartF, IPlayF, ISearch, IStar, IStarF } from "../../shared/ui/icons";
+import { Player, preloadHls } from "../playback";
+import { IBack, IClose, IComment, IDownload, IFireF, IFlame, IHeart, IHeartF, IPlayF, ISearch, IStar, IStarF } from "../../shared/ui/icons";
 import DownloadSheet from "../../shared/ui/DownloadSheet";
 import { downloadProgressPct, findTaskByUrl, startDownload, useDownloads } from "../../downloads";
 import { handleArticleClick, parseInternalVideoId, sanitizeHtml } from "../../shared/lib/html";
@@ -22,6 +22,10 @@ import { useTabSwipe } from "../../shared/ui/hooks/useTabSwipe";
 import { CommentsPanel } from "../feed/Panels";
 import { formatPostTime, postCommentCount, postHot } from "./postData";
 import { tr } from "../../shared/i18n";
+import { isDemoOfflineSource } from "../../shared/lib/demoSource";
+import { LanHandoffIcon } from "../settings/lan/lanIcons";
+
+const LanHandoffModal = lazy(() => import("../settings/LanHandoffModal"));
 
 /* ================= 帖子列表 ================= */
 function showPostCategory(category: PostCategory) {
@@ -31,7 +35,9 @@ function showPostCategory(category: PostCategory) {
 }
 
 export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, lineEpoch, capabilities } = useStore();
+  const { push } = useNavigationActions();
+  const { lineEpoch, capabilities } = useSourceState();
+  const handleOpenPost = useCallback((id: number) => push({ kind: "post", id }), [push]);
   const { preferences, blockReason } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const [searching, setSearching] = useState(false);
@@ -78,6 +84,11 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
       : Promise.resolve({ items: [] as Post[], pagination: { page: next, pages: 1, size: 20, total: 0 } }),
   });
   const activeTabIndex = Math.max(0, categories.findIndex((c) => c.route === selectedRoute));
+  const tabRailRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const active = tabRailRef.current?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    active?.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+  }, [selectedRoute]);
   const tabSwipe = useTabSwipe<HTMLDivElement>({
     rootRef: scrollRef,
     tabIndex: activeTabIndex,
@@ -104,42 +115,46 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
           )}
         </div>
         {categories.length > 1 && (
-          <div className="ios-subpage-inner ios-channel-tabs pb-3 flex flex-wrap items-center gap-1.5">
+          <div ref={tabRailRef} className="ios-subpage-inner ios-channel-tabs pb-3 scroll-x flex flex-nowrap items-center gap-1.5">
             {categories.map((cat) => (
               <Button key={cat.route} aria-pressed={selectedRoute === cat.route}
                 onClick={() => setSelectedRoute(cat.route)}
-                className="ios-filter-pill">
+                className="ios-filter-pill shrink-0 whitespace-nowrap">
                 {cat.name}
               </Button>
             ))}
           </div>
         )}
       </div>
-      <div ref={scrollRef} data-posts-scroll aria-busy={loading} className="flex-1 scroll-y pt-3.5 pb-8"
+      <div ref={scrollRef} data-posts-scroll aria-busy={loading} style={{ touchAction: "pan-y" }} className="flex-1 scroll-y pt-3.5 pb-8"
         onPointerDown={tabSwipe.onPointerDown}
         onPointerUp={tabSwipe.onPointerUp}
         onPointerCancel={tabSwipe.onPointerCancel}
         onClickCapture={tabSwipe.onClickCapture}>
         {categoriesLoading ? (
-          <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
+          <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : categoriesErr ? (
           <Empty icon={<IFireF size={26} />} title={tr("posts.failedToLoadPostCategories")} sub={categoriesErr} action={tr("common.retry")} onAction={() => setCategoriesReload(n => n + 1)} />
         ) : !categoriesReady ? (
-          <Empty icon={<IFireF size={26} />} title={tr("posts.noPostCategoriesYet")} />
+          <Empty icon={<IFireF size={26} />} title={tr("posts.noPostCategoriesYet")} action={tr("common.refresh")} onAction={() => setCategoriesReload(n => n + 1)} />
         ) : items.length ? (
           <FilteredContent items={items} scopeKey="posts">{visible => (
-          <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-            {visible.map((p) => (
-              <MediaCard key={p.id} title={p.title} cover={p.cover} coverFallbacks={p.cover_fallbacks} subtitle={tr("common.views", fmt(p.hot))} onOpen={() => push({ kind: "post", id: p.id })} />
-            ))}
-          </div>
+          <VirtualMediaGrid
+            items={visible}
+            wide={wide}
+            scopeKey={`posts:${selectedRoute}`}
+            getKey={(p) => p.id}
+            renderItem={(p) => (
+              <MediaCard itemId={p.id} title={p.title} cover={p.cover} coverFallbacks={p.cover_fallbacks} coverRole="post" subtitle={tr("common.views", fmt(p.hot))} onOpenId={handleOpenPost} />
+            )}
+          />
           )}</FilteredContent>
         ) : loading ? (
-          <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
+          <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : err ? (
           <Empty icon={<IFireF size={26} />} title={tr("posts.failedToLoadPosts")} sub={err} action={tr("common.retry")} onAction={() => loadMore(true)} />
         ) : (
-          <Empty icon={<IFireF size={26} />} title={tr("posts.noPostsAvailable")} />
+          <Empty icon={<IFireF size={26} />} title={tr("posts.noPostsAvailable")} action={tr("common.refresh")} onAction={() => loadMore(true)} />
         )}
         <div ref={sentinel} className="h-10" aria-hidden="true" />
         {err && items.length > 0 && (
@@ -149,7 +164,7 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
           </div>
         )}
         {!loading && !err && items.length > 0 && page < pages && autoLoadPaused && <Button variant="secondary" onClick={() => loadMore()} className="w-full mt-3 text-[13px]">{tr("common.loadMore")}</Button>}
-        {loading && items.length > 0 && <div className="flex justify-center py-2"><Loader className="w-6 h-6 spinner" /></div>}
+        {loading && items.length > 0 && <div className="flex justify-center py-2"><Loader className="w-6 h-6" /></div>}
       </div>
       <ScrollEdgeButtons target={scrollRef} inset="page" active={!searching} />
       {searching && capabilities.search && <InplaceSearch kind="post" postLabel={tr("category.posts")} wide={wide} onClose={() => setSearching(false)} onOpenPost={(p) => push({ kind: "post", id: p.id })} />}
@@ -161,10 +176,20 @@ const isHtml = (s: string) => /<(p|div|br|img|h[1-6]|ul|ol|li|blockquote|span|st
 
 /* ================= 帖子详情（网页式浏览） ================= */
 export function PostDetail({ id, onBack, active = true }: { id: number; onBack: () => void; active?: boolean }) {
-  const {
-    toast, strictSecurity, muted, setMuted, volume, ambientGlow, balanceVolume, push, lineEpoch, accountScope,
-    isLiked, isFav, setLiked, setCollected, actionPending, activeSource, capabilities,
-  } = useStore();
+  const toast = useToast();
+  const { push } = useNavigationActions();
+  const { muted, setMuted, volume } = usePlaybackAudio();
+  const { strictSecurity, ambientGlow, balanceVolume, enhanceMode, enhanceStrength, backgroundPlay, autoPip } = usePreferences();
+  const { lineEpoch, activeSource, capabilities } = useSourceState();
+  const { accountScope, isLiked, isFav, setLiked, setCollected, actionPending } = useAccount();
+  const preferDirect = Boolean(capabilities.playback.mp4 && !capabilities.playback.hls);
+  const pictureEnhancement = useMemo(
+    () => ({ enabled: enhanceMode === "detail", strength: enhanceStrength }),
+    [enhanceMode, enhanceStrength],
+  );
+  useEffect(() => {
+    if (active && !preferDirect) preloadHls();
+  }, [active, preferDirect]);
   const { preferences, blockReason } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const [post, setPost] = useState<(Post & { content?: string; video_url?: string }) | null>(null);
@@ -172,8 +197,9 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
   const autoBackKey = useRef("");
   const [tagMenu, setTagMenu] = useState(false);
   const [commentsOpen, setCommentsOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
   const [loadedComments, setLoadedComments] = useState<{ id: number; total: number } | null>(null);
-  useEffect(() => { if (!active) { setTagMenu(false); setCommentsOpen(false); } }, [active]);
+  useEffect(() => { if (!active) { setTagMenu(false); setCommentsOpen(false); setHandoffOpen(false); } }, [active]);
   const currentPost = loadedId === id ? post : null;
   const blocked = filtering && currentPost ? blockReason(currentPost.tags) : null;
   const allowed = !filtering || (!!currentPost && !blocked);
@@ -188,7 +214,7 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
     toast(tr("posts.contentMatchedABlockedTagReturned"), "info");
     onBack();
   }, [active, filtering, currentPost, blocked, id, onBack, toast]);
-  useEffect(() => { if (!allowed) { setTagMenu(false); setCommentsOpen(false); } }, [allowed]);
+  useEffect(() => { if (!allowed) { setTagMenu(false); setCommentsOpen(false); setHandoffOpen(false); } }, [allowed]);
   const [err, setErr] = useState<string | null>(null);
   const [play, setPlay] = useState(false);
   /* 帖子详情里的 video_url 为空时，视频地址由 playback 接口下发；
@@ -199,10 +225,31 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
   const [reload, setReload] = useState(0);
   const [mediaRetry, setMediaRetry] = useState(0);
   const [mediaError, setMediaError] = useState("");
-  const [readProgress, setReadProgress] = useState(0);
-  const [downloadOpen, setDownloadOpen] = useState(false);
-  const { tasks: downloadTasks } = useDownloads();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const progressFillRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef(0);
+  const resetReadProgress = () => {
+    if (scrollRafRef.current) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = 0;
+    }
+    if (progressFillRef.current) progressFillRef.current.style.transform = "scaleX(0)";
+    if (progressBarRef.current) progressBarRef.current.setAttribute("aria-valuenow", "0");
+  };
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+  }, []);
+  const commentsSectionRef = useRef<HTMLElement>(null);
+  const modalCommentsOpen = isMobile && commentsOpen;
+  useEffect(() => {
+    if (isMobile || !commentsOpen) return;
+    const frame = requestAnimationFrame(() => {
+      const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      commentsSectionRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [commentsOpen]);
   /* 线路/代理事件只换 lineEpoch，不换帖子：已显示内容必须保留，后台刷新（issue #165）。
      清空重置只属于「换帖子/换账号/手动重试」，否则自动选线一切线整页就闪回加载态。 */
   const shownKeyRef = useRef("");
@@ -211,25 +258,33 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
   latestView.current = { loadedId, segs };
   const content = post?.content || "";
   const src = segs[seg] || "";
-  const postDownloadTask = src ? findTaskByUrl(downloadTasks, src) : undefined;
-  const postDownloadActive = postDownloadTask?.status === "downloading" || postDownloadTask?.status === "queued";
-  const postDownloadLabel = postDownloadTask
-    ? postDownloadTask.status === "done"
-      ? "已下载"
-      : postDownloadTask.status === "error" || postDownloadTask.status === "cancelled"
-        ? "下载失败"
-        : `${downloadProgressPct(postDownloadTask)}%`
-    : undefined;
-  const onDownloadPost = () => {
-    if (!src) return;
-    if (postDownloadTask && postDownloadTask.status !== "error" && postDownloadTask.status !== "cancelled") {
+  const { tasks: downloadTasks } = useDownloads();
+  const [downloadOpen, setDownloadOpen] = useState(false);
+  const curDownloadTask = src ? findTaskByUrl(downloadTasks, src) : undefined;
+  const downloadActive = curDownloadTask?.status === "downloading" || curDownloadTask?.status === "queued" || curDownloadTask?.status === "done";
+  const downloadLabel = curDownloadTask?.status === "downloading"
+    ? `${downloadProgressPct(curDownloadTask)}%`
+    : curDownloadTask?.status === "queued"
+      ? "排队"
+      : curDownloadTask?.status === "done"
+        ? "已下载"
+        : "下载";
+  const onDownloadCurrent = () => {
+    if (!src) {
+      toast("当前帖子暂无可下载视频", "info");
+      return;
+    }
+    if (curDownloadTask && curDownloadTask.status !== "error" && curDownloadTask.status !== "cancelled") {
       setDownloadOpen(true);
       return;
     }
-    const subtitle = segs.length > 1 ? `第${seg + 1}段` : undefined;
-    startDownload({ url: src, title: currentPost?.title || `帖子 #${id}`, subtitle })
-      .then(() => { toast("已加入下载队列", "ok"); setDownloadOpen(true); })
-      .catch((e) => toast(e instanceof Error ? e.message : "下载失败", "info", ACTION_TOAST_SLOT));
+    void startDownload({
+      url: src,
+      title: post?.title || `帖子 ${id}`,
+      subtitle: segs.length > 1 ? `第 ${seg + 1} 段` : undefined,
+    })
+      .then(() => toast("已加入后台下载", "ok"))
+      .catch((e) => toast(String(e), "info"));
   };
   // React 会在 HTML 属性对象身份变化时重写 innerHTML；滚动不能让配图重新加载。
   const articleHtml = useMemo(() => ({ __html: sanitizeHtml(content) }), [content, strictSecurity]);
@@ -251,11 +306,12 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
     const reset = shownKeyRef.current !== `${key}:${reload}`;
     shownKeyRef.current = `${key}:${reload}`;
     if (reset) {
-      setReadProgress(0);
+      resetReadProgress();
       scrollRef.current?.scrollTo(0, 0);
       setPost(null);
       setLoadedId(null);
       setTagMenu(false);
+      setCommentsOpen(false);
       setErr(null);
       setPlay(false);
       setSegs([]);
@@ -302,21 +358,33 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
     <Loader className="w-8 h-8 spinner" />
   </div>;
 
+  const gutterClass = `post-detail-gutter${isMobile ? " is-mobile" : ""}`;
+
   return (
     <div className="ios-page is-post-detail-page absolute inset-0 bg-bg flex flex-col">
       <div className="ios-subpage-header shrink-0" style={{ paddingTop: isMobile ? "var(--sat, 0px)" : 0 }}>
         <div className="ios-subpage-bar">
-          <Button aria-label={tr("common.back")} onClick={onBack} className={`ios-nav-btn ${isMobile ? "" : "-ml-2.5"}`}><IBack size={20} /></Button>
-          <span className="text-[16px] font-bold text-on">{tr("feed.articleDetails")}</span>
-          <Button disabled={!currentPost} onClick={() => { if (active && allowed) setTagMenu(true); }} className="ml-auto -mr-2 px-2.5 min-h-9 inline-flex items-center justify-end text-[13px] font-medium text-mut hover:text-on">{tr("posts.notInterested")}</Button>
+          <Button aria-label={tr("common.back")} onClick={onBack} className="ios-nav-btn"><IBack size={20} /></Button>
+          <span aria-hidden="true" className="w-9 h-9 rounded-[12px] bg-pc text-on-pc flex items-center justify-center shrink-0"><IFlame size={18} strokeWidth={1.9} /></span>
+          <div className="flex-1 min-w-0">
+            <h1 className="text-[17px] font-bold text-on leading-tight truncate">{tr("feed.articleDetails")}</h1>
+          </div>
+          <Button disabled={!currentPost} onClick={() => { if (active && allowed) setTagMenu(true); }} className={`-mr-2 px-2.5 ${isMobile ? "min-h-11" : "min-h-9"} inline-flex items-center justify-end text-[13px] font-medium text-mut hover:text-on shrink-0`}>{tr("posts.notInterested")}</Button>
         </div>
       </div>
 
-      <div role="progressbar" aria-label={tr("posts.readingProgress")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={readProgress} className="h-[2px] shrink-0 bg-transparent overflow-hidden"><div className="h-full bg-primary transition-[width] duration-100" style={{ width: `${readProgress}%` }} /></div>
-      <div ref={scrollRef} data-post-scroll className={`flex-1 scroll-y pb-8 ${isMobile ? "!px-0" : "pt-4"}`} onScroll={event => {
-        const el = event.currentTarget;
-        const range = el.scrollHeight - el.clientHeight;
-        setReadProgress(range > 0 ? Math.round(el.scrollTop / range * 100) : 100);
+      <div ref={progressBarRef} role="progressbar" aria-label={tr("posts.readingProgress")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={0} className="h-[2px] shrink-0 bg-transparent overflow-hidden"><div ref={progressFillRef} className="h-full w-full bg-primary" style={{ transformOrigin: "left center", transform: "scaleX(0)" }} /></div>
+      <div ref={scrollRef} data-post-scroll className={`post-detail-scroll flex-1 scroll-y ${isMobile ? "is-mobile" : ""}`} onScroll={() => {
+        if (scrollRafRef.current) return;
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = 0;
+          const el = scrollRef.current;
+          if (!el) return;
+          const range = el.scrollHeight - el.clientHeight;
+          const frac = range > 0 ? Math.max(0, Math.min(1, el.scrollTop / range)) : 1;
+          if (progressFillRef.current) progressFillRef.current.style.transform = `scaleX(${frac})`;
+          if (progressBarRef.current) progressBarRef.current.setAttribute("aria-valuenow", String(Math.round(frac * 100)));
+        });
       }}>
         {err ? (
           <Empty icon={<IFireF size={26} />} title={tr("common.loadFailed")} sub={err} action={tr("common.retry")} onAction={() => setReload(n => n + 1)} />
@@ -324,14 +392,24 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
           <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
         ) : (
           <>
-            <div data-post-media className={`relative w-full bg-black mx-auto ${isMobile ? "" : "rounded-[20px] overflow-hidden"}`} style={{ height: isMobile ? "min(48vh, 420px)" : "min(56vh, 560px)" }}>
+            <div data-post-media className={`post-detail-media relative w-full bg-black mx-auto ${isMobile ? "is-mobile" : "is-desktop"}`}>
               {play && src ? (
-                <Player src={src} scopeKey={id} poster={cover(currentPost.cover)} autoPlay active={active && !tagMenu && !commentsOpen} controls muted={muted} volume={isMobile ? 1 : volume}
-                  ambientGlow={ambientGlow} balanceVolume={balanceVolume}
-                  onToggleMute={() => setMuted((m) => !m)} diagnosticContext={{ video_id: id, active: active && !tagMenu && !commentsOpen }} className="w-full h-full"
-                  downloadLabel={postDownloadLabel}
-                  downloadActive={postDownloadActive}
-                  onDownload={onDownloadPost}
+                <Player src={src} preferDirect={preferDirect} scopeKey={id} poster={cover(currentPost.cover)} autoPlay active={active && !tagMenu && !modalCommentsOpen} backgroundPlay={backgroundPlay} autoPip={autoPip} controls muted={muted} volume={isMobile ? 1 : volume}
+                  ambientGlow={ambientGlow} pictureEnhancement={pictureEnhancement} balanceVolume={balanceVolume}
+                  mediaMeta={{
+                    title: currentPost.title,
+                    artist: currentPost.author?.name || "",
+                    album: activeSource?.name || "",
+                    posterUrl: cover(currentPost.cover),
+                    canPrev: seg > 0,
+                    canNext: seg < segs.length - 1,
+                    onPrev: seg > 0 ? () => setSeg((s) => Math.max(0, s - 1)) : undefined,
+                    onNext: seg < segs.length - 1 ? () => setSeg((s) => Math.min(segs.length - 1, s + 1)) : undefined,
+                  }}
+                  onToggleMute={() => setMuted((m) => !m)} diagnosticContext={{ video_id: id, active: active && !tagMenu && !modalCommentsOpen }} className="w-full h-full"
+                  onDownload={src ? onDownloadCurrent : undefined}
+                  downloadLabel={downloadLabel}
+                  downloadActive={downloadActive}
                   onEnded={() => {
                     /* 多段帖子视频：播完自动接下一段；末段保留播放器以便回拖或重看 */
                     if (seg < segs.length - 1) setSeg(seg + 1);
@@ -350,9 +428,9 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
               )}
               {resolving && !src && <div className="absolute inset-0 flex items-center justify-center gap-3 pointer-events-none bg-black/40 text-white"><Loader label={tr("posts.resolvingVideo")} /><span>{tr("posts.resolvingVideoPending")}</span></div>}
             </div>
-            {mediaError && !src && <div role="alert" className="flex flex-wrap items-center justify-center gap-3 px-4 py-3 text-[13px] text-danger"><span>{mediaError}</span><Button disabled={resolving} onClick={() => setMediaRetry(n => n + 1)} className="text-primary">{tr("posts.reResolve")}</Button></div>}
+            {mediaError && !src && <div role="alert" className={`${gutterClass} flex flex-wrap items-center justify-center gap-3 py-3 text-[13px] text-danger`}><span>{mediaError}</span><Button disabled={resolving} onClick={() => setMediaRetry(n => n + 1)} className="text-primary">{tr("posts.reResolve")}</Button></div>}
               {segs.length > 1 && (
-                <div role="group" aria-label={tr("posts.videoParts")} className="flex items-center gap-2 px-4 py-3 overflow-x-auto">
+                <div role="group" aria-label={tr("posts.videoParts")} className={`${gutterClass} flex items-center gap-2 py-3 overflow-x-auto`}>
                   {segs.map((_, i) => (
                     <Button aria-label={tr("posts.part", i + 1)} aria-pressed={i === seg} key={i} onClick={() => { setSeg(i); setPlay(true); }}
                       className="shrink-0 min-h-11 px-3 rounded-full text-[13px] font-semibold pressable"
@@ -364,8 +442,8 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
                   ))}
                 </div>
               )}
-            <div className={`${isMobile ? "px-4 pt-3.5" : "px-0 pt-5"} select-text`}>
-              <h1 className={`${isMobile ? "text-[18px]" : "text-[22px]"} font-bold text-on leading-snug`}>{currentPost.title}</h1>
+            <div className={`${gutterClass} post-detail-body ${isMobile ? "is-mobile" : ""} select-text`}>
+              <h1 className={`post-detail-title ${isMobile ? "is-mobile" : ""} font-bold text-on leading-snug`}>{currentPost.title}</h1>
               <div className="flex items-center gap-2 mt-2 text-[12px] text-mut">
                 {(() => {
                   const postTime = formatPostTime(currentPost);
@@ -409,16 +487,35 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
                     {capabilities.detail.comments && (() => {
                       const commentTotal = loadedComments?.id === id ? loadedComments.total : postCommentCount(currentPost);
                       return (
-                        <Button onClick={() => setCommentsOpen(true)} className="ios-filter-pill ios-post-action pressable">
+                        <Button
+                          aria-pressed={!isMobile ? commentsOpen : undefined}
+                          aria-expanded={!isMobile ? commentsOpen : undefined}
+                          onClick={() => setCommentsOpen((open) => (isMobile ? true : !open))}
+                          className="ios-filter-pill ios-post-action pressable"
+                        >
                           <IComment size={15} />
                           <span>{commentTotal > 0 ? fmt(commentTotal) : tr("common.comments")}</span>
                         </Button>
                       );
                     })()}
+                    {activeSource && !isDemoOfflineSource(activeSource) && (
+                      <Button
+                        type="button"
+                        onClick={() => setHandoffOpen(true)}
+                        className="ios-filter-pill ios-post-action pressable"
+                      >
+                        <LanHandoffIcon size={15} />
+                        <span>{tr("lan.handoffTitle")}</span>
+                      </Button>
+                    )}
                     {src && (
-                      <Button onClick={onDownloadPost} className="ios-filter-pill ios-post-action pressable">
-                        <IDownload size={15} className={postDownloadActive ? "text-emerald-400" : undefined} />
-                        <span>{postDownloadLabel ?? "下载"}</span>
+                      <Button
+                        type="button"
+                        onClick={onDownloadCurrent}
+                        className={`ios-filter-pill ios-post-action pressable${downloadActive ? " text-neon" : ""}`}
+                      >
+                        <IDownload size={15} />
+                        <span>{downloadLabel}</span>
                       </Button>
                     )}
                   </>;
@@ -429,18 +526,79 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
                   ? <div className="article-body mt-3.5" onClick={(e) => handleArticleClick(e, openSafeLink)} dangerouslySetInnerHTML={articleHtml} />
                   : <Surface className="mt-3.5 rounded-(--r-md) bg-s2 p-3.5 text-[14px] leading-relaxed text-on/80 whitespace-pre-wrap">{currentPost.content}</Surface>
               )}
+              {!isMobile && capabilities.detail.comments && commentsOpen && (
+                <section
+                  ref={commentsSectionRef}
+                  data-post-comments-inline=""
+                  aria-label={tr("common.comments")}
+                  className="mt-8 pt-6 border-t border-[var(--ios-edge)]"
+                >
+                  <div className="flex items-center gap-2 mb-3">
+                    <h2 className="text-[16px] font-bold text-on flex items-center gap-2">
+                      <IComment size={16} className="text-primary" />
+                      <span>{tr("common.comments")}</span>
+                    </h2>
+                    <span className="text-[12px] text-mut tabular-nums">
+                      {fmt(loadedComments?.id === id ? loadedComments.total : postCommentCount(currentPost))}
+                    </span>
+                    <Button
+                      onClick={() => setCommentsOpen(false)}
+                      aria-label={tr("common.close")}
+                      className="ml-auto ios-icon-button"
+                    >
+                      <IClose size={15} />
+                    </Button>
+                  </div>
+                  <Surface
+                    className="rounded-(--r-md) bg-s1 overflow-hidden flex flex-col"
+                    style={{
+                      height: loadedComments?.id === id && loadedComments.total === 0
+                        ? 220
+                        : "min(540px, 60vh)",
+                    }}
+                  >
+                    <CommentsPanel
+                      videoId={id}
+                      ep={1}
+                      total={loadedComments?.id === id ? loadedComments.total : postCommentCount(currentPost)}
+                      kind="post"
+                      bare
+                      onTotalChange={(count) => setLoadedComments({ id, total: count })}
+                      onClose={() => setCommentsOpen(false)}
+                    />
+                  </Surface>
+                </section>
+              )}
             </div>
           </>
         )}
       </div>
-      <ScrollEdgeButtons target={scrollRef} inset="page" active={active && !commentsOpen && !tagMenu} />
-      <Sheet open={commentsOpen && active} z="feed-panel-overlay" onClose={() => setCommentsOpen(false)}>
-        <div className="feed-comments-sheet">
-          <CommentsPanel videoId={id} ep={1} total={loadedComments?.id === id ? loadedComments.total : postCommentCount(currentPost)} kind="post"
-            onTotalChange={(count) => setLoadedComments({ id, total: count })} onClose={() => setCommentsOpen(false)} />
-        </div>
-      </Sheet>
-      <TagBlockMenu open={tagMenu && active} tags={currentPost?.tags || []} onClose={() => setTagMenu(false)} onSettings={() => push({ kind: "settings", section: "内容偏好" })} />
+      <ScrollEdgeButtons target={scrollRef} inset="page" active={active && !modalCommentsOpen && !tagMenu} />
+      {isMobile && (
+        <Sheet open={commentsOpen && active} z="feed-panel-overlay" onClose={() => setCommentsOpen(false)}>
+          <div className="feed-comments-sheet">
+            <CommentsPanel videoId={id} ep={1} total={loadedComments?.id === id ? loadedComments.total : postCommentCount(currentPost)} kind="post"
+              onTotalChange={(count) => setLoadedComments({ id, total: count })} onClose={() => setCommentsOpen(false)} />
+          </div>
+        </Sheet>
+      )}
+      <TagBlockMenu open={tagMenu && active} tags={currentPost?.tags || []} onClose={() => setTagMenu(false)} onSettings={() => push({ kind: "settings", section: "content" })} />
+      {handoffOpen && activeSource && !isDemoOfflineSource(activeSource) && currentPost && (
+        <Suspense fallback={null}>
+          <LanHandoffModal
+            open={handoffOpen && active}
+            onClose={() => setHandoffOpen(false)}
+            payload={{
+              sourceId: activeSource.id,
+              kind: "post",
+              id,
+              title: currentPost.title || null,
+              ep: null,
+              positionSecs: null,
+            }}
+          />
+        </Suspense>
+      )}
       <DownloadSheet open={downloadOpen && active} onClose={() => setDownloadOpen(false)} />
     </div>
   );

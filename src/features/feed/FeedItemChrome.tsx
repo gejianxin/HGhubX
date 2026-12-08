@@ -1,8 +1,8 @@
-import type { Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, SetStateAction } from "react";
+import type { Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, ReactNode, SetStateAction } from "react";
 import { Button } from "../../shared/ui/ios/controls";
-import { fmt, fmtTime } from "../../shared/api/api";
+import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
-import { useStore, type Toast } from "../../shared/model/store";
+import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
 import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
 import { BufferingIndicator, PlaybackProgress, playbackLockRightInset, type PlaybackClock } from "../playback";
 import {
@@ -10,13 +10,15 @@ import {
   IHeart, IHeartF, IList, ILockF, IMore, IPlayF, IStar, IStarF, IVertSwap, IVol, IVolMute,
 } from "../../shared/ui/icons";
 import { CurrentVideoTags } from "./CurrentVideoTags";
+import { ScrubTimePill, type ScrubPreviewStore } from "./scrubPreviewStore";
 import { useTagHint } from "./useTagHint";
 import type { FeedMeta } from "./useFeedActions";
 import type { FeedPanel } from "./useFeedViewport";
 import "../../styles/video-details.css";
 import { tr } from "../../shared/i18n";
-import { hasPlaybackCapability } from "../../shared/lib/demoSource";
+import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
+import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
 function MobileTagHint() {
   const tagHint = useTagHint();
@@ -30,6 +32,7 @@ function MobileTagHint() {
 
 type Props = {
   isActive: boolean;
+  pageActive?: boolean;
   isDesktop: boolean;
   fs: boolean;
   clean: boolean;
@@ -46,9 +49,10 @@ type Props = {
   duration: number;
   meta: FeedMeta;
   post?: Post;
-  hevcUrl: string;
-  preferHevc: boolean;
-  setPreferHevc: (v: boolean) => void;
+  hevcUrl?: string;
+  preferHevc?: boolean;
+  setPreferHevc?: (v: boolean) => void;
+  desktopScrubbing?: boolean;
   landscapeVideo: boolean;
   capsuleOn: boolean;
   zoom: { s: number; x: number; y: number; g: boolean };
@@ -64,9 +68,11 @@ type Props = {
   onTogglePlay: () => void;
   waiting: boolean;
   err: string;
-  scrub: { pct: number; target: number } | null;
+  scrubbing?: boolean;
+  scrubPreview?: ScrubPreviewStore;
+  scrub?: { pct: number; target: number } | null;
+  barPct?: number | null;
   barRef: MutableRefObject<HTMLDivElement | null>;
-  barPct: number | null;
   playbackClock: PlaybackClock;
   onBack?: () => void;
   enterFs: (landscape: boolean) => void;
@@ -88,24 +94,26 @@ type Props = {
   onBarMove: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onBarUp: (e: ReactPointerEvent<HTMLDivElement>, cancelled?: boolean) => void;
   onRetryStream: () => void;
-  toast: (msg: string, icon?: Toast["icon"]) => void;
+  onDownload?: () => void;
   downloadLabel?: string;
   downloadActive?: boolean;
-  onDownload?: () => void;
+  toast?: (msg: string, icon?: Toast["icon"]) => void;
+  topTools?: ReactNode;
 };
 
 export default function FeedItemChrome({
-  isActive, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
-  curEp, duration, meta, post, hevcUrl, preferHevc, setPreferHevc,
+  isActive, pageActive = true, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
+  curEp, duration, meta, post, desktopScrubbing = false,
   landscapeVideo, capsuleOn, zoom, setZoom,
   liked, collected, likePending, collectPending, heartBurst, likeCount, collectCount,
-  paused, onTogglePlay, waiting, err, scrub, barRef, barPct, playbackClock,
+  paused, onTogglePlay, waiting, err, scrubbing: isScrubbing, scrubPreview, scrub = null, barPct = null, barRef, playbackClock,
   onBack, enterFs, stepDir, canStep, onLike, onFav, setPanel, openTag, openTagMenu, onOpenAuthor,
   muted, onToggleMuted, swipeEnabled, swipeEp, onToggleSwipe, onLock,
-  onBarDown, onBarMove, onBarUp, onRetryStream, toast,
-  downloadLabel, downloadActive, onDownload,
+  onBarDown, onBarMove, onBarUp, onRetryStream, onDownload, downloadLabel, downloadActive, topTools,
 }: Props) {
-  const { capabilities, hiddenPlaybackButtons, push } = useStore();
+  const { capabilities, activeSource } = useSourceState();
+  const { hiddenPlaybackButtons } = usePreferences();
+  const { push } = useNavigationActions();
   const isHidden = (button: PlaybackButton) => !isDesktop
     && !isPlaybackButtonAlwaysVisible(button)
     && hiddenPlaybackButtons.includes(button);
@@ -124,8 +132,10 @@ export default function FeedItemChrome({
   const showEpisodeControl = kind !== "video" || !capabilities.detail.episodes || !isHidden("episodePicker");
   const showPlaybackDock = showEpisodeControl || !isHidden("mute") ||
     (swipeEnabled && capabilities.detail.episodes && !isHidden("swipeEpisode")) || !isHidden("fullscreen");
-  const activePct = barPct ?? (scrub ? scrub.pct / 100 : null);
-  const scrubbing = isActive && activePct !== null;
+  const legacyPct = barPct ?? (scrub ? scrub.pct / 100 : null);
+  const scrubbing = isActive && (isScrubbing ?? legacyPct !== null);
+  const effectiveActive = isActive && pageActive;
+  const progressActive = effectiveActive && (!idle || scrubbing);
 
   return (
     <>
@@ -143,21 +153,33 @@ export default function FeedItemChrome({
       {!fs && !clean && mode === "context" ? (
         isDesktop ? (
           <div className="desktop-context-header">
-            <Button onClick={onBack} aria-label={tr("common.back")}><IBack size={17} /></Button>
+            <Button onClick={onBack} aria-label={tr("common.back")} title={tr("common.back")}><IBack size={17} /></Button>
             <span>{title}</span>
             <small>{index + 1} / {effectiveLength}</small>
           </div>
         ) : (
-          <div className="mobile-idle-chrome feed-context-top-bar absolute inset-x-0 z-20 flex items-center gap-2 pointer-events-none"
-            style={{ top: "calc(var(--sat, 0px) + 8px)", paddingLeft: "calc(var(--sal, 0px) + 10px)", paddingRight: "calc(var(--feed-sar, var(--sar, 0px)) + 164px)" }}>
-            <Button onClick={onBack} aria-label={tr("common.back")} className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1 pointer-events-auto"><IBack size={20} /></Button>
-            <span className="text-[15px] font-semibold hg-ink hg-ov-shadow truncate">{title}</span>
-          </div>
+          <>
+            <div className="mobile-idle-chrome mobile-feed-top-scrim" aria-hidden="true" />
+            <div className={`mobile-idle-chrome feed-context-top-bar absolute inset-x-0 z-30 flex items-center justify-between gap-2 pointer-events-none${topTools ? " has-inline-tools" : ""}`}
+              style={{
+                top: "calc(var(--sat, 0px) + 8px)",
+                paddingLeft: "calc(var(--sal, 0px) + 10px)",
+                paddingRight: topTools
+                  ? "calc(var(--feed-sar, var(--sar, 0px)) + 12px)"
+                  : "calc(var(--feed-sar, var(--sar, 0px)) + 164px)",
+              }}>
+              <div className="flex items-center gap-2 flex-1 min-w-0 pointer-events-none">
+                <Button onClick={onBack} aria-label={tr("common.back")} className="hg-chip w-10 h-10 rounded-full flex items-center justify-center pressable elev-1 pointer-events-auto shrink-0"><IBack size={20} /></Button>
+                <span className="text-[15px] font-semibold hg-ink hg-ov-shadow truncate">{title}</span>
+              </div>
+              {topTools}
+            </div>
+          </>
         )
       ) : null}
       {!fs && !clean && !isDesktop && mode === "context" && (
         <span className="mobile-idle-chrome feed-position-pill absolute z-20 px-2.5 py-1 rounded-full hg-chip text-[12px] font-semibold tabular-nums"
-          style={{ top: "calc(var(--sat, 0px) + 52px)", left: "calc(var(--sal, 0px) + 12px)", color: "rgba(255,255,255,.94)" }}>
+          style={{ top: "calc(var(--sat, 0px) + 56px)", left: "calc(var(--sal, 0px) + 12px)", color: "rgba(255,255,255,.94)" }}>
           {index + 1} / {effectiveLength}
         </span>
       )}
@@ -188,31 +210,31 @@ export default function FeedItemChrome({
 
       {/* Mobile social actions and the playback settings entry. */}
       {!fs && !clean && !isDesktop && (
-        <div className="mobile-idle-chrome mobile-video-action-rail absolute z-30 flex flex-col items-center gap-[10px]"
+        <div className="mobile-idle-chrome mobile-video-action-rail absolute z-30 flex flex-col items-center gap-[10px] pointer-events-none"
           style={{ right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)", bottom: `calc(var(--mobile-feed-sab, var(--sab, 0px)) + ${bottomInset}px + var(--mobile-action-rail-clearance, 108px))` }}>
           {!isHidden("like") && <Button onClick={() => void onLike()} disabled={likePending} aria-busy={likePending} className="mobile-action-like flex flex-col items-center gap-1 pressable" aria-pressed={liked} aria-label={tr("common.likes")}>
             {liked ? <IHeartF size={27} className="text-neon" /> : <IHeart size={27} className="hg-ink hg-ov-shadow" />}
-            <span className="text-[12px] text-white/90 tabular-nums">{fmt(likeCount)}</span>
+            <span className="text-[12px] text-white/95 hg-ov-shadow-strong tabular-nums">{fmt(likeCount)}</span>
           </Button>}
           {!isHidden("favorite") && <Button onClick={() => void onFav()} disabled={collectPending} aria-busy={collectPending} className="mobile-action-favorite flex flex-col items-center gap-1 pressable" aria-pressed={collected} aria-label={tr("common.favorites")}>
             {collected ? <IStarF size={27} className="hg-gold" /> : <IStar size={27} className="hg-ink hg-ov-shadow" />}
-            <span className="text-[12px] text-white/90 tabular-nums">{fmt(collectCount)}</span>
+            <span className="text-[12px] text-white/95 hg-ov-shadow-strong tabular-nums">{fmt(collectCount)}</span>
           </Button>}
           {capabilities.detail.comments && !isHidden("comments") && (
             <Button onClick={() => setPanel("comments")} className="mobile-action-comments flex flex-col items-center gap-1 pressable" aria-label={tr("feed.commentsWithValue", fmt(meta.comment))}>
               <IComment size={27} className="hg-ink hg-ov-shadow" />
-              <span className="text-[12px] text-white/90 tabular-nums">{fmt(meta.comment)}</span>
+              <span className="text-[12px] text-white/95 hg-ov-shadow-strong tabular-nums">{fmt(meta.comment)}</span>
             </Button>
           )}
           {onDownload && (
             <Button onClick={onDownload} className="mobile-action-download flex flex-col items-center gap-1 pressable" aria-label={downloadLabel ?? "下载"}>
-              <IDownload size={26} className={downloadActive ? "text-emerald-400 hg-ov-shadow" : "hg-ink hg-ov-shadow"} />
-              <span className="text-[12px] hg-ink-2 hg-ov-shadow">{downloadLabel ?? "下载"}</span>
+              <IDownload size={26} className={downloadActive ? "text-neon" : "hg-ink hg-ov-shadow"} />
+              <span className={`text-[12px] hg-ov-shadow-strong ${downloadActive ? "text-neon" : "hg-ink-2"}`}>{downloadLabel ?? "下载"}</span>
             </Button>
           )}
           <Button onClick={() => setPanel("more")} className="mobile-action-more flex flex-col items-center gap-1 pressable" aria-label={tr("feed.morePlaybackSettings")}>
             <IMore size={26} className="hg-ink hg-ov-shadow" />
-            <span className="text-[12px] hg-ink-2 hg-ov-shadow">{tr("common.more")}</span>
+            <span className="text-[12px] hg-ink-2 hg-ov-shadow-strong">{tr("common.more")}</span>
           </Button>
         </div>
       )}
@@ -221,16 +243,16 @@ export default function FeedItemChrome({
       {!fs && !clean && isDesktop && (
         <div className="absolute z-20 flex flex-col items-center desktop-social">
           <div className="desktop-browse-inline">
-            <Button onClick={() => stepDir(-1)} disabled={!canStep(-1)} aria-label={tr("feed.previous")} title={tr("feed.previous2")}>
+            <Button onClick={() => stepDir(-1)} disabled={!canStep(-1)} aria-label={tr("feed.previous")} data-tooltip={tr("feed.previous2")}>
               <IChevronUp size={19} strokeWidth={1.8} />
             </Button>
-            <Button onClick={() => stepDir(1)} disabled={!canStep(1)} aria-label={tr("feed.next")} title={tr("feed.next2")}>
+            <Button onClick={() => stepDir(1)} disabled={!canStep(1)} aria-label={tr("feed.next")} data-tooltip={tr("feed.next2")}>
               <IChevronDown size={19} strokeWidth={1.8} />
             </Button>
             <small>{String(index + 1).padStart(2, "0")} / {String(effectiveLength).padStart(2, "0")}</small>
           </div>
 
-          <Button onClick={() => void onLike()} disabled={likePending} aria-busy={likePending} aria-label={tr("common.likes")} className="flex flex-col items-center gap-1 pressable" aria-pressed={liked}>
+          <Button onClick={() => void onLike()} disabled={likePending} aria-busy={likePending} aria-label={tr("common.likes")} data-tooltip={`${tr("common.likes")} L`} className="flex flex-col items-center gap-1 pressable" aria-pressed={liked}>
             <span key={heartBurst} className={heartBurst ? "a-pop" : ""}>
               {liked ? <IHeartF size={30} className="text-neon" /> : <IHeart size={30} className="text-white tsh" />}
             </span>
@@ -238,27 +260,27 @@ export default function FeedItemChrome({
           </Button>
 
           {capabilities.detail.comments && (
-            <Button onClick={() => setPanel("comments")} aria-label={tr("feed.commentsWithValue", fmt(meta.comment))} className="flex flex-col items-center gap-1 pressable">
+            <Button onClick={() => setPanel("comments")} aria-label={tr("feed.commentsWithValue", fmt(meta.comment))} data-tooltip={`${tr("common.comments")} C`} className="flex flex-col items-center gap-1 pressable">
               <IComment size={27} className="text-white tsh" />
               <span className="text-[12px] text-white/90 tabular-nums">{fmt(meta.comment)}</span>
             </Button>
           )}
 
-          <Button onClick={() => void onFav()} disabled={collectPending} aria-busy={collectPending} aria-label={tr("common.favorites")} className="flex flex-col items-center gap-1 pressable" aria-pressed={collected}>
+          <Button onClick={() => void onFav()} disabled={collectPending} aria-busy={collectPending} aria-label={tr("common.favorites")} data-tooltip={`${tr("common.favorites")} S`} className="flex flex-col items-center gap-1 pressable" aria-pressed={collected}>
             {collected ? <IStarF size={27} className="hg-gold" /> : <IStar size={27} className="hg-ink hg-ov-shadow" />}
             <span className="text-[12px] text-white/90 tabular-nums">{fmt(collectCount)}</span>
           </Button>
 
           {kind === "video" && capabilities.detail.episodes && (
-            <Button onClick={() => setPanel("episodes")} aria-label={tr("common.episodes")} className="flex flex-col items-center gap-1 pressable">
+            <Button onClick={() => setPanel("episodes")} aria-label={tr("common.episodes")} data-tooltip={`${tr("common.episodes")} E`} className="flex flex-col items-center gap-1 pressable">
               <IList size={26} className="text-white tsh" />
               <span className="text-[12px] text-white/90">{tr("common.episodes")}</span>
             </Button>
           )}
           {onDownload && (
-            <Button onClick={onDownload} aria-label={downloadLabel ?? "下载"} className="flex flex-col items-center gap-1 pressable">
-              <IDownload size={25} className={downloadActive ? "text-emerald-400 tsh" : "text-white tsh"} />
-              <span className="text-[12px] text-white/90">{downloadLabel ?? "下载"}</span>
+            <Button onClick={onDownload} aria-label={downloadLabel ?? "下载"} data-tooltip={downloadLabel ?? "下载"} className="flex flex-col items-center gap-1 pressable">
+              <IDownload size={26} className={downloadActive ? "text-neon" : "text-white tsh"} />
+              <span className={`text-[12px] ${downloadActive ? "text-neon" : "text-white/90"}`}>{downloadLabel ?? "下载"}</span>
             </Button>
           )}
         </div>
@@ -268,7 +290,7 @@ export default function FeedItemChrome({
       {!fs && !clean && isDesktop && (
         <>
           <div className="desktop-feed-bottom-scrim" aria-hidden="true" />
-          <div className="desktop-video-meta">
+          <div className="desktop-video-meta" data-scrubbing={desktopScrubbing ? "true" : undefined}>
             <div className="flex items-center gap-2 min-w-0">
               {!!meta.author && (canOpenAuthor ? (
                 <Button type="button" onClick={handleOpenAuthor} aria-label={tr("account.openSProfile", meta.author)}
@@ -288,13 +310,6 @@ export default function FeedItemChrome({
                 <span className="shrink-0 px-1.5 py-px rounded-md text-[12px] font-bold text-white"
                   style={{ background: "rgba(255,255,255,.16)" }}>{tr("feed.epWithValue", curEp, episodes.length)}</span>
               ))}
-              {hevcUrl && (
-                <Button type="button" aria-pressed={preferHevc}
-                  onClick={() => { setPreferHevc(!preferHevc); toast(preferHevc ? tr("feed.switchedBackToStandardQuality") : tr("feed.switchedToHdHevc"), "ok"); }}
-                  className={`shrink-0 min-h-0 h-[18px] px-1.5 rounded-md text-[12px] font-bold flex items-center pressable transition-colors ${preferHevc ? "bg-white text-[#191919]" : "text-white border border-white/30"}`}>
-                  {preferHevc ? "HD" : tr("feed.sd")}
-                </Button>
-              )}
               {!!meta.score && (
                 <span className="shrink-0 text-[12px] font-bold hg-gold hg-ov-shadow">{tr("feed.pts", meta.score.toFixed(1))}</span>
               )}
@@ -304,14 +319,27 @@ export default function FeedItemChrome({
 
             {meta.desc && <p className="mt-1 text-[12px] leading-relaxed hg-ink-4 clamp-1">{meta.desc}</p>}
             <div className="mt-2 flex flex-wrap gap-2">
-              <Button aria-label={tr("feed.videoDetails")} onClick={() => setPanel("detail")} className="desktop-detail-chip min-h-11 px-4 rounded-full hg-chip text-[12px] inline-flex items-center gap-1">{tr("feed.detailsAndTags")}<IChevR size={13} />
+              <Button aria-label={tr("feed.videoDetails")} data-tooltip={`${tr("feed.details")} D`} onClick={() => setPanel("detail")} className="desktop-detail-chip min-h-11 px-4 rounded-full hg-chip text-[12px] inline-flex items-center gap-1">{tr("feed.detailsAndTags")}<IChevR size={13} />
               </Button>
+              {activeSource && !isDemoOfflineSource(activeSource) && (
+                <Button
+                  type="button"
+                  aria-label={tr("lan.handoffTitle")}
+                  data-tooltip={tr("lan.handoffTitle")}
+                  onClick={() => window.dispatchEvent(new Event("hg:feed-handoff"))}
+                  className="desktop-detail-chip min-h-11 px-4 rounded-full hg-chip text-[12px] inline-flex items-center gap-1.5"
+                >
+                  <LanHandoffIcon size={14} />
+                  <span>{tr("lan.handoffTitle")}</span>
+                </Button>
+              )}
             </div>
           </div>
         </>
       )}
 
       {/* 移动端：标题 + 详情标签 + 底部进度条（横拖画面或直拖底栏时统一突出显示下方进度条，不在屏幕中央叠进度条） */}
+      {!fs && !clean && !isDesktop && <div className="mobile-idle-chrome mobile-feed-bottom-scrim" aria-hidden="true" />}
       {!fs && !isDesktop && (!clean || scrubbing) && (
         <div className={`mobile-feed-bottom-chrome absolute inset-x-0 z-20 pointer-events-none ${scrubbing ? "" : "mobile-idle-chrome"}`}
           style={{ bottom: `calc(var(--mobile-feed-sab, var(--sab, 0px)) + ${bottomInset}px)` }}>
@@ -321,8 +349,8 @@ export default function FeedItemChrome({
                 {!!meta.author && (canOpenAuthor ? (
                   <div className="min-w-0">
                     <Button type="button" onClick={handleOpenAuthor} aria-label={tr("account.openSProfile", meta.author)}
-                      className="mobile-video-author mobile-video-author-btn truncate pressable">
-                      @{meta.author}
+                      className="mobile-video-author mobile-video-author-btn pressable">
+                      <span className="truncate">@{meta.author}</span>
                     </Button>
                   </div>
                 ) : (
@@ -354,37 +382,32 @@ export default function FeedItemChrome({
                 marginLeft: "calc(var(--sal, 0px) + 16px)",
                 marginRight: "calc(var(--feed-sar, var(--sar, 0px)) + 16px)",
               }}
-              onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)}>
+              onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)} onLostPointerCapture={(e) => onBarUp(e, true)}>
               <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 rounded-full overflow-hidden"
                 style={{
                   height: scrubbing ? 6 : 2,
-                  background: scrubbing ? "rgba(255,255,255,.3)" : "rgba(255,255,255,.14)",
-                  boxShadow: scrubbing ? "0 2px 10px rgba(0,0,0,.48)" : "none",
+                  background: scrubbing ? "rgba(255,255,255,.36)" : "rgba(255,255,255,.28)",
+                  boxShadow: scrubbing ? "0 2px 10px rgba(0,0,0,.48)" : "0 1px 4px rgba(0,0,0,.45)",
                   transition: "height .16s cubic-bezier(.2,0,0,1), background-color .16s ease, box-shadow .16s ease",
                 }}>
-                <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} className="h-full rounded-full"
+                <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={progressActive} className="h-full rounded-full"
                   style={{
-                    background: scrubbing ? "#fff" : "rgba(255,255,255,.32)",
-                    boxShadow: scrubbing ? "0 0 10px rgba(255,255,255,.55)" : "none",
-                    transition: scrubbing ? "none" : "width .25s linear, background-color .16s ease",
+                    background: scrubbing ? "var(--dyn-video-accent, #fff)" : "var(--dyn-video-accent-soft, rgba(255,255,255,.72))",
+                    boxShadow: scrubbing ? "0 0 10px var(--dyn-video-accent-glow, rgba(255,255,255,.55))" : "none",
+                    transition: scrubbing ? "none" : "background-color .16s ease",
                   }} />
               </div>
-              <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} position
-                className="absolute top-1/2 rounded-full bg-white pointer-events-none"
+              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={progressActive} position
+                className="absolute top-1/2 rounded-full pointer-events-none"
                 style={{
                   width: scrubbing ? 14 : 7,
                   height: scrubbing ? 14 : 7,
+                  background: "var(--dyn-video-accent, #fff)",
                   transform: "translate(-50%, -50%)",
-                  boxShadow: scrubbing ? "0 0 0 4px rgba(255,255,255,.24), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
-                  transition: scrubbing ? "width .14s ease, height .14s ease, box-shadow .14s ease" : "left .25s linear, width .14s ease, height .14s ease, box-shadow .14s ease",
+                  boxShadow: scrubbing ? "0 0 0 4px var(--dyn-video-accent-ring, rgba(255,255,255,.24)), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
+                  transition: "width .14s ease, height .14s ease, box-shadow .14s ease, background-color .16s ease",
                 }} />
-              {scrubbing && activePct !== null && (
-                <div className="absolute left-1/2 -translate-x-1/2 -top-9 px-3 py-1 rounded-full hg-chip-strong backdrop-blur-md text-[13px] font-bold tabular-nums whitespace-nowrap pointer-events-none elev-2"
-                  style={{ boxShadow: "0 4px 16px rgba(0,0,0,.45), inset 0 0 0 1px rgba(255,255,255,.14)" }}>
-                  <span className="text-white">{fmtTime(activePct * (duration || 0))}</span>
-                  <span className="hg-ink-4 font-medium"> / {fmtTime(duration)}</span>
-                </div>
-              )}
+              {scrubbing && <ScrubTimePill previewStore={scrubPreview} fallbackPct={legacyPct} duration={duration} />}
             </div>}
             {!clean && showPlaybackDock && <div className={mode === "home" && kind === "video" ? "mobile-playback-dock mobile-playback-dock-home" : "mobile-playback-dock"}>
               {showEpisodeControl && (kind === "video" && capabilities.detail.episodes ? <Button aria-label={episodes.length ? tr("feed.episodesTotal", episodes.length) : tr("common.episodes")} onClick={() => setPanel("episodes")} className="mobile-playback-episodes">
@@ -429,16 +452,16 @@ export default function FeedItemChrome({
           </Button>
         </div>
       )}
-      {isActive && !playbackDisabled && waiting && !err && !paused && (
+      {effectiveActive && !playbackDisabled && waiting && !err && !paused && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-          <BufferingIndicator />
+          <BufferingIndicator active={effectiveActive} />
         </div>
       )}
       {isActive && err && (
         <div className="absolute inset-0 z-20 flex items-center justify-center pb-[18%] px-4 pointer-events-none">
           <div className="max-w-[min(320px,calc(100vw-32px))] rounded-[22px] px-6 py-5 flex flex-col items-center gap-3 text-[14px] text-white/95 border border-white/15 backdrop-blur-md shadow-2xl pointer-events-auto" style={{ background: "rgba(24,24,28,.82)" }}>
             <span className="font-semibold">{tr("feed.videoTemporarilyUnavailable")}</span>
-            <span className="text-[12px] text-white/70 max-w-[240px] text-center break-all">{err}</span>
+            <span className="text-[12px] text-white/75 max-w-[268px] leading-relaxed text-center break-words">{err}</span>
             <Button className="mt-1 min-h-10 px-6 rounded-full bg-white text-[#191919] text-[13.5px] font-semibold pressable" onClick={onRetryStream}>{tr("common.retry")}</Button>
             <ErrorRecoveryActions variant="overlay" />
           </div>

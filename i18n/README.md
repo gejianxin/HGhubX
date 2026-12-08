@@ -36,9 +36,9 @@ HGhubX 采用**纯语义键引用 + 统一基准模板**架构：所有界面文
    - 单文件 ≤ `512 KB`，无 BOM UTF-8，禁止重复 JSON 键；
    - `messages` 键须全部符合点分语义键格式且存在于 `i18n/packs/zh-CN.json`；
    - 占位符（`{0}`、`{1}`）须与 `i18n/packs/zh-CN.json` 对应基准文案严格一致；
-   - 禁止在译文中新增基准文案不存在的 URL、域名、脚本标签或控制／BiDi 混淆字符；
+   - 禁止在译文中新增基准文案不存在的 URL、域名、脚本标签或控制/BiDi 混淆字符；
    - 含 `HGhubX` 与 `PolyForm Noncommercial 1.0.0` 的品牌及许可条款须保留原文标识；
-   - 新语言包覆盖率须 ≥ `30%`，允许未翻译条目直接省略（运行期自动回退简体中文模板），且禁止编造基准模板中不存在的键；
+   - 新语言包覆盖率须 ≥ `30%`，允许未翻译条目直接省略（非中文语言包运行期自动回退英语，中文变体回退简体中文模板），且禁止编造基准模板中不存在的键；
    - `name` 须为以英文字母开头的英文语言名（如 `Chinese (Traditional)`、`Japanese`、`Thai`），用于客户端跨语言识别与 A–Z 排序；
    - `dir` 当前仅开放 `"ltr"`。
 
@@ -61,7 +61,7 @@ pnpm i18n:apply th --bump patch
 # 4. 本地快速校验（与 CI 100% 同源，耗时 < 1 秒）
 pnpm i18n:check th
 
-# 5. 可选：在浏览器实时预览桌面／手机／TV 排版（免编译 Rust）
+# 5. 可选：在浏览器实时预览桌面/手机/TV 排版（免编译 Rust）
 pnpm i18n:preview th
 ```
 
@@ -71,5 +71,5 @@ pnpm i18n:preview th
 
 ## 方式二：零本地环境（GitHub 网页直接提交）
 
-- **增量修词／补翻**：直接在 GitHub 网页编辑 `i18n/packs/<locale>.json` 发起 PR 即可（键序与缩进仅作非阻断提示，不会因格式卡住提交）。
+- **增量修词/补翻**：直接在 GitHub 网页编辑 `i18n/packs/<locale>.json` 发起 PR 即可（键序与缩进仅作非阻断提示，不会因格式卡住提交）。
 - **新增整套语言**：从官方 `i18n-packs` Release 下载最新 `template.v2.json`（或参考仓库内 [`i18n/packs/zh-CN.json`](packs/zh-CN.json) 与 [`i18n/packs/en.json`](packs/en.json)），整理为扁平 9 字段 `hghubx-i18n-pack/v2` JSON 后直接在网页新建 `i18n/packs/<locale>.json` 提交 PR。

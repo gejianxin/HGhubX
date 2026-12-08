@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { tr } from "../i18n";
+import { mergeContentTagLists } from "../lan/merge";
 
 export type ContentPreferences = { blockedTags: string[]; pinnedTags: string[]; paused: boolean; hideUntagged: boolean };
 export const CONTENT_PREFERENCES_KEY = "hghubx_content_preferences_v1";
@@ -49,6 +50,21 @@ function tagIndex(preferences: ContentPreferences) {
     tagIndexes.set(preferences, index);
   }
   return index;
+}
+
+const pinnedSets = new WeakMap<ContentPreferences, ReadonlySet<string>>();
+function pinnedSet(preferences: ContentPreferences): ReadonlySet<string> {
+  let set = pinnedSets.get(preferences);
+  if (!set) {
+    const next = new Set<string>();
+    for (const tag of preferences.pinnedTags) {
+      const key = normalizeTag(tag);
+      if (key) next.add(key);
+    }
+    pinnedSets.set(preferences, next);
+    set = next;
+  }
+  return set;
 }
 
 export function blockReason(tags: readonly string[] | undefined, preferences: ContentPreferences): string | null {
@@ -102,7 +118,7 @@ const actions = {
   togglePinnedTag(tag: string) {
     const name = displayTag(tag), key = normalizeTag(name);
     if (!name || !key || name.length > MAX_TAG_LENGTH) return;
-    const exists = snapshot.preferences.pinnedTags.some(item => normalizeTag(item) === key);
+    const exists = pinnedSet(snapshot.preferences).has(key);
     update({
       ...snapshot.preferences,
       pinnedTags: exists
@@ -114,18 +130,24 @@ const actions = {
   setHideUntagged(hideUntagged: boolean) { if (typeof hideUntagged === "boolean") update({ ...snapshot.preferences, hideUntagged }); },
   clearBlockedTags() { update({ ...snapshot.preferences, blockedTags: [] }); },
   isTagBlocked(tag: string) { return tagIndex(snapshot.preferences).has(normalizeTag(tag)); },
-  isTagPinned(tag: string) { return snapshot.preferences.pinnedTags.some(item => normalizeTag(item) === normalizeTag(tag)); },
+  isTagPinned(tag: string) { return pinnedSet(snapshot.preferences).has(normalizeTag(tag)); },
   blockReason(tags: readonly string[] | undefined) { return blockReason(tags, snapshot.preferences); },
 };
 
-export function mergeContentPreferences(incoming: Partial<ContentPreferences> | null | undefined): void {
+export function mergeContentPreferences(
+  incoming: Partial<ContentPreferences> | null | undefined,
+  options?: { overwriteBooleans?: boolean },
+): void {
   if (!incoming || typeof incoming !== "object") return;
   const cur = snapshot.preferences;
+  const merged = mergeContentTagLists(cur, incoming);
   update({
-    blockedTags: Array.isArray(incoming.blockedTags) ? [...cur.blockedTags, ...incoming.blockedTags] : cur.blockedTags,
-    pinnedTags: Array.isArray(incoming.pinnedTags) ? [...cur.pinnedTags, ...incoming.pinnedTags] : cur.pinnedTags,
-    paused: typeof incoming.paused === "boolean" ? incoming.paused : cur.paused,
-    hideUntagged: typeof incoming.hideUntagged === "boolean" ? incoming.hideUntagged : cur.hideUntagged,
+    ...merged,
+    paused: options?.overwriteBooleans === true && typeof incoming.paused === "boolean" ? incoming.paused : cur.paused,
+    hideUntagged:
+      options?.overwriteBooleans === true && typeof incoming.hideUntagged === "boolean"
+        ? incoming.hideUntagged
+        : cur.hideUntagged,
   });
 }
 

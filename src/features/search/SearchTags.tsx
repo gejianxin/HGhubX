@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader } from "../../shared/ui/ios/effects";
-import { api } from "../../shared/api/api";
+import { api, isMobile } from "../../shared/api/api";
 import type { HotTagItem } from "../../shared/api/types";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
-import { useStore } from "../../shared/model/store";
+import { useNavigationActions, useSourceState } from "../../shared/model/store";
 import { IFireF, IRefresh } from "../../shared/ui/icons";
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { tr } from "../../shared/i18n";
@@ -41,7 +41,8 @@ function writeHotTagsCache(key: string, items: HotTagItem[]): void {
 
 /** Curated popular tags returned by the active source. */
 export function SearchTags({ active }: { active: boolean }) {
-  const { push, lineEpoch, activeSource } = useStore();
+  const { push } = useNavigationActions();
+  const { lineEpoch, activeSource } = useSourceState();
   const cacheKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
   const { preferences, isTagBlocked } = useContentPreferences();
   const [tags, setTags] = useState<HotTagItem[] | null>(() => readHotTagsCache(cacheKey));
@@ -108,9 +109,10 @@ export function SearchTags({ active }: { active: boolean }) {
   const totalLoaded = tags?.length ?? 0;
   const available = tags ? (preferences.paused ? tags : tags.filter(tag => !isTagBlocked(tag.name))) : [];
   const count = available.length;
-  const batchCount = Math.max(1, Math.ceil(count / BATCH_SIZE));
+  const batchSize = isMobile ? BATCH_SIZE : 16;
+  const batchCount = Math.max(1, Math.ceil(count / batchSize));
   const safeBatch = batch % batchCount;
-  const visible = available.slice(safeBatch * BATCH_SIZE, (safeBatch + 1) * BATCH_SIZE);
+  const visible = available.slice(safeBatch * batchSize, (safeBatch + 1) * batchSize);
 
   return <Surface role="region" aria-label={tr("search.popularGenres")} aria-busy={loading}
     className="mt-4 rounded-(--r-md) bg-s2 p-3.5 a-rise">
@@ -124,16 +126,24 @@ export function SearchTags({ active }: { active: boolean }) {
     {count > 0 ? <div className="flex flex-wrap gap-2 mt-3">
       {visible.map(tag => <Button key={tag.name}
         onClick={() => push({ kind: "tag", tag: tag.name, name: tag.name })}
-        style={{ minBlockSize: 40 }} className="ios-filter-pill min-w-11 max-w-full whitespace-normal break-words text-left text-on/90">{tag.name}</Button>)}
-    </div> : !error && <p role="status" className="mt-3 text-[13px] text-mut">
-      {loading || tags === null ? tr("search.loadingGenres") : totalLoaded > 0 ? tr("search.allPopularGenresAreBlockedAdjust") : tr("search.noAvailableTags")}
-    </p>}
+        style={isMobile ? { minBlockSize: 40 } : undefined} className="ios-filter-pill min-w-11 max-w-full whitespace-normal break-words text-left text-on/90">{tag.name}</Button>)}
+    </div> : !error && (loading || tags === null ? (
+      <div role="status" aria-busy="true" aria-label={tr("search.loadingGenres")} className="flex flex-wrap gap-2 mt-3">
+        {(isMobile ? [72, 60, 84, 68, 76, 64] : [76, 64, 92, 70, 82, 68, 88, 72, 66, 80]).map((w, idx) => (
+          <span key={idx} aria-hidden="true" className="shimmer inline-block rounded-full" style={{ width: w, height: isMobile ? 40 : 36 }} />
+        ))}
+      </div>
+    ) : (
+      <p role="status" className="mt-3 text-[13px] text-mut">
+        {totalLoaded > 0 ? tr("search.allPopularGenresAreBlockedAdjust") : tr("search.noAvailableTags")}
+      </p>
+    ))}
     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
       <Button onClick={() => void load(true)} disabled={loading} aria-label={tr("search.refreshGenres")}
         className="-ml-2 px-2 min-h-9 inline-flex items-center gap-1 text-[12px] text-mut pressable">
         {loading ? <Loader className="w-3 h-3" /> : <IRefresh size={13} />}{loading ? tr("common.loading") : tr("common.refresh")}
       </Button>
-      {count > BATCH_SIZE && <Button onClick={() => setBatch(value => (value + 1) % batchCount)}
+      {count > batchSize && <Button onClick={() => setBatch(value => (value + 1) % batchCount)}
         className="-mr-2 px-2 min-h-9 inline-flex items-center justify-end text-[12px] text-primary pressable">{tr("authors.shuffle")}</Button>}
     </div>
   </Surface>;

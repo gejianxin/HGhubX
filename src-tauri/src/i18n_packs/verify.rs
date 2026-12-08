@@ -16,7 +16,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub(crate) const TRUSTED_KEYS: &[(&str, &str)] = &[];
+pub(crate) const TRUSTED_KEYS: &[(&str, &str)] =
+    &[("k1", "0xeARZ7suUUgLi5f_1-w2ficj7WZ-yqs_YncEam9Tuk")];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,35 +47,35 @@ pub(crate) fn verify_registry_signature(
     registry_bytes: &[u8],
     sig_bytes: &[u8],
 ) -> Result<(), String> {
-    let sig_doc: RegistrySignatureDoc =
-        serde_json::from_slice(sig_bytes).map_err(|_| "语言目录签名格式无效".to_string())?;
+    let sig_doc: RegistrySignatureDoc = serde_json::from_slice(sig_bytes)
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistrySigInvalid"))?;
     if !sig_doc.algorithm.eq_ignore_ascii_case("ed25519") {
-        return Err("不支持的语言目录签名算法".into());
+        return Err(crate::i18n_err::key("error.i18nRegistrySigUnsupportedAlg"));
     }
     let Some((_, pub_b64)) = TRUSTED_KEYS
         .iter()
         .find(|(id, _)| *id == sig_doc.key_id.trim())
     else {
-        return Err("语言目录签名密钥不受信任".into());
+        return Err(crate::i18n_err::key("error.i18nRegistrySigUntrustedKey"));
     };
     let raw_pub = B64_URL
         .decode(pub_b64.trim().as_bytes())
-        .map_err(|_| "内置语言包公钥配置无效".to_string())?;
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistryPublicKeyInvalid"))?;
     let pub_arr: [u8; 32] = raw_pub
         .try_into()
-        .map_err(|_| "内置语言包公钥长度无效".to_string())?;
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistryPublicKeyInvalid"))?;
     let verifying_key = VerifyingKey::from_bytes(&pub_arr)
-        .map_err(|_| "内置语言包公钥配置无效".to_string())?;
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistryPublicKeyInvalid"))?;
     let sig_raw = B64_URL
         .decode(sig_doc.signature.trim().as_bytes())
-        .map_err(|_| "语言目录签名编码无效".to_string())?;
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistrySigInvalid"))?;
     let sig_arr: [u8; 64] = sig_raw
         .try_into()
-        .map_err(|_| "语言目录签名长度无效".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistrySigInvalid"))?;
+    let signature = Signature::from_bytes(&sig_arr);
     verifying_key
-        .verify(registry_bytes, &sig)
-        .map_err(|_| "语言目录签名校验失败：内容可能已被篡改".into())
+        .verify(registry_bytes, &signature)
+        .map_err(|_| crate::i18n_err::key("error.i18nRegistrySigVerifyFailed"))
 }
 
 pub(crate) fn check_revision_monotonic(
@@ -82,7 +83,7 @@ pub(crate) fn check_revision_monotonic(
     next_revision: u64,
 ) -> Result<(), String> {
     if prev_revision.is_some_and(|prev| next_revision < prev) {
-        return Err("检测到语言目录版本回退，已拒绝更新".into());
+        return Err(crate::i18n_err::key("error.i18nRegistryRollbackDetected"));
     }
     Ok(())
 }

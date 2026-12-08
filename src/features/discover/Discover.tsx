@@ -1,18 +1,19 @@
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { api, fmt, isMobile } from "../../shared/api/api";
 import type { Post, TagGroup, TopicCard, TopicDetail, VideoCard } from "../../shared/api/types";
-import { ACTION_TOAST_SLOT, useStore } from "../../shared/model/store";
+import { ACTION_TOAST_SLOT, useNavigationActions, useSourceState, useToast } from "../../shared/model/store";
 import { MAX_BLOCKED_TAGS, MAX_PINNED_TAGS, MAX_TAG_LENGTH, useContentPreferences } from "../../shared/model/contentPreferences";
 import { AUTO_LOAD_EMPTY_PAGE_LIMIT, useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
-import { Masonry, MediaCard } from "../../shared/ui/cards";
+import { Masonry, MediaCard, VirtualMediaGrid } from "../../shared/ui/cards";
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { InplaceSearch, useInplaceSearchShortcut } from "../search/InplaceSearch";
-import { Empty, Img } from "../../shared/ui/ui";
+import { Empty, Img, PosterGridSkeleton } from "../../shared/ui/ui";
+import { HorizontalShelf } from "../../shared/ui/HorizontalShelf";
 import { LocalSearchInput } from "../../shared/ui/LocalSearchInput";
 import { IBack, IFireF, ILayers, IPin, IPinF, IRefresh, ISearch, ITag } from "../../shared/ui/icons";
-import { tr } from "../../shared/i18n";
+import { tr, useLocale } from "../../shared/i18n";
 import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { TagStatusMenu, type WorkStatus } from "./TagStatusMenu";
@@ -26,36 +27,55 @@ const TAG_METRIC_PAGE_SIZE = 100;
 const TAG_METRIC_MAX_PAGES = 30;
 
 const DISCOVERY_STORAGE_PREFIX = "hghubx_discovery_cache_v1:";
+const DISCOVERY_MEMORY_LIMIT = 16;
 const discoveryMemoryCache = new Map<string, unknown>();
 
-function readDiscoveryCache<T>(key: string): T | null {
-  if (discoveryMemoryCache.has(key)) {
-    return discoveryMemoryCache.get(key) as T;
+function rememberDiscoveryCache(cacheKey: string, data: unknown): void {
+  if (discoveryMemoryCache.has(cacheKey)) discoveryMemoryCache.delete(cacheKey);
+  discoveryMemoryCache.set(cacheKey, data);
+  while (discoveryMemoryCache.size > DISCOVERY_MEMORY_LIMIT) {
+    const oldest = discoveryMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    discoveryMemoryCache.delete(oldest);
+  }
+}
+
+function readDiscoveryCache<T>(baseKey: string, scopeKey: string): T | null {
+  const cacheKey = `${scopeKey}:${baseKey}`;
+  if (discoveryMemoryCache.has(cacheKey)) {
+    const hit = discoveryMemoryCache.get(cacheKey) as T;
+    rememberDiscoveryCache(cacheKey, hit);
+    return hit;
   }
   try {
-    const raw = localStorage.getItem(`${DISCOVERY_STORAGE_PREFIX}${key}`);
+    const raw = localStorage.getItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as T;
-    discoveryMemoryCache.set(key, parsed);
-    return parsed;
+    const parsed = JSON.parse(raw) as { scopeKey?: unknown; data?: T } | null;
+    if (!parsed || typeof parsed !== "object" || parsed.scopeKey !== scopeKey || !("data" in parsed)) {
+      return null;
+    }
+    const data = parsed.data as T;
+    rememberDiscoveryCache(cacheKey, data);
+    return data;
   } catch {
     return null;
   }
 }
 
-function writeDiscoveryCache<T>(key: string, data: T): void {
-  discoveryMemoryCache.set(key, data);
+function writeDiscoveryCache<T>(baseKey: string, scopeKey: string, data: T): void {
+  rememberDiscoveryCache(`${scopeKey}:${baseKey}`, data);
   try {
-    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${key}`, JSON.stringify(data));
+    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`, JSON.stringify({ scopeKey, data }));
   } catch { /* Storage may be unavailable or full. */ }
 }
 
 /** Retain cached/last good result on refresh (SWR), and never expose another source/line's data. */
 function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
-  const { lineEpoch, activeSource } = useStore();
-  const key = `${activeSource?.id ?? "default"}:${lineEpoch}:${baseKey}`;
+  const { lineEpoch, activeSource } = useSourceState();
+  const scopeKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
+  const key = `${scopeKey}:${baseKey}`;
   const [state, setState] = useState<{ key: string; data: T | null; loading: boolean; error: string }>(() => {
-    const cached = readDiscoveryCache<T>(key);
+    const cached = readDiscoveryCache<T>(baseKey, scopeKey);
     return { key, data: cached, loading: cached === null, error: "" };
   });
   const sequence = useRef(0);
@@ -66,7 +86,7 @@ function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
     if (busy.current) return;
     busy.current = true;
     const token = ++sequence.current;
-    const cached = readDiscoveryCache<T>(key);
+    const cached = readDiscoveryCache<T>(baseKey, scopeKey);
     setState(previous => {
       const existing = previous.key === key && previous.data !== null ? previous.data : cached;
       return { key, data: existing, loading: manual || existing === null, error: "" };
@@ -74,7 +94,7 @@ function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
     try {
       const data = await requestRef.current();
       if (token === sequence.current) {
-        writeDiscoveryCache(key, data);
+        writeDiscoveryCache(baseKey, scopeKey, data);
         setState({ key, data, loading: false, error: "" });
       }
     } catch (error) {
@@ -93,13 +113,13 @@ function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
     } finally {
       if (token === sequence.current) busy.current = false;
     }
-  }, [key]);
+  }, [baseKey, key, scopeKey]);
   useEffect(() => {
     busy.current = false;
     void load(false);
     return () => { sequence.current++; busy.current = false; };
   }, [load]);
-  const cached = state.key === key ? state.data : readDiscoveryCache<T>(key);
+  const cached = state.key === key ? state.data : readDiscoveryCache<T>(baseKey, scopeKey);
   return {
     data: cached,
     loading: state.key !== key ? cached === null : state.loading,
@@ -118,7 +138,8 @@ function RefreshStatus({ loading, error, onRetry }: { loading: boolean; error: s
 
 /* ================= 专题列表页 ================= */
 export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, capabilities } = useStore();
+  const { push } = useNavigationActions();
+  const { capabilities } = useSourceState();
   const [searching, setSearching] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const { data, loading, err, load } = useDiscoveryData("topics", api.topics);
@@ -143,11 +164,11 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
       <div ref={scrollRef} className="flex-1 scroll-y pt-3.5 pb-8" aria-busy={loading}>
         {items.length > 0 && <RefreshStatus loading={loading} error={err} onRetry={() => void load()} />}
         {loading && !items.length ? (
-          <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
+          <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : err && !items.length ? (
           <Empty icon={<TopicIcon size={26} />} title={tr("discover.failedToLoadCollections")} sub={err} action={tr("common.retry")} onAction={load} />
         ) : items.length ? (
-          <div className={`grid gap-3.5 ${wide ? "grid-cols-3 xl:grid-cols-4" : "grid-cols-2"}`}>
+          <div className={`grid gap-3.5 ${wide ? "grid-cols-[repeat(auto-fill,minmax(260px,1fr))]" : "grid-cols-2"}`}>
             {items.map((t, index) => (
               <Button key={t.id} onClick={() => push({ kind: "topic", slug: t.slug, name: t.title })}
                 title={t.title} className="ios-topic-card min-w-0 text-left pressable a-rise">
@@ -163,7 +184,7 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
             ))}
           </div>
         ) : (
-          <Empty icon={<TopicIcon size={26} />} title={tr("discover.noCollectionsYet")} />
+          <Empty icon={<TopicIcon size={26} />} title={tr("discover.noCollectionsYet")} action={tr("common.refresh")} onAction={() => void load()} />
         )}
         {wide && <div className="h-2" />}
       </div>
@@ -175,7 +196,8 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
 
 /* ================= 专题详情页 ================= */
 export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: string; onBack: () => void; wide: boolean }) {
-  const { push, lineEpoch, capabilities } = useStore();
+  const { push } = useNavigationActions();
+  const { lineEpoch, capabilities } = useSourceState();
   const { preferences, blockReason } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const blockReasonRef = useRef(blockReason);
@@ -285,6 +307,7 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
       <div className="ios-subpage-header shrink-0" style={{ paddingTop: "var(--sat, 0px)" }}>
         <div className="ios-subpage-bar">
           <Button aria-label={tr("common.back")} onClick={onBack} className="ios-nav-btn"><IBack size={20} /></Button>
+          <span aria-hidden="true" className="w-9 h-9 rounded-[12px] bg-pc text-on-pc flex items-center justify-center shrink-0"><TopicIcon size={18} /></span>
           <div className="flex-1 min-w-0">
             <h1 className="text-[17px] font-bold text-on leading-tight truncate" title={topic?.title || name}>{topic?.title || name}</h1>
             <div className="text-[12px] text-mut leading-tight mt-0.5">{loading ? tr("common.loading") : tr("discover.loadedTitles", videos.length, total)}</div>
@@ -301,7 +324,7 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
         {related.length > 0 && (
           <div className="mb-5">
             <h2 className="text-[13.5px] font-bold text-on/90 mb-2.5">{tr("discover.relatedCollections")}</h2>
-            <div className="scroll-x flex gap-3 snap-x">
+            <HorizontalShelf bleed={false} label={tr("discover.relatedCollections")} itemCount={related.length} railClassName="gap-3">
               {related.map((r, index) => (
                 <Button key={r.id} onClick={() => push({ kind: "topic", slug: r.slug, name: r.title })}
                   className="ios-topic-card w-[156px] shrink-0 text-left snap-start pressable">
@@ -315,18 +338,18 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
                   </div>
                 </Button>
               ))}
-            </div>
+            </HorizontalShelf>
           </div>
         )}
 
         {loading && !videos.length ? (
-          <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
+          <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : error && !videos.length ? (
           <Empty icon={<TopicIcon size={26} />} title={tr("common.loadFailed")} sub={error} action={tr("common.retry")} onAction={() => void load(1, true)} />
         ) : videos.length ? (
           <Masonry videos={videos} scopeKey={slug} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map((x) => x.id), index: visible.findIndex((x) => x.id === v.id), title: topic?.title || name })} />
         ) : (
-          <Empty icon={<TopicIcon size={26} />} title={tr("category.noContent")} />
+          <Empty icon={<TopicIcon size={26} />} title={tr("category.noContent")} action={tr("common.refresh")} onAction={() => void load(1, true)} />
         )}
         {error && videos.length > 0 && <div role="alert" className="mt-3 flex flex-wrap items-center justify-center gap-2 text-[13px] text-danger">
           <span className="min-w-0 break-words">{tr("discover.failedToLoadMore", error)}</span>
@@ -348,10 +371,12 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
 const TAG_PIN_HOLD_MS = 600;
 const TAG_PIN_MOVE_PX = 10;
 
-/** A tag chip that opens on tap and toggles its pinned state on a deliberate hold. */
-function TagPinChip({ name, hotScore, pinned, board = false, onOpen, onTogglePin }: {
-  name: string; hotScore?: number; pinned: boolean; board?: boolean;
-  onOpen: () => void; onTogglePin: (name: string) => void;
+/** A tag chip that opens on tap and toggles its pinned state on a deliberate hold (or single tap in manage mode). */
+const TagPinChip = memo(function TagPinChip({ name, hotScore, pinned, board = false, editing = false, onOpen, onTogglePin }: {
+  name: string; hotScore?: number; pinned: boolean; board?: boolean; editing?: boolean;
+  /** Passed by TagsPage to invalidate memoization on locale switches. */
+  locale: string;
+  onOpen: (name: string) => void; onTogglePin: (name: string) => void;
 }) {
   const [pressing, setPressing] = useState(false);
   const timer = useRef<number | null>(null);
@@ -374,6 +399,7 @@ function TagPinChip({ name, hotScore, pinned, board = false, onOpen, onTogglePin
   useEffect(() => () => clearTimer(), [clearTimer]);
 
   const pointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (editing) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
     clearTimer();
     longPressed.current = false;
@@ -405,38 +431,78 @@ function TagPinChip({ name, hotScore, pinned, board = false, onOpen, onTogglePin
     suppressClick.current = false;
   };
   const click = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (editing) {
+      triggerHaptic("tap");
+      onTogglePin(name);
+      return;
+    }
     if (suppressClick.current) {
       suppressClick.current = false;
       event.preventDefault();
       event.stopPropagation();
       return;
     }
-    onOpen();
+    onOpen(name);
   };
 
-  return <Button type="button" aria-label={pinned ? tr("discover.longPressToUnpin", name) : tr("discover.longPressToPin", name)}
+  const useMobileHold = isMobile && !editing;
+  const chipButton = <Button type="button"
+    aria-pressed={editing ? pinned : undefined}
+    aria-label={editing
+      ? `${pinned ? tr("discover.unpinThisTag") : tr("discover.pinThisTag")}: ${name}`
+      : isMobile ? (pinned ? tr("discover.longPressToUnpin", name) : tr("discover.longPressToPin", name)) : name}
     data-tag-name={name} data-pinned={pinned ? "true" : undefined} data-pin-surface={board ? "board" : "group"} data-pressing={pressing ? "true" : undefined}
-    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerCancel}
-    onPointerLeave={cancelHold} onClick={click} onContextMenu={event => {
+    onPointerDown={useMobileHold ? pointerDown : undefined} onPointerMove={useMobileHold ? pointerMove : undefined}
+    onPointerUp={useMobileHold ? pointerUp : undefined} onPointerCancel={useMobileHold ? pointerCancel : undefined}
+    onPointerLeave={useMobileHold ? cancelHold : undefined} onClick={click} onContextMenu={event => {
       event.preventDefault();
       if (!isMobile) onTogglePin(name);
     }}
     className="ios-filter-pill tag-pin-pill max-w-full min-w-0 gap-1.5 text-left">
+    {editing && (pinned ? <IPinF size={12} aria-hidden="true" className="shrink-0 text-primary" /> : <IPin size={12} aria-hidden="true" className="shrink-0 text-mut" />)}
     <span className="min-w-0 whitespace-normal break-words text-on/95">{name}</span>
     {!!hotScore && <span aria-label={tr("discover.heat", fmt(hotScore))} className="shrink-0 inline-flex items-center gap-0.5 text-[11.5px] font-medium text-dim tabular-nums"><IFireF size={11} className="text-primary/85" />{fmt(hotScore)}</span>}
   </Button>;
-}
+
+  if (isMobile || editing) return chipButton;
+
+  const pinActionLabel = pinned ? tr("discover.unpinThisTag") : tr("discover.pinThisTag");
+  return (
+    <span className="group/chip relative inline-flex max-w-full">
+      {chipButton}
+      <button
+        type="button"
+        aria-label={`${pinActionLabel}: ${name}`}
+        title={pinActionLabel}
+        aria-pressed={pinned}
+        onClick={(event) => {
+          event.stopPropagation();
+          onTogglePin(name);
+        }}
+        className={`ios-history-chip-remove z-[1] cursor-pointer opacity-0 pointer-events-none transition-opacity duration-150 group-hover/chip:opacity-100 group-hover/chip:pointer-events-auto group-focus-within/chip:opacity-100 group-focus-within/chip:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto focus-visible:outline-2 focus-visible:outline-[var(--p-primary)] focus-visible:outline-offset-2 ${pinned ? "bg-primary text-on-primary border-transparent hover:opacity-90" : ""}`}
+      >
+        {pinned ? <IPinF size={11} /> : <IPin size={11} />}
+      </button>
+    </span>
+  );
+});
 
 export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, toast, lineEpoch, activeSource, sourceStateStatus, capabilities } = useStore();
+  const locale = useLocale();
+  const { push } = useNavigationActions();
+  const toast = useToast();
+  const { lineEpoch, activeSource, sourceStateStatus, capabilities } = useSourceState();
   const { preferences, isTagPinned, togglePinnedTag } = useContentPreferences();
   const pinnedTags = preferences.pinnedTags;
+  const pinnedCountRef = useRef(pinnedTags.length);
+  pinnedCountRef.current = pinnedTags.length;
   const [searching, setSearching] = useState(false);
+  const [pinEditing, setPinEditing] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const filterInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const cacheKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
-  useEffect(() => { setFilterQuery(""); }, [cacheKey]);
+  useEffect(() => { setFilterQuery(""); setPinEditing(false); }, [cacheKey]);
   const sourceReady = sourceStateStatus !== "loading";
   const [state, setState] = useState<{ key: string; groups: TagGroup[] | null; loading: boolean; error: string }>(() => {
     const cached = sourceReady ? peekTagDirectory(cacheKey) : null;
@@ -498,7 +564,8 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
   }, [load]);
 
   const totalTags = groups.reduce((sum, g) => sum + (g.tags?.length || 0), 0);
-  const normalizedFilter = filterQuery.trim().toLowerCase();
+  const deferredFilterQuery = useDeferredValue(filterQuery);
+  const normalizedFilter = deferredFilterQuery.trim().toLowerCase();
   const filterTokens = useMemo(
     () => (normalizedFilter ? normalizedFilter.split(/\s+/).filter(Boolean) : []),
     [normalizedFilter],
@@ -521,15 +588,18 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
     () => filteredGroups.reduce((sum, group) => sum + group.tags.length, 0),
     [filteredGroups],
   );
+  const openTag = useCallback((tagName: string) => {
+    push({ kind: "tag", tag: tagName, name: tagName });
+  }, [push]);
   const togglePin = useCallback((name: string) => {
     const currentlyPinned = isTagPinned(name);
-    if (!currentlyPinned && pinnedTags.length >= MAX_PINNED_TAGS) {
+    if (!currentlyPinned && pinnedCountRef.current >= MAX_PINNED_TAGS) {
       toast(tr("discover.upToPinnedTags", MAX_PINNED_TAGS), "info", ACTION_TOAST_SLOT);
       return;
     }
     togglePinnedTag(name);
     toast(currentlyPinned ? tr("discover.unpinned", name) : tr("discover.pinned", name), currentlyPinned ? "info" : "ok", ACTION_TOAST_SLOT);
-  }, [isTagPinned, pinnedTags.length, toast, togglePinnedTag]);
+  }, [isTagPinned, toast, togglePinnedTag]);
   useInplaceSearchShortcut(capabilities.search && !searching, () => setSearching(true), scrollRef);
 
   return (
@@ -567,18 +637,37 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
             )}
           </div>
         )}
-        {groups.length > 0 && !filterActive && <Surface data-pin-board className="mb-3.5 rounded-[22px] bg-s1 p-4 a-rise" aria-label={tr("discover.pinnedTags")}>
-          <div className="flex items-baseline justify-between gap-2">
-            <h2 className="flex items-center gap-1.5 text-[14.5px] font-bold text-on"><IPin size={15} className="text-primary" />{tr("discover.pinnedTags")}</h2>
-            <span className="text-[12px] text-dim tabular-nums" aria-live="polite">{tr("discover.count", pinnedTags.length)}</span>
+        {groups.length > 0 && filterActive && pinEditing && (
+          <div className="mb-3 flex items-center justify-between gap-2 px-1">
+            <span className="text-[12.5px] font-semibold text-primary">{tr("discover.pinnedTags")}</span>
+            <Button type="button" onClick={() => setPinEditing(false)}
+              className="min-h-11 px-3 rounded-full text-[12.5px] font-semibold text-primary pressable">
+              {tr("common.done")}
+            </Button>
           </div>
-          <p className="mt-1 text-[12px] leading-relaxed text-mut">{pinnedTags.length ? tr("discover.longPressATagToPin") : tr("discover.longPressATagBelowTo")}</p>
+        )}
+        {groups.length > 0 && !filterActive && <Surface data-pin-board className="mb-3.5 rounded-[22px] bg-s1 p-4 a-rise" aria-label={tr("discover.pinnedTags")}>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-[14.5px] font-bold text-on"><IPin size={15} className="text-primary" />{tr("discover.pinnedTags")}</h2>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[12px] text-dim tabular-nums" aria-live="polite">{tr("discover.count", pinnedTags.length)}</span>
+              <Button type="button" aria-pressed={pinEditing} onClick={() => setPinEditing(v => !v)}
+                className="min-h-11 px-2.5 -mr-1.5 inline-flex items-center rounded-full text-[12.5px] font-semibold text-primary pressable">
+                {pinEditing ? tr("common.done") : tr("account.manage")}
+              </Button>
+            </div>
+          </div>
+          <p className="mt-1 text-[12px] leading-relaxed text-mut">
+            {!isMobile
+              ? tr("content.desktopPinTagHint")
+              : pinnedTags.length ? tr("discover.longPressATagToPin") : tr("discover.longPressATagBelowTo")}
+          </p>
           {pinnedTags.length > 0 && <div className="mt-3 flex flex-wrap gap-2">
-            {pinnedTags.map(name => <TagPinChip key={name} name={name} pinned board onOpen={() => push({ kind: "tag", tag: name, name })} onTogglePin={togglePin} />)}
+            {pinnedTags.map(name => <TagPinChip key={name} name={name} pinned board editing={pinEditing} locale={locale} onOpen={openTag} onTogglePin={togglePin} />)}
           </div>}
         </Surface>}
         {loading && !groups.length ? (
-          <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
+          <div className="flex justify-center py-12"><Loader className="w-8 h-8" /></div>
         ) : err && !groups.length ? (
           <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadTags")} sub={err} action={tr("common.retry")} onAction={() => void refresh()} />
         ) : groups.length ? (
@@ -590,23 +679,25 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
               onAction={() => { setFilterQuery(""); filterInputRef.current?.focus(); }}
             />
           ) : (
-            <div className={`grid gap-3.5 ${wide && filteredGroups.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}>{filteredGroups.map((g) => (
-              <Surface key={g.name} className="rounded-[22px] bg-s1 p-4 a-rise">
+            <div className={wide && filteredGroups.length > 1
+              ? (filteredGroups.length === 2 ? "columns-1 md:columns-2 gap-4" : "columns-1 md:columns-2 xl:columns-3 gap-4")
+              : "grid gap-3.5 grid-cols-1"}>{filteredGroups.map((g) => (
+              <Surface key={g.name} className={`rounded-[22px] bg-s1 p-4 a-rise ${wide && filteredGroups.length > 1 ? "break-inside-avoid mb-4" : ""}`}>
                 <div className="flex items-baseline justify-between gap-2 mb-3">
                   <h2 className="text-[14.5px] font-bold text-on">{g.name}</h2>
                   <span className="text-[12px] text-dim tabular-nums">{tr("discover.count", g.tags?.length || 0)}</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {g.tags.map((t) => (
-                    <TagPinChip key={`${g.name}:${t.id}`} name={t.name} hotScore={t.hot_score} pinned={isTagPinned(t.name)}
-                      onOpen={() => push({ kind: "tag", tag: t.name, name: t.name })} onTogglePin={togglePin} />
+                    <TagPinChip key={`${g.name}:${t.id}`} name={t.name} hotScore={t.hot_score} pinned={isTagPinned(t.name)} editing={pinEditing}
+                      locale={locale} onOpen={openTag} onTogglePin={togglePin} />
                   ))}
                 </div>
               </Surface>
             ))}</div>
           )
         ) : (
-          <Empty icon={<TagIcon size={26} />} title={tr("discover.noTags")} />
+          <Empty icon={<TagIcon size={26} />} title={tr("discover.noTags")} action={tr("common.refresh")} onAction={() => void refresh()} />
         )}
         {wide && <div className="h-2" />}
       </div>
@@ -618,7 +709,9 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
 
 /* ================= 标签视频页 ================= */
 export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string; onBack: () => void; wide: boolean }) {
-  const { push, lineEpoch, toast, capabilities } = useStore();
+  const { push } = useNavigationActions();
+  const toast = useToast();
+  const { lineEpoch, capabilities } = useSourceState();
   const { preferences, storageError, isTagBlocked, blockTags, unblockTag, blockReason, isTagPinned, togglePinnedTag } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const blockReasonRef = useRef(blockReason);
@@ -673,6 +766,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   const localPaging = allVideosLoaded || metricSort !== "default" || workStatus !== "all";
   const visibleVideos = localPaging ? sortedVideos.slice(0, metricVisible) : sortedVideos;
   const visiblePosts = currentPosts ? posts : [];
+  const handleOpenPost = useCallback((id: number) => push({ kind: "post", id }), [push]);
 
   const loadAllVideos = async () => {
     if (allVideosLoading.current) return;
@@ -691,7 +785,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
         return await api.tagVideos(tag, pageNum, pageSize);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error ?? "");
-        if (/未实现|unimplemented|not implemented/i.test(msg)) {
+        if ((error as { code?: string } | null)?.code === "SRC_UNSUPPORTED" || /\bSRC_UNSUPPORTED\b|未实现|unimplemented|not implemented/i.test(msg)) {
           return api.search(name, pageNum, pageSize, "video");
         }
         throw error;
@@ -756,7 +850,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           result = await api.tagVideos(tag, next, 20);
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error ?? "");
-          if (/未实现|unimplemented|not implemented/i.test(msg)) {
+          if ((error as { code?: string } | null)?.code === "SRC_UNSUPPORTED" || /\bSRC_UNSUPPORTED\b|未实现|unimplemented|not implemented/i.test(msg)) {
             result = await api.search(name, next, 20, "video");
           } else {
             throw error;
@@ -883,6 +977,20 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     rootMargin: "300px",
   });
 
+  const videoInitialLoading = (videoLoading && !videos.length) || (!currentVideos && !videoErr);
+  const postInitialLoading = capabilities.posts && ((postLoading && !posts.length) || (!currentPosts && !postErr));
+  const tagHeaderStatus = capabilities.posts
+    ? (!(currentVideos || currentPosts) && (videoInitialLoading || postInitialLoading)
+      ? tr("common.loading")
+      : !(currentVideos || currentPosts)
+        ? tr("common.loadFailed")
+        : tr("discover.videosPosts", currentVideos ? sortedVideos.length : 0, currentPosts ? posts.length : 0))
+    : (videoInitialLoading
+      ? tr("common.loading")
+      : videoErr && !videos.length
+        ? tr("common.loadFailed")
+        : tr("account.loadedTitles", sortedVideos.length, ""));
+
   return (
     <div className="ios-page absolute inset-0 bg-bg flex flex-col">
       <div className="ios-subpage-header shrink-0" style={{ paddingTop: "var(--sat, 0px)" }}>
@@ -891,10 +999,8 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           <span className="w-9 h-9 rounded-[12px] bg-pc text-on-pc flex items-center justify-center shrink-0"><TagIcon size={18} /></span>
           <div className="flex-1 min-w-0">
             <h1 className="text-[17px] font-bold text-on leading-tight truncate" title={name}>{name}</h1>
-            <div role="status" className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">
-              {capabilities.posts
-                ? tr("discover.videosPosts", currentVideos ? videoTotal : 0, currentPosts ? postTotal : 0)
-                : tr("discover.videos", currentVideos ? videoTotal : 0)}
+            <div role="status" data-tag-loaded-count className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">
+              {tagHeaderStatus}
             </div>
           </div>
           <Button onClick={togglePin} aria-pressed={tagPinned} aria-label={tagPinned ? tr("discover.unpinThisTag") : tr("discover.pinThisTag")}
@@ -909,7 +1015,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
             <p className="min-w-0 text-[13px] text-mut">{tagBlocked ? tr("discover.thisTagIsAlreadyBlocked") : tr("discover.tagFilterPreferences")}</p>
             <div className="flex items-center gap-2 ml-auto">
               <Button className="inline-flex items-center min-h-10 px-2.5 text-[12.5px] font-medium text-mut hover:text-on"
-                onClick={() => push({ kind: "settings", section: "内容偏好" })}>{tr("common.manageBlockedTags")}</Button>
+                onClick={() => push({ kind: "settings", section: "content" })}>{tr("common.manageBlockedTags")}</Button>
               <Button style={{ minBlockSize: 38 }} disabled={!tagBlocked && cannotAdd} aria-pressed={tagBlocked}
                 onClick={() => tagBlocked ? unblockTag(name) : blockTags([name])}
                 className={`inline-flex items-center justify-center rounded-(--r-ctl) px-3.5 text-[13px] font-semibold border ${tagBlocked ? "bg-pc text-on-pc border-transparent" : "bg-s1 text-on border-[var(--ios-edge)] shadow-xs"}`}>{tagBlocked ? tr("discover.unblockThisTag") : tr("discover.blockThisTag")}</Button>
@@ -919,7 +1025,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           {!tagBlocked && cannotAdd && <p role="status" className="mt-2 text-[12px] text-mut">{name.trim().length > MAX_TAG_LENGTH ? tr("discover.tagIsTooLongManageIt") : tr("discover.reachedTheTagLimit", MAX_BLOCKED_TAGS)}</p>}
           {storageError && <p role="alert" className="mt-2 text-[13px] text-danger">{storageError}</p>}
         </Surface>
-        {videoLoading && !visibleVideos.length && <div className="flex justify-center py-8"><Loader className="w-7 h-7 spinner" /></div>}
+        {videoLoading && !visibleVideos.length && <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} className="mb-6" />}
         {videoErr && !visibleVideos.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadVideos")} sub={videoErr} action={tr("common.retry")} onAction={() => void (localPaging ? loadAllVideos() : load("video", 1, true))} />}
         {visibleVideos.length > 0 && <section className="mb-6">
           <div className="mb-3 flex items-center gap-2">
@@ -930,27 +1036,42 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
         </section>}
         <div ref={videoSentinel} className="h-2" aria-hidden="true" />
         {videoErr && visibleVideos.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("discover.failedToLoadVideosWithValue", videoErr)}</span><Button onClick={() => void (localPaging ? loadAllVideos() : load("video", videoPage + 1))} className="px-3 text-primary">{tr("common.retry")}</Button></div>}
-        {videoLoading && visibleVideos.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6 spinner" /></div>}
+        {videoLoading && visibleVideos.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6" /></div>}
         {metricSort === "default" && workStatus === "all" && !allVideosLoaded && !videoLoading && !videoErr && videoPage < videoPages && videoAutoLoadPaused && <Button variant="secondary" onClick={() => { setVideoEmptyStreak(0); void load("video", videoPage + 1); }} className="my-2 text-[13px]">{tr("discover.loadMoreVideos")}</Button>}
 
         {capabilities.posts && <>
-          {postLoading && !visiblePosts.length && <div className="flex justify-center py-8"><Loader className="w-7 h-7 spinner" /></div>}
+          {postLoading && !visiblePosts.length && <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} className="mb-6" />}
           {postErr && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadPosts")} sub={postErr} action={tr("common.retry")} onAction={() => void load("post", 1, true)} />}
           {visiblePosts.length > 0 && <section className="mb-6">
             <div className="mb-3 flex items-baseline gap-2">
               <h2 className="text-[15px] font-bold text-on">{tr("common.posts")}</h2>
               <span className="text-[12px] text-mut tabular-nums">{postTotal}</span>
             </div>
-            <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-              {shownPosts.map(post => <MediaCard key={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} subtitle={post.tags?.slice(0, 2).join(" · ")} onOpen={() => push({ kind: "post", id: post.id })} />)}
-            </div>}</FilteredContent>
+            <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => (
+              <VirtualMediaGrid
+                items={shownPosts}
+                wide={wide}
+                scopeKey={`tag-post:${tag}`}
+                getKey={(post) => post.id}
+                renderItem={(post) => (
+                  <MediaCard itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post" subtitle={post.tags?.slice(0, 2).join(" · ")} onOpenId={handleOpenPost} />
+                )}
+              />
+            )}</FilteredContent>
           </section>}
           <div ref={postSentinel} className="h-2" aria-hidden="true" />
           {postErr && visiblePosts.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("discover.failedToLoadPostsWithValue", postErr)}</span><Button onClick={() => void load("post", postPage + 1)} className="px-3 text-primary">{tr("common.retry")}</Button></div>}
-          {postLoading && visiblePosts.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6 spinner" /></div>}
+          {postLoading && visiblePosts.length > 0 && <div className="flex justify-center py-3"><Loader className="w-6 h-6" /></div>}
           {!postLoading && !postErr && postPage < postPages && postAutoLoadPaused && <Button variant="secondary" onClick={() => { setPostEmptyStreak(0); void load("post", postPage + 1); }} className="my-2 text-[13px]">{tr("discover.loadMorePosts")}</Button>}
         </>}
-        {!videoLoading && (!capabilities.posts || !postLoading) && !videoErr && (!capabilities.posts || !postErr) && !visibleVideos.length && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.noContentUnderThisTag")} />}
+        {!videoLoading && (!capabilities.posts || !postLoading) && !videoErr && (!capabilities.posts || !postErr) && !visibleVideos.length && !visiblePosts.length && (
+          <Empty icon={<TagIcon size={26} />} title={tr("discover.noContentUnderThisTag")}
+            action={workStatus !== "all" ? tr("common.clearFilter") : tr("common.refresh")}
+            onAction={() => {
+              if (workStatus !== "all") changeWorkStatus("all");
+              else { void load("video", 1, true); if (capabilities.posts) void load("post", 1, true); }
+            }} />
+        )}
       </div>
       <ScrollEdgeButtons target={scrollContainer} inset="page" />
     </div>

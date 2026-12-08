@@ -588,7 +588,7 @@ async fn run_download_inner(
             if cancel.load(Ordering::Acquire) {
                 return Err("下载已取消".into());
             }
-            let info = crate::api::video::resolve_play_info(&app.api, video_id, ep).await?;
+            let info = crate::api::video::api_play(&app.api, video_id, ep).await?;
             let resolved = pick_stream_url(&info, prefer_hevc)
                 .ok_or_else(|| format!("第 {ep} 集暂无可用播放地址"))?;
             crate::network_policy::parse_target(&resolved)?;

@@ -7,6 +7,7 @@ import { nextQuickRate } from "../playback/playbackRates";
 import { IBoltF, IMore, IPauseF, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { DuoSeatedDeckContext } from "./fsIdle";
+import { ScrubOrFallbackTime, type ScrubPreviewStore } from "./scrubPreviewStore";
 
 export { DuoSeatedDeckContext };
 export type SeatedTab = "detail" | "episodes" | "comments" | "article";
@@ -25,7 +26,8 @@ type Props = {
   muted: boolean;
   setMuted: (v: boolean) => void;
   onOpenMore?: () => void;
-  activePct: number | null;
+  scrubPreview?: ScrubPreviewStore;
+  activePct?: number | null;
   scrubbing: boolean;
   onBarDown: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onBarMove: (e: ReactPointerEvent<HTMLDivElement>) => void;
@@ -54,7 +56,7 @@ function DeckFallback() {
 export function DuoSeatedDeck({
   topStageHeight, hingeGap,
   videoRef, barRef, playbackClock, paused, duration, effRate, setRate, onUnlockSpeed,
-  muted, setMuted, onOpenMore, activePct, scrubbing, onBarDown, onBarMove, onBarUp,
+  muted, setMuted, onOpenMore, scrubPreview, activePct = null, scrubbing, onBarDown, onBarMove, onBarUp,
   canEpisodes, canComments, canArticle = false, hasMedia = true,
   requestedTab = null, onRequestConsumed, onTabChange,
   renderDetail, renderEpisodes, renderComments, renderArticle,
@@ -107,17 +109,19 @@ export function DuoSeatedDeck({
         <div className="shrink-0 space-y-1.5">
           {hasMedia && (
             <div className="flex items-center gap-2.5 text-[12px] text-white/75 tabular-nums">
-              {activePct !== null ? <span>{fmtTime(activePct * (duration || 0))}</span> : <PlaybackTime clock={playbackClock} duration={duration} />}
+              {scrubPreview
+                ? <ScrubOrFallbackTime previewStore={scrubPreview} duration={duration} fallback={<PlaybackTime clock={playbackClock} duration={duration} />} />
+                : (activePct !== null ? <span>{fmtTime(activePct * (duration || 0))}</span> : <PlaybackTime clock={playbackClock} duration={duration} />)}
               <div ref={barRef} data-seek-bar data-scrubbing={scrubbing || undefined}
                 className="relative flex-1 h-8 cursor-pointer"
                 style={{ touchAction: "none" }}
-                onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)}>
+                onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)} onLostPointerCapture={(e) => onBarUp(e, true)}>
                 <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-white/20 overflow-hidden">
-                  <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} className="h-full rounded-full bg-white" />
+                  <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} previewStore={scrubPreview} className="h-full rounded-full" style={{ background: "var(--dyn-video-accent, #fff)" }} />
                 </div>
-                <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} position
-                  className="absolute top-1/2 w-3.5 h-3.5 rounded-full bg-white shadow pointer-events-none"
-                  style={{ transform: "translate(-50%, -50%)" }} />
+                <PlaybackProgress clock={playbackClock} duration={duration} preview={activePct} previewStore={scrubPreview} position
+                  className="absolute top-1/2 w-3.5 h-3.5 rounded-full shadow pointer-events-none"
+                  style={{ background: "var(--dyn-video-accent, #fff)", transform: "translate(-50%, -50%)" }} />
               </div>
               <span>{fmtTime(duration)}</span>
             </div>
@@ -125,7 +129,7 @@ export function DuoSeatedDeck({
 
           <div className="duo-seated-transport">
             {hasMedia && (
-              <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="duo-seated-actions scroll-x flex items-center gap-1.5 flex-nowrap min-w-0">
                 <Button type="button" aria-label={paused ? tr("settings.group.playback") : tr("common.pause")} onClick={() => videoRef.current?.toggle()}
                   className="duo-seated-btn pressable">
                   {paused ? <IPlayF size={15} /> : <IPauseF size={15} />}

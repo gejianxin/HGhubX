@@ -348,7 +348,7 @@ export function validatePackBuffer({
   if (valueErrors.length) errors.push(`存在 ${valueErrors.length} 条非字符串或空值词条（示例：${valueErrors.slice(0, 5).join(", ")}）`);
   if (badPlaceholders.length) errors.push(`占位符不匹配（${badPlaceholders.length} 条，示例：${badPlaceholders.slice(0, 5).join(", ")}）`);
   if (injectionHits.length) errors.push(`检测到非法控制字符、BiDi 或脚本注入片段（${injectionHits.length} 条，示例：${injectionHits.slice(0, 5).join(", ")}）`);
-  if (domainHits.length) errors.push(`译文引入了源键不存在的 URL／域名（${domainHits.length} 条，示例：${domainHits.slice(0, 5).join("; ")}）`);
+  if (domainHits.length) errors.push(`译文引入了源键不存在的 URL/域名（${domainHits.length} 条，示例：${domainHits.slice(0, 5).join("; ")}）`);
   if (brandHits.length) errors.push(`品牌或开源许可护栏未保留原文（${brandHits.length} 条，示例：${brandHits.slice(0, 5).join("; ")}）`);
   if (lengthHits.length) errors.push(`单条译文长度超出安全上限（${lengthHits.length} 条，示例：${lengthHits.slice(0, 5).join("; ")}）`);
 
@@ -369,7 +369,8 @@ export function validatePackBuffer({
   if (isNewPack && coverage < MIN_NEW_PACK_COVERAGE) {
     errors.push(`新语言包覆盖率 ${coverage}%（${translatedKeys}/${totalKeys}）低于最低门槛 ${MIN_NEW_PACK_COVERAGE}%`);
   } else if (missingCount > 0) {
-    warnings.push(`缺失 ${missingCount} 条源文案（当前覆盖率 ${coverage}%，运行期自动回退简体中文）`);
+    const fallbackLabel = data.locale.split("-")[0]?.toLowerCase() === "zh" ? "简体中文" : "英语";
+    warnings.push(`缺失 ${missingCount} 条源文案（当前覆盖率 ${coverage}%，运行期自动回退${fallbackLabel}）`);
   }
 
   // Soft formatting / sort advisory (non-blocking for web-UI contributors).

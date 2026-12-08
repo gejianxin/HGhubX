@@ -1,12 +1,12 @@
 import { Button, Form, Image, Input } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, fmt, cover as imageCover } from "../../shared/api/api";
+import { api, fmt, cover as imageCover, isMobile } from "../../shared/api/api";
 import { handleArticleClick, parseInternalVideoId, sanitizeHtml } from "../../shared/lib/html";
 import { formatTimestamp } from "../../shared/lib/time";
 import { commentText } from "./commentText";
 import type { Comment, CommentPage, Episode } from "../../shared/api/types";
-import { useStore } from "../../shared/model/store";
+import { useAccount, useNavigationActions, usePreferences, useSourceState, useToast } from "../../shared/model/store";
 import { copyText } from "../../shared/lib/clipboard";
 import { Avatar, Empty } from "../../shared/ui/ui";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
@@ -83,24 +83,24 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onDownloadAl
         <div className="shrink-0 flex items-center gap-2 px-4 pt-2.5 pb-2">
           <span className="text-[12px] text-mut">{tr("feed.epsTotalWithValue", episodes.length)}</span>
           {onDownloadAll && episodes.length > 0 && (
-            <Button onClick={onDownloadAll} className="ml-auto ios-filter-pill !min-h-8 px-3 text-[12px] text-primary inline-flex items-center gap-1 pressable">
-              <IDownload size={13} />
+            <Button onClick={onDownloadAll} className="ml-auto ios-filter-pill min-h-[44px] px-3.5 text-[12px] text-primary inline-flex items-center gap-1 pressable">
+              <IDownload size={14} />
               <span>下载全集</span>
             </Button>
           )}
-          <Button onClick={() => setAsc((v) => !v)} className={`${onDownloadAll && episodes.length > 0 ? "" : "ml-auto "}ios-filter-pill !min-h-8 px-3 text-[12px] text-on/90 pressable`}>{asc ? tr("feed.descending") : tr("feed.ascending")}</Button>
+          <Button onClick={() => setAsc((v) => !v)} className={`${onDownloadAll && episodes.length > 0 ? "" : "ml-auto "}ios-filter-pill min-h-[44px] px-3.5 text-[12px] text-on/90 pressable`}>{asc ? tr("feed.descending") : tr("feed.ascending")}</Button>
         </div>
       ) : (
         <div className="shrink-0 flex items-center gap-2 px-4 py-2 min-h-[52px]">
           <span className="text-[14px] font-bold text-on">{tr("common.episodes")}</span>
           <span className="text-[12px] text-mut">{tr("feed.epsTotalWithValue", episodes.length)}</span>
           {onDownloadAll && episodes.length > 0 && (
-            <Button onClick={onDownloadAll} className="ml-auto ios-filter-pill !min-h-8 px-3 text-[12px] text-primary inline-flex items-center gap-1 pressable">
-              <IDownload size={13} />
+            <Button onClick={onDownloadAll} className="ml-auto ios-filter-pill min-h-[44px] px-3.5 text-[12px] text-primary inline-flex items-center gap-1 pressable">
+              <IDownload size={14} />
               <span>下载全集</span>
             </Button>
           )}
-          <Button onClick={() => setAsc((v) => !v)} className={`${onDownloadAll && episodes.length > 0 ? "" : "ml-auto "}ios-filter-pill !min-h-8 px-3 text-[12px] text-on/90 pressable`}>{asc ? tr("feed.descending") : tr("feed.ascending")}</Button>
+          <Button onClick={() => setAsc((v) => !v)} className={`${onDownloadAll && episodes.length > 0 ? "" : "ml-auto "}ios-filter-pill min-h-[44px] px-3.5 text-[12px] text-on/90 pressable`}>{asc ? tr("feed.descending") : tr("feed.ascending")}</Button>
           <Button onClick={onClose} aria-label={tr("common.close")} className="ios-icon-button">
             <IClose size={15} />
           </Button>
@@ -108,7 +108,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onDownloadAl
       )}
       {displayChunks && (
         <div ref={chunkBarRef} role="group" aria-label={tr("feed.episodeRanges")}
-          className="episode-chunk-bar shrink-0 scroll-x flex items-center gap-1.5 px-4 pb-2.5">
+          className={`episode-chunk-bar shrink-0 flex items-center gap-1.5 px-4 pb-2.5 ${isMobile ? "scroll-x" : "flex-wrap max-h-24 overflow-y-auto"}`}>
           {displayChunks.map((chunk) => (
             <Button key={chunk.id} type="button" aria-pressed={chunk.id === activeChunkId}
               onClick={() => setSelectedChunkId(chunk.id)}
@@ -119,7 +119,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onDownloadAl
         </div>
       )}
       <div ref={gridRef} className="flex-1 min-h-0 scroll-y px-4 pb-4">
-        <div className="grid grid-cols-4 gap-2">
+        <div className={isMobile ? "grid grid-cols-4 gap-2" : "desktop-episode-grid"}>
           {list.map((e) => (
             <Button key={e.ep_num} aria-current={e.ep_num === current ? "true" : undefined} onClick={() => onPick(e.ep_num)}
               className={`inline-flex items-center justify-center h-10 rounded-(--r-sm) text-[13px] font-semibold tabular-nums pressable ${e.ep_num === current ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
@@ -138,7 +138,9 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
   videoId: number; ep: number; total: number; kind?: "video" | "post"; onClose: () => void; onTotalChange?: (total: number) => void;
   bare?: boolean;
 }) {
-  const { user, setLoginOpen, toast, accountScope, lineEpoch, capabilities } = useStore();
+  const { user, setLoginOpen, accountScope } = useAccount();
+  const { lineEpoch, capabilities } = useSourceState();
+  const toast = useToast();
   const [items, setItems] = useState<Comment[]>([]);
   const [page, setPage] = useState(0);
   const [pages, setPages] = useState(1);
@@ -270,7 +272,7 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
                 <span className="min-w-0 text-[12px] font-semibold text-on/90 [overflow-wrap:anywhere]">{c.nickname}</span>
                 <span className="shrink-0 text-[12px] text-mut">{formatTimestamp(c.time) || formatTimestamp(c.created_at)}</span>
               </div>
-              <p className="text-[14px] text-on/85 mt-1 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{c.text || tr("feed.commentContainsUnsupportedContent")}</p>
+              <p className="select-text text-[14px] text-on/85 mt-1 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{c.text || tr("feed.commentContainsUnsupportedContent")}</p>
               <div className="flex items-center gap-3 mt-1.5 text-[12px] text-mut tabular-nums">
                 <span className="inline-flex items-center gap-1"><IHeart size={12} aria-hidden="true" />{c.like_count || 0}</span>
                 {c.reply_count > 0 && <span>{tr("feed.replies", c.reply_count)}</span>}
@@ -301,16 +303,18 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
 
       {kind === "video" && capabilities.account && (
         <div className="comment-composer-bar shrink-0 px-4 pt-2.5 pb-3 border-t border-[var(--ios-edge)]">
-          <Form className="comment-composer-form flex items-center gap-2 px-2.5 py-1.5" onSubmit={(e) => { e.preventDefault(); send(); }}>
+          <Form className="comment-composer-form flex items-center gap-1.5 pl-3 pr-0.5 py-0.5 min-h-[44px]" onSubmit={(e) => { e.preventDefault(); send(); }}>
             {user && <Avatar size={28} name={user.nickname || tr("feed.me")} hue={322} />}
             <Input ref={inputRef} disabled={sending} value={text} onChange={(e) => setText(e.target.value)}
               readOnly={!user} onClick={() => { if (!user) setLoginOpen(true); }}
               onKeyDown={(event) => { if (!user && event.key === "Enter") { event.preventDefault(); setLoginOpen(true); } }}
               placeholder={user ? tr("feed.addAComment") : tr("feed.signInToComment")}
-              className="flex-1 min-w-0 h-8 px-1.5 text-[14px] text-on placeholder-mut outline-none" />
+              className="flex-1 min-w-0 min-h-[36px] px-1 text-[16px] text-on placeholder-mut outline-none" />
             <Button type="submit" aria-label={tr("feed.postComment")} disabled={!text.trim() || sending}
-              className={`comment-send-btn w-8 h-8 min-h-0 rounded-full flex items-center justify-center pressable ${text.trim() ? "brand-grad glow-neon" : "bg-s4 text-on/70"}`}>
-              {sending ? <Loader className="w-4 h-4 spinner" /> : <ISendF size={15} />}
+              className="comment-send-btn flex items-center justify-center pressable">
+              <span className={`comment-send-circle w-8 h-8 rounded-full flex items-center justify-center ${text.trim() ? "brand-grad glow-neon" : "bg-s4 text-on/70"}`}>
+                {sending ? <Loader className="w-4 h-4 spinner" /> : <ISendF size={15} />}
+              </span>
             </Button>
           </Form>
         </div>
@@ -322,7 +326,10 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
 export function ArticlePanel({ title, html, cover, hot, onClose, bare = false }: {
   title: string; html: string; cover?: string; hot?: number; onClose: () => void; bare?: boolean;
 }) {
-  const { toast, strictSecurity, push, activeSource } = useStore();
+  const toast = useToast();
+  const { strictSecurity } = usePreferences();
+  const { push } = useNavigationActions();
+  const { activeSource } = useSourceState();
   const scrollRef = useRef<HTMLDivElement>(null);
   const safeHtml = useMemo(() => sanitizeHtml(html), [html, strictSecurity]);
   const articleHtml = useMemo(() => ({ __html: safeHtml }), [safeHtml]);
@@ -352,7 +359,7 @@ export function ArticlePanel({ title, html, cover, hot, onClose, bare = false }:
       <div className="relative flex-1 min-h-0 flex flex-col">
         <div ref={scrollRef} className="flex-1 min-h-0 scroll-y px-4 pb-6">
           {cover && <Image src={imageCover(cover)} alt="" className="w-full rounded-(--r-md) mb-3 object-cover" />}
-          <h2 className="text-[16px] font-bold text-on leading-snug">{title}</h2>
+          <h2 className="select-text text-[16px] font-bold text-on leading-snug">{title}</h2>
           <div className="article-body mt-3" onClick={(e) => handleArticleClick(e, openSafeLink)} dangerouslySetInnerHTML={articleHtml} />
           {!safeHtml && <p className="text-[13px] text-dim mt-4">{tr("feed.thisPostHasNoTextBody")}</p>}
         </div>

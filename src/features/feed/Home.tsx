@@ -2,7 +2,7 @@ import { Loader } from "../../shared/ui/ios/effects";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isMobile } from "../../shared/api/api";
 import type { VideoCard } from "../../shared/api/types";
-import { useStore } from "../../shared/model/store";
+import { useAccountScope, useNavigationActions, usePlaybackChrome, useSourceState, useToast } from "../../shared/model/store";
 import { ISearch } from "../../shared/ui/icons";
 import { Empty } from "../../shared/ui/ui";
 import { ActiveSourcePill } from "../../shared/ui/ActiveSourcePill";
@@ -134,7 +134,11 @@ async function fetchPinnedTagsBatch(
 }
 
 export default function Home({ active, bottomInset }: { active: boolean; bottomInset: number }) {
-  const { toast, lineEpoch, push, activeSource, accountScope, theater } = useStore();
+  const toast = useToast();
+  const { lineEpoch, activeSource } = useSourceState();
+  const { push } = useNavigationActions();
+  const { accountScope } = useAccountScope();
+  const { theater } = usePlaybackChrome();
   const sourceId = activeSource?.id ?? "";
   const { preferences, revision, blockReason, storageError } = useContentPreferences();
   const pinnedTags = preferences.pinnedTags;
@@ -384,8 +388,8 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
           )}
           <Empty icon={<ISearch size={26} />} title={tr("feed.hiddenContentMarkedNotInterested")}
             sub={loading ? tr("feed.fetchingMoreItems") : error ? tr("feed.failedToLoadMore", error) : done ? tr("feed.allCurrentRecommendationsWereFiltered") : tr("feed.autoFetchLimitReachedTapTo")} />
-          {loading ? <Loader label={tr("feed.fetchingMoreContent")} /> : !done && <Button className="mt-3 px-5 rounded-full bg-s3" onClick={loadNextFilteredPage}>{error ? tr("feed.retryLoading") : tr("feed.loadMore")}</Button>}
-          <Button className="mt-3 px-4 text-primary" onClick={() => push({ kind: "settings", section: "内容偏好" })}>{tr("common.manageBlockedTags")}</Button>
+          {loading ? <Loader label={tr("feed.fetchingMoreContent")} /> : !done && <Button variant="secondary" className="mt-3 px-5 rounded-full" onClick={loadNextFilteredPage}>{error ? tr("feed.retryLoading") : tr("feed.loadMore")}</Button>}
+          <Button className="mt-3 px-4 text-primary" onClick={() => push({ kind: "settings", section: "content" })}>{tr("common.manageBlockedTags")}</Button>
         </div>
       ) : !loading && error ? (
         <div className="absolute inset-0 flex items-center justify-center bg-bg">

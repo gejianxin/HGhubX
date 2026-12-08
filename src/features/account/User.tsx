@@ -3,18 +3,20 @@ import { Loader } from "../../shared/ui/ios/effects";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, fmt } from "../../shared/api/api";
 import type { Paged, UserProfile, VideoCard } from "../../shared/api/types";
-import { useStore } from "../../shared/model/store";
+import { useAccount, useAccountScope, useNavigationActions, useSourceState, useToast } from "../../shared/model/store";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { usePaginatedList } from "../../shared/lib/usePaginatedList";
+import { useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
 import { Masonry } from "../../shared/ui/cards";
 import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
 import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
 import { WorkStatusMenu, type WorkStatus } from "./WorkStatusMenu";
 import { InplaceSearch, useInplaceSearchShortcut } from "../search/InplaceSearch";
-import { Avatar, Empty } from "../../shared/ui/ui";
+import { Avatar, Empty, PosterGridSkeleton } from "../../shared/ui/ui";
+import { HorizontalShelf } from "../../shared/ui/HorizontalShelf";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { IBack, IChevronDown, IGrid, IHeart, ISearch, IUser } from "../../shared/ui/icons";
-import { tr } from "../../shared/i18n";
+import { formatI18nList, tr } from "../../shared/i18n";
 
 /** Keep pagination local to the scrolling page and reject responses from an old account/author. */
 function useUserVideos(enabled: boolean, resetKey: string | number, request: (page: number) => Promise<Paged<VideoCard>>) {
@@ -50,12 +52,15 @@ const USER_METRIC_PAGE_SIZE = 100;
 const USER_METRIC_MAX_PAGES = 30;
 
 export function FollowingPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { accountScope, lineEpoch } = useStore();
+  const { accountScope } = useAccountScope();
+  const { lineEpoch } = useSourceState();
   return <FollowingContent key={`${accountScope}:${lineEpoch}`} onBack={onBack} wide={wide} />;
 }
 
 function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { push, user, follows, setLoginOpen, setTab, accountScope, capabilities } = useStore();
+  const { push, setTab } = useNavigationActions();
+  const { user, follows, setLoginOpen, accountScope } = useAccount();
+  const { capabilities } = useSourceState();
   const [searching, setSearching] = useState(false);
   const [creators, setCreators] = useState<Record<number, UserProfile>>({});
   const creatorsRef = useRef(creators);
@@ -105,7 +110,7 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
               <h2 className="text-[13px] font-semibold text-on/90">{tr("account.followedCreators")}</h2>
               <span className="text-[12px] text-mut">{tr("account.creators", follows.length)}</span>
             </div>
-            <div className="scroll-x flex gap-3 snap-x">
+            <HorizontalShelf bleed={false} label={tr("account.followedCreators")} itemCount={followSlice.length} railClassName="gap-3">
               {followSlice.map(uid => {
                 const info = creators[uid];
                 const label = info?.nickname || tr("account.user", uid);
@@ -118,10 +123,10 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
                   </Button>
                 );
               })}
-            </div>
+            </HorizontalShelf>
           </Surface>
         )}
-        {state.loading && !state.items.length ? <div className="flex justify-center py-12"><Loader /></div>
+        {state.loading && !state.items.length ? <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
           : state.err && !state.items.length ? <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadFollowingFeed")} sub={state.err} action={tr("common.retry")} onAction={() => void state.loadMore()} />
           : state.items.length ? <>
             {followSlice.length > 0 && <h2 className="mb-2.5 text-[14px] font-bold text-on">{tr("account.latestUpdates")}</h2>}
@@ -138,12 +143,16 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
 }
 
 export function UserPage({ id, name, onBack, wide }: { id: number; name?: string; onBack: () => void; wide: boolean }) {
-  const { accountScope, lineEpoch } = useStore();
+  const { accountScope } = useAccountScope();
+  const { lineEpoch } = useSourceState();
   return <UserContent key={`${accountScope}:${lineEpoch}:${id}`} id={id} name={name} onBack={onBack} wide={wide} />;
 }
 
 function UserContent({ id, name, onBack, wide }: { id: number; name?: string; onBack: () => void; wide: boolean }) {
-  const { push, toast, follows, setFollowing, toggleFollowLocal, actionPending, accountScope, user, setLoginOpen, capabilities } = useStore();
+  const { push } = useNavigationActions();
+  const toast = useToast();
+  const { followSet, setFollowing, toggleFollowLocal, actionPending, accountScope, user, setLoginOpen } = useAccount();
+  const { capabilities, accountFeatures } = useSourceState();
   const [searching, setSearching] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [stats, setStats] = useState<Awaited<ReturnType<typeof api.userStats>> | null>(null);
@@ -163,6 +172,8 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
   const [metricDirection, setMetricDirection] = useState<VideoSortDirection>("desc");
   const [workStatus, setWorkStatus] = useState<WorkStatus>("all");
   const [metricItems, setMetricItems] = useState<VideoCard[] | null>(null);
+  const [metricVisible, setMetricVisible] = useState(20);
+  const metricSentinel = useRef<HTMLDivElement>(null);
   const [metricLoading, setMetricLoading] = useState(false);
   const [metricError, setMetricError] = useState("");
   const metricLoaded = useRef(false);
@@ -225,7 +236,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
       if (profileResult.status === "fulfilled") setProfile(profileResult.value);
       if (statsResult.status === "fulfilled") setStats(statsResult.value);
       const failures = [profileResult, statsResult].filter(result => result.status === "rejected") as PromiseRejectedResult[];
-      if (failures.length) setInfoError(failures.map(result => result.reason instanceof Error ? result.reason.message : tr("account.failedToLoadProfile")).filter((value, index, all) => all.indexOf(value) === index).join("；"));
+      if (failures.length) setInfoError(formatI18nList(failures.map(result => result.reason instanceof Error ? result.reason.message : tr("account.failedToLoadProfile")).filter((value, index, all) => all.indexOf(value) === index)));
       setInfoLoading(false);
     });
     return () => { alive = false; };
@@ -245,13 +256,27 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     () => metricSort === "default" ? statusWorks : sortVideosByMetric(statusWorks, metricSort, metricDirection),
     [metricSort, metricDirection, statusWorks],
   );
+  const visibleWorks = useMemo(
+    () => allWorksLoaded ? works.slice(0, metricVisible) : works,
+    [allWorksLoaded, works, metricVisible],
+  );
   const needsAllWorks = metricSort !== "default" || workStatus !== "all";
   const worksLoading = needsAllWorks ? metricLoading : state.loading;
   const worksError = needsAllWorks ? metricError : state.err;
+  const worksInitialLoading = (worksLoading && !baseWorks.length) || (!allWorksLoaded && state.page === 0 && !worksError);
   const worksTotal = state.total ?? metricItems?.length ?? state.items.length;
+  useAutoLoadMore({
+    scrollRef: state.scroller,
+    sentinelRef: metricSentinel,
+    enabled: allWorksLoaded && !metricLoading && !metricError && metricVisible < works.length,
+    watchKey: `${works.length}:${metricSort}:${metricDirection}:${workStatus}:${metricVisible}`,
+    onLoadMore: () => setMetricVisible(count => Math.min(count + 20, works.length)),
+    rootMargin: "300px",
+  });
   const changeMetricSort = (value: VideoSortMetric, direction: VideoSortDirection = "desc") => {
     if (value === metricSort && direction === metricDirection) return;
     if (state.scroller.current) state.scroller.current.scrollTop = 0;
+    setMetricVisible(20);
     setMetricSort(value);
     setMetricDirection(direction);
     if (value !== "default" && !metricLoaded.current) void loadAllWorks();
@@ -259,14 +284,16 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
   const changeWorkStatus = (value: WorkStatus) => {
     if (value === workStatus) return;
     if (state.scroller.current) state.scroller.current.scrollTop = 0;
+    setMetricVisible(20);
     setWorkStatus(value);
     if (value !== "all" && !metricLoaded.current) void loadAllWorks();
   };
 
   const isOwnProfile = user?.id === id;
-  const following = follows.includes(id);
+  const canFollow = !isOwnProfile && (!capabilities.account || accountFeatures.following);
+  const following = followSet.has(id);
   const onFollow = async () => {
-    if (isOwnProfile || followPending.current || actionPending(`follow:${id}`)) return;
+    if (!canFollow || followPending.current || actionPending(`follow:${id}`)) return;
     if (!user) {
       const on = toggleFollowLocal(id);
       toast(on ? tr("common.followed", profile?.nickname || name || "") : tr("account.unfollowed"), on ? "ok" : "info", "playback-hint");
@@ -293,7 +320,15 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     <div className="ios-subpage-header shrink-0" style={{ paddingTop: "var(--sat, 0px)" }}>
       <div className="ios-subpage-bar">
         <Button aria-label={tr("common.back")} onClick={onBack} className="ios-nav-btn"><IBack size={20} /></Button>
-        <h1 className="flex-1 min-w-0 text-[17px] font-bold text-on leading-tight truncate">{profile?.nickname || name || tr("account.userProfile")}</h1>
+        <span aria-hidden="true" className="w-9 h-9 rounded-[12px] bg-pc text-on-pc flex items-center justify-center shrink-0"><IUser size={18} /></span>
+        <div className="flex-1 min-w-0">
+          <h1 className="text-[17px] font-bold text-on leading-tight truncate">{profile?.nickname || name || tr("account.userProfile")}</h1>
+          <div role="status" data-user-loaded-count className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">
+            {worksInitialLoading ? tr("common.loading")
+              : worksError && !baseWorks.length ? tr("common.loadFailed")
+                : tr("account.loadedTitles", works.length, "")}
+          </div>
+        </div>
         {capabilities.search && <Button onClick={() => setSearching(true)} aria-label={tr("common.search")} className="ios-nav-btn"><ISearch size={18} /></Button>}
       </div>
     </div>
@@ -312,7 +347,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
             <span className="whitespace-nowrap">{tr("account.followers")}{" "}<b className="text-on font-semibold">{stat(stats?.followers)}</b></span>
             <span className="whitespace-nowrap">{tr("account.likes")}{" "}<b className="text-on font-semibold">{stat(stats?.like_count)}</b></span>
           </div>
-          {!isOwnProfile && <Button onClick={() => void onFollow()} disabled={followBusy || actionPending(`follow:${id}`)} aria-busy={followBusy || actionPending(`follow:${id}`)} aria-pressed={following}
+          {canFollow && <Button onClick={() => void onFollow()} disabled={followBusy || actionPending(`follow:${id}`)} aria-busy={followBusy || actionPending(`follow:${id}`)} aria-pressed={following}
             className={`min-h-11 px-3.5 rounded-full text-[13px] font-semibold shrink-0 ${following ? "bg-s3 text-mut" : "bg-primary text-on-primary"}`}>
             {followBusy || actionPending(`follow:${id}`) ? tr("account.processing") : following ? tr("account.following2") : tr("account.plusFollow")}
           </Button>}
@@ -323,31 +358,41 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
         <p className="font-semibold">{tr("account.profileDataIncomplete")}</p><p className="mt-1 text-mut break-words">{infoError}</p>
         <Button disabled={infoLoading} onClick={() => setInfoReload(value => value + 1)} className="mt-2 px-3 text-primary">{tr("account.retryProfile")}</Button>
       </div>}
-      {profile?.sign && <details className="group mt-3 text-[13px] text-mut"><summary className="cursor-pointer min-h-11 flex items-center gap-2 text-on">{tr("account.creatorBio")}<IChevronDown size={16} className="group-open:rotate-180" /></summary><p className="leading-relaxed whitespace-pre-wrap break-words">{profile.sign}</p></details>}
+      {profile?.sign && <details className="group mt-3 text-[13px] text-mut"><summary className="cursor-pointer min-h-11 flex items-center gap-2 text-on">{tr("account.creatorBio")}<IChevronDown size={16} className="group-open:rotate-180" /></summary><p className="select-text leading-relaxed whitespace-pre-wrap break-words">{profile.sign}</p></details>}
       <div className="mt-4 mb-2.5 flex items-center gap-2">
         <WorkStatusMenu total={worksTotal} status={workStatus} counts={statusCounts} onChange={changeWorkStatus} />
         <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
       </div>
-      {worksLoading && !works.length ? <div className="flex justify-center py-12"><Loader /></div>
-        : worksError && !works.length ? <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadWorks")} sub={worksError} action={tr("common.retry")} onAction={() => void (needsAllWorks ? loadAllWorks() : state.loadMore())} />
-        : works.length ? <Masonry videos={works} scopeKey={`user-works:${id}:${metricSort}:${metricDirection}:${workStatus}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: profile?.nickname || name || tr("account.userWorks") })} />
-        : <Empty icon={<IGrid size={26} />} title={tr("account.noWorksYet")} />}
+      {worksLoading && !works.length ? <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
+        : worksError && !works.length ? <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadWorks")} sub={worksError} action={tr("common.retry")} onAction={() => void (needsAllWorks ? loadAllWorks() : state.loadMore(true))} />
+        : visibleWorks.length ? <Masonry videos={visibleWorks} scopeKey={`user-works:${id}:${metricSort}:${metricDirection}:${workStatus}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: profile?.nickname || name || tr("account.userWorks") })} />
+        : <Empty icon={<IGrid size={26} />} title={tr("account.noWorksYet")}
+          action={workStatus !== "all" ? tr("common.clearFilter") : tr("common.refresh")}
+          onAction={() => {
+            if (workStatus !== "all") changeWorkStatus("all");
+            else { setInfoReload(value => value + 1); void state.loadMore(true); }
+          }} />}
       {!allWorksLoaded && !needsAllWorks ? (
         <PaginationFeedback state={state} />
-      ) : needsAllWorks && works.length > 0 ? (
+      ) : (
         <>
-          {worksError && (
-            <div role="alert" className="mt-3 rounded-(--r-md) bg-s2 p-3 text-[13px]">
-              <p className="font-semibold">{tr("account.failedToLoadWorks")}</p>
-              <p className="mt-1 break-words text-mut">{worksError}</p>
-              <Button disabled={metricLoading} onClick={() => void loadAllWorks()} className="mt-2 px-4 text-primary">
-                {tr("common.retry")}
-              </Button>
-            </div>
+          {allWorksLoaded && metricVisible < works.length && <div ref={metricSentinel} className="h-10" aria-hidden="true" />}
+          {needsAllWorks && works.length > 0 && (
+            <>
+              {worksError && (
+                <div role="alert" className="mt-3 rounded-(--r-md) bg-s2 p-3 text-[13px]">
+                  <p className="font-semibold">{tr("account.failedToLoadWorks")}</p>
+                  <p className="mt-1 break-words text-mut">{worksError}</p>
+                  <Button disabled={metricLoading} onClick={() => void loadAllWorks()} className="mt-2 px-4 text-primary">
+                    {tr("common.retry")}
+                  </Button>
+                </div>
+              )}
+              {metricLoading && <div className="flex justify-center py-3"><Loader label={tr("account.loadMoreWorks")} /></div>}
+            </>
           )}
-          {metricLoading && <div className="flex justify-center py-3"><Loader label={tr("account.loadMoreWorks")} /></div>}
         </>
-      ) : null}
+      )}
     </div>
     <ScrollEdgeButtons target={state.scroller} inset="page" active={!searching} />
     {searching && capabilities.search && <InplaceSearch kind="video" wide={wide} onClose={() => setSearching(false)} onOpenVideo={(v, list, kw) => push({ kind: "feed", videoIds: list.map(x => x.id), index: list.findIndex(x => x.id === v.id), title: kw ? tr("common.searchWithValue", kw) : tr("common.search") })} />}

@@ -8,6 +8,7 @@ export const SETTING_GROUP_TITLES = {
   controls: N_("settings.group.controls"),
   content: N_("settings.group.content"),
   sources: N_("nav.sources"),
+  lan: N_("lan.title"),
   network: N_("settings.group.network"),
   storage: N_("settings.group.storage"),
   diagnostics: N_("settings.group.diagnostics"),
@@ -23,6 +24,7 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
   "controls",
   "content",
   "sources",
+  "lan",
   "network",
   "storage",
   "diagnostics",
@@ -35,6 +37,9 @@ export type SettingsSearchEnv = {
   hasPictureEnhance: boolean;
   hasAmbientGlow: boolean;
   hasBalanceVolume: boolean;
+  hasUiStyle: boolean;
+  hasDynamicColor: boolean;
+  hasAutoPip: boolean;
 };
 
 type KeywordSpec = {
@@ -67,6 +72,7 @@ const BASE_KEYWORDS: Record<SettingGroup, KeywordSpec> = {
       N_("settings.muteOnStartup"),
       N_("common.mute"),
       N_("feed.preferHd"),
+      N_("settings.backgroundPlay"),
       N_("settings.skipIntro"),
       N_("settings.skipOutro"),
       N_("settings.autoHideIdlePlaybackControls"),
@@ -97,6 +103,17 @@ const BASE_KEYWORDS: Record<SettingGroup, KeywordSpec> = {
     localized: [
       N_("nav.sources"),
     ],
+  },
+  lan: {
+    localized: [
+      N_("lan.title"),
+      N_("lan.sendSources"),
+      N_("lan.syncData"),
+      N_("lan.handoffTitle"),
+      N_("lan.qrAndManual"),
+      N_("settings.connectTv"),
+    ],
+    raw: ["TV", "QR", "LAN", "Wi-Fi", "手机同步", "连接 TV", "投屏", "接力"],
   },
   network: {
     localized: [
@@ -155,8 +172,42 @@ function groupHaystack(group: SettingGroup, env: SettingsSearchEnv, summary?: st
     ...spec.localized.map((key) => tr(key)),
     ...(spec.raw ?? []),
   ];
-  if (group === "general" && env.isMobile) {
-    parts.push(tr(N_("settings.hapticFeedback")));
+  if (group === "general") {
+    if (env.isMobile) {
+      parts.push(tr(N_("settings.hapticFeedback")));
+    }
+    if (env.hasUiStyle) {
+      parts.push(
+        tr(N_("settings.uiStyle")),
+        tr(N_("settings.uiStyleMd3")),
+        tr(N_("settings.uiStyleClassic")),
+        "Material 3",
+        "Material Design 3",
+        "MD3",
+        "iOS",
+      );
+    }
+    if (env.hasDynamicColor) {
+      parts.push(
+        tr(N_("settings.dynamicColor")),
+        tr(N_("settings.dynamicColorDesc")),
+        tr(N_("settings.dynamicColorStyle")),
+        tr(N_("settings.dynamicColorSpec")),
+        "Material You",
+        "MD3",
+        "TonalSpot",
+        "Neutral",
+        "Vibrant",
+        "Expressive",
+        "Rainbow",
+        "FruitSalad",
+        "Monochrome",
+        "Fidelity",
+        "Content",
+        "SPEC_2021",
+        "SPEC_2025",
+      );
+    }
   }
   if (group === "language") {
     parts.push(...getKnownLocaleLabels());
@@ -174,9 +225,9 @@ function groupHaystack(group: SettingGroup, env: SettingsSearchEnv, summary?: st
     if (env.hasBalanceVolume) {
       parts.push(tr(N_("settings.balanceVolume")));
     }
-  }
-  if (group === "sources" && env.isMobile) {
-    parts.push(tr(N_("settings.connectTv")), "TV", "QR");
+    if (env.hasAutoPip) {
+      parts.push(tr(N_("settings.autoPip")), "PiP");
+    }
   }
   if (group === "network" && env.hasLines) {
     parts.push(tr(N_("settings.playbackLine")), tr(N_("settings.autoLineSelection")));

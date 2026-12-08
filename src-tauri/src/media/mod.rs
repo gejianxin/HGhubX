@@ -9,7 +9,7 @@ mod image;
 mod response;
 mod segment;
 
-use crate::media_range::{respond_body, serve_cached_body, serve_segment, MediaBody};
+use crate::media_range::{respond_body, respond_error, serve_cached_body, serve_segment, MediaBody};
 use http::Response;
 
 #[cfg(test)]
@@ -17,7 +17,7 @@ pub(crate) use response::fixture_response;
 use hls::{dec, load_playlist};
 pub(crate) use hls::rewrite_playlist;
 use image::load_image;
-pub(crate) use segment::{is_cached_segment, load_segment, load_segment_raw};
+pub(crate) use segment::{get_cached_segment, is_cached_segment, load_segment, load_segment_raw};
 use response::PROXIED_IMAGE_CACHE_CONTROL;
 pub(crate) use response::{apply_byte_range, respond, segment_response, PROXIED_MEDIA_CACHE_CONTROL};
 pub(super) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -35,30 +35,39 @@ pub const LOCAL_ORIGIN: &str = "http://127.0.0.1:17650";
 #[cfg(not(any(target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
 pub const LOCAL_ORIGIN: &str = "hg://localhost";
 
-/// 清空封面 / 播放列表 / Key / 分片内存缓存
+/// 清空封面 / 播放列表 / Key / 分片与直链范围内存缓存
 pub fn clear_caches() {
     crate::media_prefetch::clear();
     crate::media_referer::clear();
     image::clear_cache();
     hls::clear_cache();
     segment::clear_cache();
+    crate::media_range::clear_range_cache();
 }
 
 pub fn cache_stats() -> (usize, usize, usize, u64, u64) {
     let (ic, ib, il) = image::stats();
     let (sc, sb, sl) = segment::stats();
+    let (rc, rb, rl) = crate::media_range::range_cache_stats();
     let (pc, pb, pl) = hls::stats();
-    (ic, sc, pc, (ib + sb + pb) as u64, (il + sl + pl) as u64)
+    (ic, sc + rc, pc, (ib + sb + rb + pb) as u64, (il + sl + rl + pl) as u64)
 }
 
 pub fn apply_cache_limits(l: &crate::cache::CacheBucketLimits) {
     image::set_limits(l.img_items, l.img_bytes);
     segment::set_limits(l);
     hls::set_limits(l.pl_items, l.pl_bytes);
+    crate::media_range::set_range_cache_limits(l.seg_bytes);
 }
 
 pub(crate) fn proxy_err_status(err: &str) -> u16 {
-    if err.contains("超时") || err.to_ascii_lowercase().contains("timeout") || err.to_ascii_lowercase().contains("timed out") { return 504; }
+    if err.contains("NET_TIMEOUT")
+        || err.contains("超时")
+        || crate::media_prefetch::contains_ascii_icase(err, b"timeout")
+        || crate::media_prefetch::contains_ascii_icase(err, b"timed out")
+    {
+        return 504;
+    }
     match err.strip_prefix("HTTP ").and_then(|s| s.split_whitespace().next()) { Some("403") => 403, Some("404") => 404, Some("410") => 410, Some("451") => 451, _ => 502 }
 }
 
@@ -71,27 +80,42 @@ pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) 
 }
 
 pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<MediaBody> {
-    let target = query.split('&').find_map(|kv| kv.strip_prefix("u=")).map(dec).unwrap_or_default();
-    if target.is_empty() {
-        return respond_body(400, "text/plain", MediaBody::Owned(b"missing u".to_vec()), "no-store");
+    let (mut raw_u, mut preheat) = (None, false);
+    for kv in query.split('&') {
+        if raw_u.is_none() {
+            if let Some(u) = kv.strip_prefix("u=") {
+                raw_u = Some(u);
+                continue;
+            }
+        }
+        if kv == "preheat=1" {
+            preheat = true;
+        }
     }
-    let preheat = query.split('&').any(|kv| kv == "preheat=1");
+    let target = raw_u.map(dec).unwrap_or_default();
+    if target.is_empty() {
+        return respond_body(400, "text/plain", MediaBody::Static(b"missing u"), "no-store");
+    }
     let started = crate::playback_log::enabled().then(std::time::Instant::now);
     let route = match path { "/img" => "image", "/hls" => "playlist", "/seg" => "segment_or_key", _ => "unknown" };
     if started.is_some() {
         crate::playback_log::record("proxy.begin", serde_json::json!({"route": route, "resource": crate::playback_log::resource_id(&target)}));
     }
     let response = match path {
-        "/img" => match load_image(&target).await {
-            Ok((kind, bytes)) => serve_cached_body(&kind, bytes, range, PROXIED_IMAGE_CACHE_CONTROL),
-            Err(e) => respond_body(proxy_err_status(&e), "text/plain", MediaBody::Owned(e.into_bytes()), "no-store"),
+        "/img" => if crate::media_referer::is_inline_media_url(&target) {
+            respond_body(404, "text/plain", MediaBody::Static(b"not found"), "no-store")
+        } else {
+            match load_image(&target).await {
+                Ok((kind, bytes)) => serve_cached_body(&kind, bytes, range, PROXIED_IMAGE_CACHE_CONTROL),
+                Err(e) => respond_error(proxy_err_status(&e), e),
+            }
         },
         "/hls" => match load_playlist(&target, origin, preheat).await {
             Ok(text) => respond_body(200, "application/vnd.apple.mpegurl", MediaBody::SharedStr(text), "no-store"),
-            Err(e) => respond_body(proxy_err_status(&e), "text/plain", MediaBody::Owned(e.into_bytes()), "no-store"),
+            Err(e) => respond_error(proxy_err_status(&e), e),
         },
         "/seg" => serve_segment(&target, range, origin, preheat).await,
-        _ => respond_body(404, "text/plain", MediaBody::Owned(b"not found".to_vec()), "no-store"),
+        _ => respond_body(404, "text/plain", MediaBody::Static(b"not found"), "no-store"),
     };
     if let Some(started) = started.filter(|_| crate::playback_log::enabled()) {
         crate::playback_log::record(

@@ -2,39 +2,46 @@
 //! delivered by the OS file manager, Finder, Explorer, drag-and-drop, or iOS share/open flow.
 //!
 //! Matches Android's `SourceFileImports.kt` contract:
-//! - Max 512 KiB (`MAX_PACKAGE_JSON_BYTES`), max 8 queued items, deduplicated by canonical path.
+//! - Max 20 MiB (`MAX_IMPORT_PAYLOAD_BYTES`), max 8 queued items, deduplicated by canonical path.
 //! - Rejects CLI flags, non-`.json`/`.hgsrc` extensions, pseudo-filesystems (`/proc/`, `/sys/`,
 //!   `/dev/`), and non-regular files (directories/FIFOs/sockets/devices) before and after open.
-//! - Strips leading UTF-8 BOM, validates `hghubx-src://` or top-level JSON object `{...}`,
-//!   and maps failures to `too_large` / `empty` / `invalid_json` / `read_failed`.
+//! - Strips leading UTF-8 BOM, validates `hghubx-src://` / `hghubx-bundle://` or top-level JSON object `{...}`
+//!   using zero-DOM streaming validation, and maps failures to `too_large` / `empty` / `invalid_json` / `read_failed`.
+//! - Never transfers multi-megabyte payloads through `peek` or the JS bridge: `peek`/`ack` return
+//!   lightweight metadata only (`hasPayload: true`, `input: ""`), while `source_resolve_file_import(id)`
+//!   loads the queued payload directly on the Rust side (from in-memory `Arc<String>` on desktop/iOS,
+//!   or from `<app_cache_dir>/pending-source-imports/<id>.json` staged by `SourceFileImports.kt` on Android).
 //! - Never logs raw paths or file contents; exposes only a bounded basename to the frontend.
 
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+#[cfg(not(target_env = "ohos"))]
+use std::fs::File;
+#[cfg(not(target_env = "ohos"))]
+use std::io::Read;
+#[cfg(not(target_env = "ohos"))]
+use std::path::Path;
+#[cfg(not(target_env = "ohos"))]
 
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
 use std::collections::HashSet;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-use std::fs::File;
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-use std::io::Read;
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-use std::path::{Path, PathBuf};
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-use crate::app_context::AppContext;
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-use std::sync::Arc;
+use std::path::PathBuf;
 
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-const MAX_BYTES: usize = super::manifest::MAX_PACKAGE_JSON_BYTES;
+#[cfg(not(target_env = "ohos"))]
+const MAX_BYTES: usize = super::manifest::MAX_IMPORT_PAYLOAD_BYTES;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
 const MAX_PENDING: usize = 8;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
 const DISPLAY_NAME_LIMIT: usize = 120;
 
-/// Pending external source file waiting for frontend consumption via `peek` / `ack`.
+/// Pending external source file metadata waiting for frontend consumption via `peek` / `ack`.
+///
+/// The payload itself stays on the native/Rust side (`has_payload = true`, `input = ""`) so
+/// multi-megabyte JSON bundles never cross the JS bridge repeatedly.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSourceFile {
@@ -42,10 +49,13 @@ pub struct PendingSourceFile {
     pub name: String,
     pub input: String,
     pub error: String,
+    pub has_payload: bool,
 }
 
 struct QueueItem {
     message: PendingSourceFile,
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    payload: Option<Arc<String>>,
     #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     key: String,
 }
@@ -61,13 +71,13 @@ struct QueueState {
 
 static STATE: Lazy<Mutex<QueueState>> = Lazy::new(|| Mutex::new(QueueState::default()));
 
-/// Returns the head item without consuming it.
+/// Returns lightweight metadata for the head item without consuming it.
 pub(crate) fn peek() -> Option<PendingSourceFile> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.queue.front().map(|item| item.message.clone())
 }
 
-/// Removes the head item iff its `id` matches, then returns the next head item (if any).
+/// Removes the head item iff its `id` matches (freeing any queued payload), then returns the next head item.
 pub(crate) fn ack(id: &str) -> Option<PendingSourceFile> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state
@@ -80,22 +90,101 @@ pub(crate) fn ack(id: &str) -> Option<PendingSourceFile> {
     state.queue.front().map(|item| item.message.clone())
 }
 
-pub fn source_peek_file_import() -> Option<PendingSourceFile> {
+pub async fn source_peek_file_import() -> Option<PendingSourceFile> {
     peek()
 }
 
-pub fn source_ack_file_import(id: String) -> Option<PendingSourceFile> {
+pub async fn source_ack_file_import(id: String) -> Option<PendingSourceFile> {
     ack(&id)
 }
 
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
-#[allow(dead_code)]
+#[cfg(target_os = "android")]
+fn is_safe_pending_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+#[cfg(target_os = "android")]
+fn read_android_staged_file(cache_dir: &Path, id: &str) -> Result<Arc<String>, &'static str> {
+    if !is_safe_pending_id(id) {
+        return Err("read_failed");
+    }
+    let dir = cache_dir.join("pending-source-imports");
+    let canonical_dir = std::fs::canonicalize(&dir).map_err(|_| "read_failed")?;
+    let candidate = canonical_dir.join(format!("{id}.json"));
+    let canonical_file = std::fs::canonicalize(&candidate).map_err(|_| "read_failed")?;
+    if canonical_file.parent() != Some(canonical_dir.as_path()) {
+        return Err("read_failed");
+    }
+    let pre_meta = std::fs::metadata(&canonical_file).map_err(|_| "read_failed")?;
+    if !pre_meta.is_file() || pre_meta.len() > MAX_BYTES as u64 {
+        return Err("read_failed");
+    }
+    let file = File::open(&canonical_file).map_err(|_| "read_failed")?;
+    let post_meta = file.metadata().map_err(|_| "read_failed")?;
+    if !post_meta.is_file() || post_meta.len() > MAX_BYTES as u64 {
+        return Err("read_failed");
+    }
+    let mut bytes = Vec::with_capacity((post_meta.len() as usize).min(MAX_BYTES + 1));
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read_failed")?;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err("read_failed");
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "read_failed")?;
+    Ok(Arc::new(text))
+}
+
+/// Loads the staged external file payload for `id` directly inside Rust without round-tripping through JS.
+pub(crate) async fn read_payload_for_import(
+    app: &crate::app_context::AppContext,
+    id: &str,
+) -> Result<Arc<String>, String> {
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    {
+        let _ = app;
+        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .queue
+            .iter()
+            .find(|item| item.message.id == id)
+            .and_then(|item| item.payload.clone())
+            .ok_or_else(|| crate::i18n_err::key("app.failedToReadFile"))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|_| crate::i18n_err::key("app.failedToReadFile"))?;
+        let id_owned = id.to_string();
+        tokio::task::spawn_blocking(move || read_android_staged_file(&cache_dir, &id_owned))
+            .await
+            .map_err(|_| crate::i18n_err::key("app.failedToReadFile"))?
+            .map_err(|_| crate::i18n_err::key("app.failedToReadFile"))
+    }
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = (app, id);
+        Err(crate::i18n_err::key("app.failedToReadFile"))
+    }
+}
+
+#[cfg(all(desktop, not(target_env = "ohos")))]
 pub(crate) fn enqueue_desktop_arg(
-    app: &Arc<AppContext>,
+    app: &crate::app_context::AppContext,
     raw: &std::ffi::OsStr,
     cwd: Option<&Path>,
 ) -> bool {
     let Some(path) = parse_desktop_path(raw, cwd) else {
+        return false;
+    };
+    enqueue_path(app, path)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn enqueue_file_url(app: &crate::app_context::AppContext, url: &url::Url) -> bool {
+    let Some(path) = file_url_to_local_path(url) else {
         return false;
     };
     enqueue_path(app, path)
@@ -117,7 +206,7 @@ fn file_url_to_local_path(url: &url::Url) -> Option<PathBuf> {
     Some(path)
 }
 
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+#[cfg(all(desktop, not(target_env = "ohos")))]
 fn parse_desktop_path(raw: &std::ffi::OsStr, cwd: Option<&Path>) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
@@ -215,7 +304,7 @@ fn dedup_key(path: &Path) -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-fn enqueue_path(app: &Arc<AppContext>, path: PathBuf) -> bool {
+fn enqueue_path(app: &crate::app_context::AppContext, path: PathBuf) -> bool {
     if !has_supported_extension(&path) || is_forbidden_path(&path) {
         return false;
     }
@@ -236,14 +325,18 @@ fn enqueue_path(app: &Arc<AppContext>, path: PathBuf) -> bool {
         id
     };
 
-    let handle = Arc::clone(app);
+    let handle = (*app).clone();
     tokio::task::spawn_blocking(move || {
-        let message = read_and_validate_message(id, name, &path);
+        let (message, payload) = read_and_validate_message(id, name, &path);
         {
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
             state.pending_reads.remove(&key);
             if state.queue.len() < MAX_PENDING {
-                state.queue.push_back(QueueItem { message, key });
+                state.queue.push_back(QueueItem {
+                    message,
+                    payload,
+                    key,
+                });
             }
         }
         notify_frontend(&handle);
@@ -252,12 +345,16 @@ fn enqueue_path(app: &Arc<AppContext>, path: PathBuf) -> bool {
 }
 
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-fn notify_frontend(app: &AppContext) {
-    app.emit("hg:source-file", &());
+fn notify_frontend(app: &crate::app_context::AppContext) {
+    app.emit("hg:source-file", &serde_json::json!({}));
 }
 
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-fn read_and_validate_message(id: String, name: String, path: &Path) -> PendingSourceFile {
+fn read_and_validate_message(
+    id: String,
+    name: String,
+    path: &Path,
+) -> (PendingSourceFile, Option<Arc<String>>) {
     let result = {
         #[cfg(target_os = "ios")]
         {
@@ -270,18 +367,26 @@ fn read_and_validate_message(id: String, name: String, path: &Path) -> PendingSo
     };
 
     match result.and_then(validate_bytes) {
-        Ok(input) => PendingSourceFile {
-            id,
-            name,
-            input,
-            error: String::new(),
-        },
-        Err(code) => PendingSourceFile {
-            id,
-            name,
-            input: String::new(),
-            error: code.to_string(),
-        },
+        Ok(input) => (
+            PendingSourceFile {
+                id,
+                name,
+                input: String::new(),
+                error: String::new(),
+                has_payload: true,
+            },
+            Some(Arc::new(input)),
+        ),
+        Err(code) => (
+            PendingSourceFile {
+                id,
+                name,
+                input: String::new(),
+                error: code.to_string(),
+                has_payload: false,
+            },
+            None,
+        ),
     }
 }
 
@@ -335,14 +440,17 @@ fn validate_bytes(bytes: Vec<u8>) -> Result<String, &'static str> {
     if text.is_empty() {
         return Err("empty");
     }
-    if text.starts_with(super::manifest::SHARE_CODE_PREFIX) {
+    if text.starts_with(super::manifest::SHARE_CODE_PREFIX)
+        || text.starts_with(super::manifest::SHARE_BUNDLE_PREFIX)
+    {
         return Ok(text.to_string());
     }
     if !text.starts_with('{') {
         return Err("invalid_json");
     }
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(serde_json::Value::Object(_)) => Ok(text.to_string()),
-        _ => Err("invalid_json"),
+    // Streaming syntax validation avoids building a multi-megabyte `serde_json::Value` DOM.
+    match serde_json::from_str::<serde::de::IgnoredAny>(text) {
+        Ok(_) => Ok(text.to_string()),
+        Err(_) => Err("invalid_json"),
     }
 }

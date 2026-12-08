@@ -1,28 +1,29 @@
-//! Boa pure-Rust JS sandbox runtime with capability-scoped Rust host primitives
+﻿//! Boa pure-Rust JS sandbox runtime with capability-scoped Rust host primitives
 //! (`host.fetch`, `host.htmlQuery`, `host.crypto`, `host.storage`, `host.info`).
 
+use super::crypto::{run_crypto_op, CryptoVault};
 use super::manifest::SourcePackage;
 use super::store::SourceStore;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
-use base64::Engine;
 use boa_engine::object::ObjectInitializer;
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsArgs, JsResult, JsValue, NativeFunction, Source};
 use dom_query::Document;
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
-use p256::ecdh::EphemeralSecret;
-use p256::elliptic_curve::rand_core::{OsRng, RngCore};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use p256::PublicKey;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+static ACTIVE_SOURCE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn active_source_epoch() -> u64 {
+    ACTIVE_SOURCE_EPOCH.load(Ordering::Acquire)
+}
+
+pub(super) fn cancel_active_source_calls() {
+    ACTIVE_SOURCE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
 
 const MAX_STACK_BYTES: usize = 512 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 12;
@@ -125,13 +126,37 @@ pub(crate) async fn host_http_request(
     max_response_bytes: usize,
     timeout_secs: u64,
 ) -> Result<Value, String> {
+    host_http_request_with_body_limit(
+        method,
+        raw_url,
+        headers,
+        body,
+        allowed_origins,
+        MAX_REQUEST_BODY_BYTES,
+        max_response_bytes,
+        timeout_secs,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn host_http_request_with_body_limit(
+    method: &str,
+    raw_url: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    allowed_origins: Option<&[String]>,
+    max_request_body_bytes: usize,
+    max_response_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Value, String> {
     let method_upper = method.trim().to_ascii_uppercase();
     if !matches!(method_upper.as_str(), "GET" | "POST" | "HEAD" | "PUT" | "DELETE") {
         return Err(format!("不支持的 HTTP 方法：{method_upper}"));
     }
     if let Some(b) = body {
-        if b.len() > MAX_REQUEST_BODY_BYTES {
-            return Err("请求体超出上限（256 KB）".into());
+        if b.len() > max_request_body_bytes {
+            return Err("请求体超出上限".into());
         }
     }
 
@@ -142,7 +167,7 @@ pub(crate) async fn host_http_request(
     if let Some(origins) = allowed_origins {
         if !origin_allowed(&current, origins) {
             return Err(format!(
-                "目标域名未在视频源 manifest.network 白名单内：{}",
+                "SEC_POLICY_ALLOWLIST: 目标域名未在视频源 manifest.network 白名单内：{}",
                 origin_string(&current)
             ));
         }
@@ -296,212 +321,6 @@ fn run_html_query(html: &str, selector: &str) -> Result<Value, String> {
     Ok(Value::Array(items))
 }
 
-struct CryptoVault {
-    next_id: u64,
-    keys: HashMap<u64, EphemeralSecret>,
-}
-
-impl CryptoVault {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            keys: HashMap::new(),
-        }
-    }
-}
-
-fn run_crypto_op(vault: &mut CryptoVault, req: &Value) -> Result<Value, String> {
-    let op = req
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "crypto 缺少 op".to_string())?;
-    match op {
-        "sha256Hex" => {
-            let text = req.get("text").and_then(Value::as_str).unwrap_or("");
-            let digest = Sha256::digest(text.as_bytes());
-            let mut hex = String::with_capacity(64);
-            for b in digest.as_slice() {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            Ok(json!({ "hex": hex }))
-        }
-        "randomBytes" => {
-            let len = req
-                .get("len")
-                .and_then(Value::as_u64)
-                .unwrap_or(16)
-                .clamp(1, 256) as usize;
-            let mut buf = vec![0u8; len];
-            OsRng.fill_bytes(&mut buf);
-            Ok(json!({
-                "b64": B64_STD.encode(&buf),
-                "b64url": B64_URL.encode(&buf),
-            }))
-        }
-        "base64Encode" => {
-            let text = req.get("text").and_then(Value::as_str).unwrap_or("");
-            Ok(json!({
-                "b64": B64_STD.encode(text.as_bytes()),
-                "b64url": B64_URL.encode(text.as_bytes()),
-            }))
-        }
-        "base64Decode" => {
-            let raw = req.get("b64").and_then(Value::as_str).unwrap_or("");
-            let bytes = B64_STD
-                .decode(raw.as_bytes())
-                .or_else(|_| B64_URL.decode(raw.as_bytes()))
-                .map_err(|_| "Base64 解码失败")?;
-            Ok(json!({ "text": String::from_utf8_lossy(&bytes) }))
-        }
-        "ecdhP256Create" => {
-            if vault.keys.len() >= MAX_EPHEMERAL_KEYS {
-                return Err("单次执行临时密钥数量超出上限".into());
-            }
-            let priv_key = EphemeralSecret::random(&mut OsRng);
-            let pub_point = priv_key.public_key().to_encoded_point(false);
-            let handle = vault.next_id;
-            vault.next_id += 1;
-            vault.keys.insert(handle, priv_key);
-            Ok(json!({
-                "handle": handle,
-                "publicKeyB64Url": B64_URL.encode(pub_point.as_bytes()),
-                "publicKeyB64": B64_STD.encode(pub_point.as_bytes()),
-            }))
-        }
-        "ecdhP256Derive" => {
-            let handle = req
-                .get("handle")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "缺少 handle".to_string())?;
-            let peer_raw = req
-                .get("peerPubB64Url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "缺少 peerPubB64Url".to_string())?;
-            let salt_raw = req
-                .get("saltB64Url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "缺少 saltB64Url".to_string())?;
-            let infos: Vec<String> = req
-                .get("infos")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "缺少 infos 数组".to_string())?
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            if infos.is_empty() || infos.len() > 8 {
-                return Err("infos 数量无效（1..=8）".into());
-            }
-            let priv_key = vault
-                .keys
-                .remove(&handle)
-                .ok_or_else(|| "ECDH handle 无效或已消费".to_string())?;
-            let peer_bytes = B64_URL
-                .decode(peer_raw.as_bytes())
-                .or_else(|_| B64_STD.decode(peer_raw.as_bytes()))
-                .map_err(|_| "对端公钥编码无效")?;
-            let salt_bytes = B64_URL
-                .decode(salt_raw.as_bytes())
-                .or_else(|_| B64_STD.decode(salt_raw.as_bytes()))
-                .map_err(|_| "盐值编码无效")?;
-            let peer = PublicKey::from_sec1_bytes(&peer_bytes).map_err(|_| "对端公钥格式无效")?;
-            let shared = priv_key.diffie_hellman(&peer);
-            let hk = Hkdf::<Sha256>::new(Some(&salt_bytes), shared.raw_secret_bytes());
-            let mut out = Vec::with_capacity(infos.len());
-            for info in &infos {
-                let mut raw = [0u8; 32];
-                hk.expand(info.as_bytes(), &mut raw)
-                    .map_err(|_| "HKDF expand 失败")?;
-                out.push(B64_STD.encode(raw));
-            }
-            Ok(json!({ "keysB64": out }))
-        }
-        "aes256GcmEncrypt" => {
-            let key_bytes = B64_STD
-                .decode(req.get("keyB64").and_then(Value::as_str).unwrap_or(""))
-                .map_err(|_| "AES 密钥编码无效")?;
-            let nonce_bytes = B64_STD
-                .decode(req.get("nonceB64").and_then(Value::as_str).unwrap_or(""))
-                .map_err(|_| "Nonce 编码无效")?;
-            let nonce_arr: [u8; 12] = nonce_bytes
-                .try_into()
-                .map_err(|_| "AES-GCM Nonce 必须为 12 字节")?;
-            let mut buf = if let Some(b64) = req.get("plaintextB64").and_then(Value::as_str) {
-                B64_STD.decode(b64.as_bytes()).map_err(|_| "明文 Base64 无效")?
-            } else {
-                req.get("plaintextUtf8")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .as_bytes()
-                    .to_vec()
-            };
-            let aad = req.get("aadUtf8").and_then(Value::as_str).unwrap_or("");
-            let cipher = Aes256Gcm::new_from_slice(&key_bytes)
-                .map_err(|_| "AES-256 密钥长度无效")?;
-            cipher
-                .encrypt_in_place(Nonce::from_slice(&nonce_arr), aad.as_bytes(), &mut buf)
-                .map_err(|_| "AES-256-GCM 加密失败")?;
-            Ok(json!({
-                "ciphertextB64": B64_STD.encode(&buf),
-                "ciphertextB64Url": B64_URL.encode(&buf),
-            }))
-        }
-        "aes256GcmDecrypt" => {
-            let key_bytes = B64_STD
-                .decode(req.get("keyB64").and_then(Value::as_str).unwrap_or(""))
-                .map_err(|_| "AES 密钥编码无效")?;
-            let nonce_bytes = B64_STD
-                .decode(req.get("nonceB64").and_then(Value::as_str).unwrap_or(""))
-                .map_err(|_| "Nonce 编码无效")?;
-            let nonce_arr: [u8; 12] = nonce_bytes
-                .try_into()
-                .map_err(|_| "AES-GCM Nonce 必须为 12 字节")?;
-            let mut buf = if let Some(b64u) = req.get("ciphertextB64Url").and_then(Value::as_str) {
-                B64_URL.decode(b64u.as_bytes()).map_err(|_| "密文 Base64URL 无效")?
-            } else {
-                B64_STD
-                    .decode(req.get("ciphertextB64").and_then(Value::as_str).unwrap_or(""))
-                    .map_err(|_| "密文 Base64 无效")?
-            };
-            let aad = req.get("aadUtf8").and_then(Value::as_str).unwrap_or("");
-            let cipher = Aes256Gcm::new_from_slice(&key_bytes)
-                .map_err(|_| "AES-256 密钥长度无效")?;
-            cipher
-                .decrypt_in_place(Nonce::from_slice(&nonce_arr), aad.as_bytes(), &mut buf)
-                .map_err(|_| "AES-256-GCM 解密校验失败")?;
-            Ok(json!({
-                "plaintextB64": B64_STD.encode(&buf),
-                "plaintextUtf8": String::from_utf8_lossy(&buf),
-            }))
-        }
-        "hmacSha256" => {
-            let key_bytes = B64_STD
-                .decode(req.get("keyB64").and_then(Value::as_str).unwrap_or(""))
-                .map_err(|_| "HMAC 密钥编码无效")?;
-            let data = if let Some(b64) = req.get("dataB64").and_then(Value::as_str) {
-                B64_STD.decode(b64.as_bytes()).map_err(|_| "HMAC 数据编码无效")?
-            } else {
-                req.get("dataUtf8")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .as_bytes()
-                    .to_vec()
-            };
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key_bytes)
-                .map_err(|_| "HMAC 密钥无效")?;
-            mac.update(&data);
-            let tag = mac.finalize().into_bytes();
-            let mut hex = String::with_capacity(64);
-            for b in tag.as_slice() {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            Ok(json!({ "b64": B64_STD.encode(tag.as_slice()), "hex": hex }))
-        }
-        other => Err(format!("不支持的 crypto 操作：{other}")),
-    }
-}
-
 const HOST_SHIM_JS: &str = r#"
 (function() {
   const raw = globalThis.__HOST_BRIDGE__;
@@ -514,27 +333,91 @@ const HOST_SHIM_JS: &str = r#"
     }
     return res;
   }
+  function cryptoCall(obj) {
+    return unwrap(raw.crypto(JSON.stringify(obj)));
+  }
+  function compressReq(op, input) {
+    if (typeof input === "string") return { op, text: input };
+    return Object.assign({}, input || {}, { op });
+  }
+  function decompressReq(op, input) {
+    if (typeof input === "string") return { op, b64: input };
+    return Object.assign({}, input || {}, { op });
+  }
   globalThis.host = Object.freeze({
     info: Object.freeze(JSON.parse(raw.infoJson)),
     auth: Object.freeze({ token: raw.authToken || null }),
     fetch(req) {
       return unwrap(raw.fetch(JSON.stringify(req || {})));
     },
+    fetchAsync(req) {
+      try {
+        return Promise.resolve(unwrap(raw.fetch(JSON.stringify(req || {}))));
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    },
+    browserFetch(req) {
+      const m = req && req.method ? String(req.method).trim().toUpperCase() : "GET";
+      if (m !== "GET") {
+        const err = new Error("browserFetch only supports GET");
+        err.__isHostError = true;
+        throw err;
+      }
+      return unwrap(raw.fetch(JSON.stringify(req || {})));
+    },
     htmlQuery(html, selector) {
       return unwrap(raw.htmlQuery(String(html ?? ""), String(selector ?? "")));
     },
     crypto: Object.freeze({
-      sha256Hex(text) { return unwrap(raw.crypto(JSON.stringify({ op: "sha256Hex", text: String(text ?? "") }))).hex; },
-      randomBytes(len) { return unwrap(raw.crypto(JSON.stringify({ op: "randomBytes", len: len || 16 }))); },
-      base64Encode(text) { return unwrap(raw.crypto(JSON.stringify({ op: "base64Encode", text: String(text ?? "") }))); },
-      base64Decode(b64) { return unwrap(raw.crypto(JSON.stringify({ op: "base64Decode", b64: String(b64 ?? "") }))).text; },
-      ecdhP256Create() { return unwrap(raw.crypto(JSON.stringify({ op: "ecdhP256Create" }))); },
-      ecdhP256Derive(handle, peerPubB64Url, saltB64Url, infos) {
-        return unwrap(raw.crypto(JSON.stringify({ op: "ecdhP256Derive", handle, peerPubB64Url, saltB64Url, infos }))).keysB64;
+      sha256Hex(text) { return cryptoCall({ op: "sha256Hex", text: String(text ?? "") }).hex; },
+      md5Hex(text) { return cryptoCall({ op: "md5Hex", text: String(text ?? "") }).hex; },
+      sha1Hex(text) { return cryptoCall({ op: "sha1Hex", text: String(text ?? "") }).hex; },
+      sha384Hex(text) { return cryptoCall({ op: "sha384Hex", text: String(text ?? "") }).hex; },
+      sha512Hex(text) { return cryptoCall({ op: "sha512Hex", text: String(text ?? "") }).hex; },
+      hash(opts) { return cryptoCall(Object.assign({}, opts, { op: "hash" })); },
+      hashHex(alg, data) {
+        const req = typeof data === "string"
+          ? { op: "hash", alg: String(alg ?? ""), text: data }
+          : Object.assign({}, data, { op: "hash", alg: String(alg ?? "") });
+        return cryptoCall(req).hex;
       },
-      aes256GcmEncrypt(opts) { return unwrap(raw.crypto(JSON.stringify(Object.assign({ op: "aes256GcmEncrypt" }, opts)))); },
-      aes256GcmDecrypt(opts) { return unwrap(raw.crypto(JSON.stringify(Object.assign({ op: "aes256GcmDecrypt" }, opts)))); },
-      hmacSha256(opts) { return unwrap(raw.crypto(JSON.stringify(Object.assign({ op: "hmacSha256" }, opts)))); },
+      randomBytes(len) { return cryptoCall({ op: "randomBytes", len: len || 16 }); },
+      base64Encode(text) { return cryptoCall({ op: "base64Encode", text: String(text ?? "") }); },
+      base64Decode(b64) { return cryptoCall({ op: "base64Decode", b64: String(b64 ?? "") }).text; },
+      base64ToHex(b64) { return cryptoCall({ op: "base64ToHex", b64: String(b64 ?? "") }).hex; },
+      hexToBase64(hex) { return cryptoCall({ op: "hexToBase64", hex: String(hex ?? "") }); },
+      utf8ToHex(text) { return cryptoCall({ op: "utf8ToHex", text: String(text ?? "") }).hex; },
+      hexToUtf8(hex) { return cryptoCall({ op: "hexToUtf8", hex: String(hex ?? "") }).text; },
+      ecdhP256Create() { return cryptoCall({ op: "ecdhP256Create" }); },
+      ecdhP256Derive(handle, peerPubB64Url, saltB64Url, infos) {
+        return cryptoCall({ op: "ecdhP256Derive", handle, peerPubB64Url, saltB64Url, infos }).keysB64;
+      },
+      aes256GcmEncrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aes256GcmEncrypt" })); },
+      aes256GcmDecrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aes256GcmDecrypt" })); },
+      aesGcmEncrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesGcmEncrypt" })); },
+      aesGcmDecrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesGcmDecrypt" })); },
+      aesCbcEncrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesCbcEncrypt" })); },
+      aesCbcDecrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesCbcDecrypt" })); },
+      aesEcbEncrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesEcbEncrypt" })); },
+      aesEcbDecrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesEcbDecrypt" })); },
+      aesCtrEncrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesCtrEncrypt" })); },
+      aesCtrDecrypt(opts) { return cryptoCall(Object.assign({}, opts, { op: "aesCtrDecrypt" })); },
+      hmacSha256(opts) { return cryptoCall(Object.assign({}, opts, { op: "hmacSha256" })); },
+      hmacMd5(opts) { return cryptoCall(Object.assign({}, opts, { op: "hmacMd5" })); },
+      hmacSha1(opts) { return cryptoCall(Object.assign({}, opts, { op: "hmacSha1" })); },
+      hmacSha512(opts) { return cryptoCall(Object.assign({}, opts, { op: "hmacSha512" })); },
+      hmac(opts) { return cryptoCall(Object.assign({}, opts, { op: "hmac" })); },
+      pbkdf2(opts) { return cryptoCall(Object.assign({}, opts, { op: "pbkdf2" })); },
+      hkdf(opts) { return cryptoCall(Object.assign({}, opts, { op: "hkdf" })); },
+      gzipCompress(input) { return cryptoCall(compressReq("gzipCompress", input)); },
+      gzip(input) { return cryptoCall(compressReq("gzipCompress", input)); },
+      gzipDecompress(input) { return cryptoCall(decompressReq("gzipDecompress", input)); },
+      gunzip(input) { return cryptoCall(decompressReq("gzipDecompress", input)); },
+      zlibDeflate(input) { return cryptoCall(compressReq("zlibDeflate", input)); },
+      zlibInflate(input) { return cryptoCall(decompressReq("zlibInflate", input)); },
+      deflateRaw(input) { return cryptoCall(compressReq("deflateRaw", input)); },
+      inflateRaw(input) { return cryptoCall(decompressReq("inflateRaw", input)); },
     }),
     storage: Object.freeze({
       get(key) {
@@ -584,6 +467,68 @@ pub(super) async fn invoke_source_for_check(
     input: Value,
 ) -> Result<Value, String> {
     invoke_source_in_scope(store, pkg, method, input, None, Some(12)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn invoke_active_source_with_ctx(
+    store: Arc<SourceStore>,
+    pkg: Arc<SourcePackage>,
+    method: &str,
+    input: Value,
+    auth_token: Option<String>,
+    base_override: Option<String>,
+    timeout_secs: Option<u64>,
+    _active_epoch: u64,
+) -> Result<Value, String> {
+    invoke_source_with_ctx(store, pkg, method, input, auth_token, base_override, timeout_secs).await
+}
+
+pub(super) async fn invoke_source_init_ephemeral(
+    store: Arc<SourceStore>,
+    pkg: Arc<SourcePackage>,
+    timeout_secs: Option<u64>,
+) -> Result<Value, String> {
+    invoke_source(store, pkg, "init", json!({}), timeout_secs).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn invoke_source_with_fallback(
+    store: Arc<SourceStore>,
+    pkg: Arc<SourcePackage>,
+    method: &str,
+    input: Value,
+    fallback_method: &str,
+    fallback_input: Value,
+    auth_token: Option<String>,
+    base_override: Option<String>,
+    timeout_secs: Option<u64>,
+    _active_epoch: Option<u64>,
+) -> Result<Value, String> {
+    match invoke_source_with_ctx(
+        store.clone(),
+        pkg.clone(),
+        method,
+        input,
+        auth_token.clone(),
+        base_override.clone(),
+        timeout_secs,
+    )
+    .await
+    {
+        Ok(val) => Ok(val),
+        Err(_) => {
+            invoke_source_with_ctx(
+                store,
+                pkg,
+                fallback_method,
+                fallback_input,
+                auth_token,
+                base_override,
+                timeout_secs,
+            )
+            .await
+        }
+    }
 }
 
 fn js_str_arg(args: &[JsValue], idx: usize, ctx: &mut Context) -> JsResult<String> {
@@ -758,6 +703,7 @@ async fn invoke_source_in_scope(
             "origins": pkg.manifest.network.origins,
             "mediaOrigins": pkg.manifest.network.media_origins,
             "publishOrigins": pkg.manifest.network.publish_origins,
+            "networkMode": if pkg.manifest.network.is_browser_mode() { "browser" } else { "direct" },
             "limits": {
                 "maxHtmlBytes": MAX_HTML_BYTES,
                 "maxResponseBytes": MAX_RESPONSE_BYTES,
@@ -871,7 +817,7 @@ async fn invoke_source_in_scope(
         let val = ctx.eval(Source::from_bytes(invoke_script.as_bytes())).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("RuntimeLimit") || msg.contains("Maximum loop") {
-                "视频源脚本执行超时，已强制中止".to_string()
+                "SRC_TIMEOUT: 视频源脚本执行超时，已强制中止".to_string()
             } else {
                 let first_line = msg.lines().next().unwrap_or(&msg).trim();
                 format!("视频源执行失败：{first_line}")

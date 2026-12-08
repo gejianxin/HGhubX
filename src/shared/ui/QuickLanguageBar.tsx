@@ -323,6 +323,7 @@ export default function QuickLanguageBar({
   const missingBusy = Boolean(catalog.autoRecovering || isDownloadActive(missingTask));
   const missingLabel = missingCode ? formatLocaleOptionSummary(getLocaleMeta(missingCode)) : "";
   const activeEnglish = catalog.activeMeta.englishName || catalog.activeMeta.label;
+  const activeNative = catalog.activeMeta.label || activeEnglish;
   const activeNativeDistinct =
     catalog.activeMeta.label &&
     catalog.activeMeta.label.toLowerCase() !== activeEnglish.toLowerCase()
@@ -338,6 +339,10 @@ export default function QuickLanguageBar({
   ]
     .filter(Boolean)
     .join(" ");
+
+  const languageAriaLabel = catalog.locale === "en"
+    ? tr("i18n.interfaceLanguage")
+    : `Language / ${tr("i18n.interfaceLanguage")}`;
 
   const innerContent = (
     <div className="qlb-dock">
@@ -358,7 +363,7 @@ export default function QuickLanguageBar({
           ref={triggerRef}
           type="button"
           className="qlb-trigger"
-          aria-label="Language / 界面语言"
+          aria-label={languageAriaLabel}
           aria-haspopup="dialog"
           aria-expanded={open}
           aria-controls={open ? popoverId : undefined}
@@ -370,8 +375,8 @@ export default function QuickLanguageBar({
           }}
         >
           <IGlobe size={16} className="qlb-globe" />
-          <span className="qlb-label">{activeEnglish}</span>
-          {activeNativeDistinct && <span className="qlb-native-tag">{activeNativeDistinct}</span>}
+          <span className="qlb-label">{isTvSurface ? activeNative : activeEnglish}</span>
+          {!isTvSurface && activeNativeDistinct && <span className="qlb-native-tag">{activeNativeDistinct}</span>}
           {showPillCoverage && <span className="qlb-badge qlb-badge-cov">{activeCoverage}%</span>}
           {showRestoreCue && <span className="qlb-restore-dot" aria-hidden="true" />}
           <IChevronUp size={15} className={open ? "qlb-chevron is-open" : "qlb-chevron"} />
@@ -404,7 +409,8 @@ export default function QuickLanguageBar({
           id={popoverId}
           className="qlb-popover"
           role="dialog"
-          aria-label="Language / 界面语言"
+          aria-modal={isTvSurface || undefined}
+          aria-label={languageAriaLabel}
           data-lang-popover=""
           data-tv-modal={isTvSurface ? "locale-picker" : undefined}
           onKeyDown={handlePopoverKeyDown}
@@ -609,7 +615,7 @@ export default function QuickLanguageBar({
           rootRef.current = el;
         }}
         className={rootClass}
-        aria-label="Language / 界面语言"
+        aria-label={languageAriaLabel}
       >
         {innerContent}
       </nav>

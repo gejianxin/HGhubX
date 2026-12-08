@@ -6,6 +6,7 @@ import {
   IList, ILockF, IRefresh, IStar, IStarF, IVertSwap, IVol, IVolMute,
 } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
+import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
 
@@ -54,6 +55,7 @@ export type PlaybackSettingsPanelProps = {
   fs?: boolean;
   fullscreenHidden?: boolean;
   onToggleFullscreen?: () => void;
+  onOpenHandoff?: () => void;
   onClose: () => void;
 };
 
@@ -68,7 +70,7 @@ export function PlaybackSettingsPanel({
   canEpisodes = false, onOpenEpisodes,
   canLines = false, onOpenLines,
   onReplay, fs = false, fullscreenHidden = false, onToggleFullscreen,
-  onClose,
+  onOpenHandoff, onClose,
 }: PlaybackSettingsPanelProps) {
   const tiles: QuickTile[] = [];
   if (hasMedia && onToggleMuted) {
@@ -170,14 +172,14 @@ export function PlaybackSettingsPanel({
     });
   }
 
-  return <div className="playback-settings-sheet">
+  return <div className="playback-settings-sheet" data-sheet-body="">
     <header className="playback-settings-header">
       <h2>{tr("feed.playbackSettings")}</h2>
       <Button aria-label={tr("feed.closePlaybackSettings")} className="ios-icon-button" onClick={onClose}><IClose size={18} /></Button>
     </header>
     <div className="playback-settings-list">
       {tiles.length > 0 && (
-        <div className="playback-quick-grid" role="group" aria-label={tr("feed.quickActions")}>
+        <div className="playback-quick-grid" data-tile-count={tiles.length} role="group" aria-label={tr("feed.quickActions")}>
           {tiles.map(tile => (
             <Button
               key={tile.id}
@@ -200,18 +202,18 @@ export function PlaybackSettingsPanel({
         <Surface className="ios-setting-group playback-settings-group">
           <div className="ios-settings-row playback-setting-row">
             <span className="ios-setting-icon"><IBoltF size={16} /></span>
-            <div className="flex-1 min-w-0">
-              <div className="text-[14px] text-on">{tr("feed.preferHd")}</div>
-              <div className="text-[12px] text-mut">{tr("feed.preferHdWhenEnabledDefaultTo")}</div>
+            <div className="playback-setting-copy flex-1 min-w-0">
+              <div className="playback-setting-title text-[14px] text-on">{tr("feed.preferHd")}</div>
+              <div className="playback-setting-desc text-[12px] text-mut">{tr("feed.preferHdWhenEnabledDefaultTo")}</div>
             </div>
             <Toggle desktop on={preferHevc} onChange={onPreferHevc} label={tr("feed.preferHd")} />
           </div>
           {showPortraitFit && (
-            <div className="ios-settings-row playback-setting-row">
+            <div className="ios-settings-row playback-setting-row playback-setting-fit-row">
               <span className="ios-setting-icon"><IExpand size={16} /></span>
-              <div className="flex-1 min-w-0">
-                <div className="text-[14px] text-on">{tr("feed.aspectFit")}</div>
-                <div className="text-[12px] text-mut">{tr("feed.appliesToLandscapeVideosViewedIn")}</div>
+              <div className="playback-setting-copy flex-1 min-w-0">
+                <div className="playback-setting-title text-[14px] text-on">{tr("feed.aspectFit")}</div>
+                <div className="playback-setting-desc text-[12px] text-mut">{tr("feed.appliesToLandscapeVideosViewedIn")}</div>
               </div>
               <SegmentedControl className="playback-setting-size" aria-label={tr("feed.aspectFit")} activeIndex={portraitFit === "contain" ? 0 : 1}>
                 <Button aria-pressed={portraitFit === "contain"} onClick={() => onPortraitFit("contain")}>{tr("feed.fit")}</Button>
@@ -221,15 +223,28 @@ export function PlaybackSettingsPanel({
           )}
           <div className="ios-settings-row playback-setting-row playback-setting-rate-row">
             <span className="ios-setting-icon"><IClock size={16} /></span>
-            <div className="flex-1 min-w-0">
-              <div className="text-[14px] text-on">{tr("common.speed")}</div>
-              <div className="text-[12px] text-mut">{tr("feed.appliesImmediatelyToCurrentVideo")}</div>
+            <div className="playback-setting-copy flex-1 min-w-0">
+              <div className="playback-setting-title text-[14px] text-on">{tr("common.speed")}</div>
             </div>
-            <SegmentedControl className="playback-setting-rates" aria-label={tr("feed.playbackSpeed")} activeIndex={RATES.indexOf(rate as (typeof RATES)[number])}>
-              {RATES.map(value => <Button key={value} aria-pressed={rate === value} aria-label={tr("feed.speedX", value)} onClick={() => onRate(value)}>{value}×</Button>)}
-            </SegmentedControl>
+            <div className="playback-setting-rates scroll-x" role="group" aria-label={tr("feed.playbackSpeed")}>
+              <div className="ios-segmented-items playback-rate-pills">
+                {RATES.map(value => (
+                  <Button key={value} type="button"
+                    className={`playback-rate-pill pressable${rate === value ? " is-active" : ""}`}
+                    aria-pressed={rate === value} aria-label={tr("feed.speedX", value)} onClick={() => onRate(value)}>
+                    {value}×
+                  </Button>
+                ))}
+              </div>
+            </div>
           </div>
         </Surface>
+      )}
+      {onOpenHandoff && (
+        <Button type="button" onClick={onOpenHandoff} className="playback-handoff-btn pressable">
+          <LanHandoffIcon size={16} />
+          <span>{tr("lan.handoffTitle")}</span>
+        </Button>
       )}
     </div>
   </div>;

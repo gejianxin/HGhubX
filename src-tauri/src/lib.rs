@@ -5,6 +5,7 @@ mod authors;
 mod cache;
 mod download;
 mod env;
+mod i18n_err;
 mod i18n_packs;
 mod lines;
 mod logging;
@@ -14,8 +15,10 @@ mod media_prefetch;
 mod media_range;
 mod media_referer;
 mod media_stats;
+mod media_unwrap;
 mod net;
 mod net_diag;
+mod net_pool;
 mod network_policy;
 mod playback_log;
 mod proxy;
@@ -82,11 +85,11 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
         "app_boot" => api::platform::app_boot(api).await,
         "media_http_origin" => Err("纯 Rust HTTP 模式下媒体已同源代理".into()),
         "media_rx_bytes" => Ok(json!(media_stats::media_rx_bytes())),
-        "playback_log_status" => to_json(playback_log::playback_log_status()),
-        "playback_log_set" => to_json(playback_log::playback_log_set(arg(&body, "enabled", "enabled")?)),
-        "playback_log_set_limit" => to_json(playback_log::playback_log_set_limit(arg(&body, "limitMb", "limit_mb")?)),
-        "playback_log_clear" => to_json(playback_log::playback_log_clear()),
-        "playback_log_write" => to_json(playback_log::playback_log_write(arg(&body, "entries", "entries")?)),
+        "playback_log_status" => to_json(playback_log::playback_log_status().await),
+        "playback_log_set" => to_json(playback_log::playback_log_set(arg(&body, "enabled", "enabled")?).await),
+        "playback_log_set_limit" => to_json(playback_log::playback_log_set_limit(arg(&body, "limitMb", "limit_mb")?).await),
+        "playback_log_clear" => to_json(playback_log::playback_log_clear().await),
+        "playback_log_write" => to_json(playback_log::playback_log_write(arg(&body, "entries", "entries")?).await),
         "playback_log_export_full" => to_json(
             playback_log::playback_log_export_full(
                 &ctx,
@@ -167,6 +170,9 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
                 opt_arg(&body, "credentialOrigin", "credential_origin")?,
+                opt_arg(&body, "sourceId", "source_id")?,
+                opt_arg(&body, "fields", "fields")?.unwrap_or_default(),
+                opt_arg(&body, "challenges", "challenges")?.unwrap_or_default(),
             )
             .await
         }
@@ -176,14 +182,18 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "username", "username")?,
                 arg(&body, "password", "password")?,
                 arg(&body, "email", "email")?,
+                opt_arg(&body, "fields", "fields")?.unwrap_or_default(),
+                opt_arg(&body, "challenges", "challenges")?.unwrap_or_default(),
             )
             .await
         }
         "api_logout" => {
             api::account::api_logout(
+                &ctx,
                 api,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -192,6 +202,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 api,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -200,6 +211,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 api,
                 arg(&body, "expectedUserId", "expected_user_id")?,
                 arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
                 arg(&body, "page", "page")?,
                 arg(&body, "size", "size")?,
             )
@@ -210,6 +222,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 api,
                 arg(&body, "expectedUserId", "expected_user_id")?,
                 arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
                 arg(&body, "videoId", "video_id")?,
                 arg(&body, "ep", "ep")?,
             )
@@ -220,6 +233,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 api,
                 arg(&body, "expectedUserId", "expected_user_id")?,
                 arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
                 arg(&body, "ids", "ids")?,
             )
             .await
@@ -275,6 +289,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "size", "size")?,
                 opt_arg(&body, "sort", "sort")?,
                 opt_arg(&body, "jsonOnly", "json_only")?,
+                opt_arg(&body, "order", "order")?,
             )
             .await
         }
@@ -313,6 +328,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "on", "on")?,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -323,6 +339,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "on", "on")?,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -397,6 +414,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "on", "on")?,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -407,6 +425,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "on", "on")?,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -417,6 +436,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "on", "on")?,
                 opt_arg(&body, "expectedUserId", "expected_user_id")?,
                 opt_arg(&body, "expectedOrigin", "expected_origin")?,
+                opt_arg(&body, "expectedSourceId", "expected_source_id")?,
             )
             .await
         }
@@ -430,13 +450,23 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
         ),
         "source_resolve_import" => to_json(
             source::commands::source_resolve_import(
+                &ctx,
                 arg(&body, "input", "input")?,
+                opt_arg(&body, "activate", "activate")?,
+            )
+            .await,
+        ),
+        "source_resolve_file_import" => to_json(
+            source::commands::source_resolve_file_import(
+                &ctx,
+                arg(&body, "id", "id")?,
                 opt_arg(&body, "activate", "activate")?,
             )
             .await,
         ),
         "source_import_subscription" => to_json(
             source::commands::source_import_subscription(
+                &ctx,
                 arg(&body, "items", "items")?,
                 opt_arg(&body, "activateFirst", "activate_first")?,
             )
@@ -446,22 +476,22 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             source::commands::source_probe_subscription(arg(&body, "items", "items")?).await,
         ),
         "source_activate" => to_json(
-            source::commands::source_activate(opt_arg(&body, "id", "id")?).await,
+            source::commands::source_activate(&ctx, opt_arg(&body, "id", "id")?).await,
         ),
         "source_rollback" => to_json(
             source::commands::source_rollback(arg(&body, "id", "id")?).await,
         ),
         "source_remove" => to_json(
-            source::commands::source_remove(arg(&body, "id", "id")?).await,
+            source::commands::source_remove(&ctx, arg(&body, "id", "id")?).await,
         ),
         "source_remove_many" => to_json(
-            source::commands::source_remove_many(arg(&body, "ids", "ids")?).await,
+            source::commands::source_remove_many(&ctx, arg(&body, "ids", "ids")?).await,
         ),
         "source_set_allow_untrusted" => to_json(
             source::commands::source_set_allow_untrusted(arg(&body, "allow", "allow")?).await,
         ),
-        "source_export_share_code" => to_json(
-            source::commands::source_export_share_code(arg(&body, "id", "id")?).await,
+        "source_create_share_link" => to_json(
+            source::commands::source_create_share_link(&ctx, arg(&body, "ids", "ids")?).await,
         ),
         "source_check_update" => to_json(
             source::commands::source_check_update(arg(&body, "id", "id")?).await,
@@ -474,8 +504,16 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await,
         ),
         "source_take_deep_link" => Ok(json!(source::commands::source_take_deep_link())),
-        "source_peek_file_import" => Ok(json!(source::file_import::source_peek_file_import())),
-        "source_ack_file_import" => Ok(json!(source::file_import::source_ack_file_import(arg(&body, "id", "id")?))),
+        "source_peek_file_import" => Ok(json!(source::file_import::source_peek_file_import().await)),
+        "source_ack_file_import" => Ok(json!(source::file_import::source_ack_file_import(arg(&body, "id", "id")?).await)),
+        "source_open_browser" => to_json(
+            source::browser::source_open_browser(
+                &ctx,
+                opt_arg(&body, "id", "id")?,
+                opt_arg(&body, "path", "path")?,
+            )
+            .await,
+        ),
         "i18n_fetch_registry" => to_json(
             i18n_packs::commands::i18n_fetch_registry(
                 &ctx,
@@ -505,11 +543,11 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             )
             .await,
         ),
-        "source_lan_push_start" => to_json(source::lan_push::source_lan_push_start(ctx).await),
-        "source_lan_push_stop" => to_json(source::lan_push::source_lan_push_stop()),
-        "source_lan_push_status" => to_json(source::lan_push::source_lan_push_status()),
+        "source_lan_push_start" => to_json(source::lan::legacy::source_lan_push_start((*ctx).clone()).await),
+        "source_lan_push_stop" => to_json(source::lan::legacy::source_lan_push_stop()),
+        "source_lan_push_status" => to_json(source::lan::legacy::source_lan_push_status()),
         "source_lan_push_to_tv" => to_json(
-            source::lan_push::source_lan_push_to_tv(
+            source::lan::legacy::source_lan_push_to_tv(
                 arg(&body, "targetUrl", "target_url")?,
                 arg(&body, "sourceId", "source_id")?,
                 opt_arg(&body, "pin", "pin")?,
@@ -517,17 +555,111 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await,
         ),
         "tv_peer_start" => to_json(
-            source::lan_push::tv_peer_start(ctx, opt_arg(&body, "deviceName", "device_name")?)
+            source::lan::legacy::tv_peer_start((*ctx).clone(), opt_arg(&body, "deviceName", "device_name")?)
                 .await,
         ),
-        "tv_peer_update_snapshot" => to_json(source::lan_push::tv_peer_update_snapshot(
-            arg(&body, "snapshot", "snapshot")?,
-        )),
-        "tv_peer_discover" => to_json(source::lan_push::tv_peer_discover().await),
-        "tv_peer_list" => Ok(json!(source::lan_push::tv_peer_list())),
-        "tv_peer_remove" => to_json(source::lan_push::tv_peer_remove(arg(&body, "pairId", "pair_id")?)),
+        "tv_peer_update_snapshot" => to_json(
+            source::lan::legacy::tv_peer_update_snapshot(arg(&body, "snapshot", "snapshot")?).await,
+        ),
+        "tv_peer_discover" => to_json(source::lan::legacy::tv_peer_discover().await),
+        "tv_peer_list" => Ok(json!(source::lan::legacy::tv_peer_list())),
+        "tv_peer_remove" => to_json(source::lan::legacy::tv_peer_remove(arg(&body, "pairId", "pair_id")?).await),
+        "lan_get_config" => to_json(source::lan::lan_get_config()),
+        "lan_list_peers" => to_json(source::lan::lan_list_peers()),
+        "lan_unpair_peer" => to_json(source::lan::lan_unpair_peer(arg(&body, "pairId", "pair_id")?).await),
+        "lan_discover_refresh" => to_json(source::lan::lan_discover_refresh((*ctx).clone()).await),
+        "lan_update_local_snapshot" => to_json(source::lan::lan_update_local_snapshot(arg(&body, "snapshot", "snapshot")?).await),
+        "lan_session_start" => to_json(
+            source::lan::lan_session_start(
+                (*ctx).clone(),
+                opt_arg(&body, "deviceName", "device_name")?,
+                opt_arg::<String>(&body, "deviceKind", "device_kind")?.unwrap_or_else(|| "desktop".into()),
+                opt_arg::<String>(&body, "edition", "edition")?.unwrap_or_else(|| "standard".into()),
+                opt_arg::<String>(&body, "appVersion", "app_version")?.unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+                opt_arg::<bool>(&body, "discoverable", "discoverable")?.unwrap_or(true),
+                opt_arg(&body, "allowBackground", "allow_background")?,
+            )
+            .await,
+        ),
+        "lan_session_stop" => to_json(
+            source::lan::lan_session_stop(
+                (*ctx).clone(),
+                opt_arg(&body, "keepBackground", "keep_background")?,
+            )
+            .await,
+        ),
+        "lan_session_update_config" => to_json(
+            source::lan::lan_session_update_config(
+                opt_arg(&body, "deviceName", "device_name")?,
+                opt_arg(&body, "allowBackground", "allow_background")?,
+            )
+            .await,
+        ),
+        "lan_connect" => to_json(
+            source::lan::lan_connect(
+                (*ctx).clone(),
+                arg(&body, "ip", "ip")?,
+                arg(&body, "port", "port")?,
+                opt_arg(&body, "deviceId", "device_id")?,
+                opt_arg(&body, "pairId", "pair_id")?,
+                opt_arg(&body, "code", "code")?,
+                opt_arg(&body, "token", "token")?,
+                opt_arg::<bool>(&body, "wantRemember", "want_remember")?.unwrap_or(false),
+            )
+            .await,
+        ),
+        "lan_connect_cancel" => to_json(source::lan::lan_connect_cancel(arg(&body, "reqId", "req_id")?)),
+        "lan_respond_request" => to_json(
+            source::lan::lan_respond_request(
+                (*ctx).clone(),
+                arg(&body, "reqId", "req_id")?,
+                arg(&body, "accept", "accept")?,
+                opt_arg::<bool>(&body, "remember", "remember")?.unwrap_or(false),
+            )
+            .await,
+        ),
+        "lan_disconnect" => to_json(source::lan::lan_disconnect(arg(&body, "sessionId", "session_id")?).await),
+        "lan_fetch_peer_catalog" => to_json(source::lan::lan_fetch_peer_catalog(arg(&body, "sessionId", "session_id")?).await),
+        "lan_push_sources" => to_json(
+            source::lan::lan_push_sources(
+                (*ctx).clone(),
+                arg(&body, "sessionId", "session_id")?,
+                arg(&body, "sourceIds", "source_ids")?,
+                opt_arg(&body, "overwriteConflicts", "overwrite_conflicts")?,
+                opt_arg(&body, "activateFirstIfNone", "activate_first_if_none")?,
+            )
+            .await,
+        ),
+        "lan_pull_sources" => to_json(
+            source::lan::lan_pull_sources(
+                (*ctx).clone(),
+                arg(&body, "sessionId", "session_id")?,
+                arg(&body, "sourceIds", "source_ids")?,
+                opt_arg(&body, "overwriteConflicts", "overwrite_conflicts")?,
+            )
+            .await,
+        ),
+        "lan_sync_state" => to_json(
+            source::lan::lan_sync_state(
+                (*ctx).clone(),
+                arg(&body, "sessionId", "session_id")?,
+                arg(&body, "payload", "payload")?,
+            )
+            .await,
+        ),
+        "lan_send_handoff" => to_json(
+            source::lan::lan_send_handoff(
+                (*ctx).clone(),
+                opt_arg(&body, "sessionId", "session_id")?,
+                opt_arg(&body, "pairId", "pair_id")?,
+                opt_arg(&body, "ip", "ip")?,
+                opt_arg(&body, "port", "port")?,
+                arg(&body, "payload", "payload")?,
+            )
+            .await,
+        ),
         "tv_peer_pair_qr" => to_json(
-            source::lan_push::tv_peer_pair_qr(
+            source::lan::legacy::tv_peer_pair_qr(
                 arg(&body, "targetUrl", "target_url")?,
                 arg(&body, "phoneName", "phone_name")?,
                 arg(&body, "includeSource", "include_source")?,
@@ -536,7 +668,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await,
         ),
         "tv_peer_pair_code" => to_json(
-            source::lan_push::tv_peer_pair_code(
+            source::lan::legacy::tv_peer_pair_code(
                 arg(&body, "ip", "ip")?,
                 arg(&body, "port", "port")?,
                 arg(&body, "code", "code")?,
@@ -547,7 +679,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await,
         ),
         "tv_peer_sync" => to_json(
-            source::lan_push::tv_peer_sync(
+            source::lan::legacy::tv_peer_sync(
                 arg(&body, "pairId", "pair_id")?,
                 opt_arg(&body, "ipOverride", "ip_override")?,
                 opt_arg(&body, "portOverride", "port_override")?,

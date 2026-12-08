@@ -11,7 +11,7 @@ fn normalize_account(value: Value, origin: &str) -> Result<Value, String> {
         if let Some(field) = source.get(key) { user[key] = field.clone(); }
     }
     if !user.get("id").and_then(Value::as_i64).is_some_and(|id| id > 0) {
-        return Err("账号资料响应无效，请重新登录".into());
+        return Err("error.accountProfileInvalid".into());
     }
     let interactions = value.get("interactions").or_else(|| user.get("interactions")).cloned();
     if let Some(ref interactions) = interactions { user["interactions"] = interactions.clone(); }
@@ -21,8 +21,8 @@ fn normalize_account(value: Value, origin: &str) -> Result<Value, String> {
 }
 
 fn normalize_account_history(value: Value) -> Result<Value, String> {
-    let items = value.get("items").and_then(Value::as_array).ok_or("观看历史响应无效")?;
-    let pagination = value.get("pagination").filter(|v| v.is_object()).ok_or("观看历史分页信息无效")?;
+    let items = value.get("items").and_then(Value::as_array).ok_or("error.accountHistoryInvalid")?;
+    let pagination = value.get("pagination").filter(|v| v.is_object()).ok_or("error.accountHistoryPaginationInvalid")?;
     let items: Vec<Value> = items.iter().filter_map(|item| {
         if item.get("target_type").and_then(Value::as_str) != Some("video") { return None; }
         let id = item.get("id")?.as_i64()?;
@@ -33,11 +33,12 @@ fn normalize_account_history(value: Value) -> Result<Value, String> {
             "updated_at": item.get("updated_at").and_then(Value::as_str).unwrap_or("")}))
     }).collect();
     for field in ["page", "pages", "size", "total"] {
-        if pagination.get(field).and_then(Value::as_u64).is_none() { return Err("观看历史分页信息无效".into()); }
+        if pagination.get(field).and_then(Value::as_u64).is_none() { return Err("error.accountHistoryPaginationInvalid".into()); }
     }
     Ok(json!({"items": items, "pagination": pagination}))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn api_login(
     state: &Api,
     username: String,
@@ -45,34 +46,41 @@ pub async fn api_login(
     expected_user_id: Option<i64>,
     expected_origin: Option<String>,
     credential_origin: Option<String>,
+    source_id: Option<String>,
+    fields: crate::source::auth::AuthFieldMap,
+    challenges: crate::source::auth::AuthFieldMap,
 ) -> Result<Value, String> {
     crate::net::refresh_client();
+    let active_sid = crate::source::active_source_id();
+    if source_id.as_deref().is_some_and(|s| !s.is_empty() && s != active_sid) {
+        return Err("error.accountOrLineChanged".into());
+    }
+    if active_sid.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceNotImportedYet"));
+    }
     let (origin, revision) = match (expected_user_id, expected_origin.as_deref(), credential_origin.as_deref()) {
-        (None, None, None) => (base(), state.session.revision()),
+        (None, None, None) => (base(), state.session.revision(&active_sid)),
         (Some(id), Some(expected), Some(saved)) => {
-            let session = state.account_session(Some(id), Some(expected))?;
+            let session = state.account_session(Some(id), Some(expected), Some(&active_sid))?;
             crate::session::verify_relogin_origins(saved, expected).await?;
+            if crate::source::active_source_id() != active_sid || base() != session.origin {
+                return Err("error.accountLoginLineChanged".into());
+            }
+            if state.session.revision(&active_sid) != session.revision {
+                return Err(crate::i18n_err::key("error.sessionLoginStateChanged"));
+            }
             (session.origin, session.revision)
         }
-        _ => return Err("自动重新登录缺少账号或线路信息".into()),
+        _ => return Err("error.accountReloginMissingScope".into()),
     };
-    let data = crate::source::invoke_active(
-        "login",
-        json!({ "username": username, "password": password }),
-        None,
-        Some(origin.clone()),
-    )
-    .await?;
-    if base() != origin {
-        return Err("登录期间线路已变化，请重新登录".into());
+    let payload = crate::source::auth::build_active_auth_payload("login", &username, &password, None, fields, challenges)?;
+    let data = crate::source::invoke_active("login", payload, None, Some(origin.clone())).await?;
+    if crate::source::active_source_id() != active_sid || base() != origin {
+        return Err("error.accountLoginLineChanged".into());
     }
-    let token = data
-        .get("token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "登录返回缺少 token".to_string())?
-        .to_string();
+    let token = data.get("token").and_then(Value::as_str).ok_or_else(|| "error.accountLoginMissingToken".to_string())?.to_string();
     let account = normalize_account(data, &origin)?;
-    state.session.commit_login(revision, &origin, expected_user_id, token, account["user"].clone())?;
+    state.session.commit_login(&active_sid, revision, &origin, expected_user_id, token, account["user"].clone())?;
     Ok(account)
 }
 
@@ -81,100 +89,74 @@ pub async fn api_register(
     username: String,
     password: String,
     email: String,
+    fields: crate::source::auth::AuthFieldMap,
+    challenges: crate::source::auth::AuthFieldMap,
 ) -> Result<Value, String> {
+    let active_sid = crate::source::active_source_id();
+    if active_sid.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceNotImportedYet"));
+    }
     let origin = base();
-    let revision = state.session.revision();
-    let data = crate::source::invoke_active(
-        "register",
-        json!({ "username": username, "password": password, "email": email }),
-        None,
-        Some(origin.clone()),
-    )
-    .await?;
-    let token = data
-        .get("token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "注册返回缺少 token".to_string())?
-        .to_string();
+    let revision = state.session.revision(&active_sid);
+    let payload = crate::source::auth::build_active_auth_payload("register", &username, &password, Some(&email), fields, challenges)?;
+    let data = crate::source::invoke_active("register", payload, None, Some(origin.clone())).await?;
+    let token = data.get("token").and_then(Value::as_str).ok_or_else(|| "error.accountRegisterMissingToken".to_string())?.to_string();
     let account = normalize_account(data, &origin)?;
     let user = account["user"].clone();
-    if base() != origin {
-        return Err("注册期间线路已变化，请重新登录".into());
+    if crate::source::active_source_id() != active_sid || base() != origin {
+        return Err("error.accountRegisterLineChanged".into());
     }
-    if !state.session.set_if_revision(revision, &origin, token, user) {
-        return Err("注册期间账号状态已变化，请重试".into());
+    if !state.session.set_if_revision(&active_sid, revision, &origin, token, user) {
+        return Err("error.accountRegisterStateChanged".into());
     }
     Ok(account)
 }
 
-pub async fn api_logout(state: &Api, expected_user_id: Option<i64>, expected_origin: Option<String>) -> Result<Value, String> {
-    let session = state.account_session(expected_user_id, expected_origin.as_deref())?;
-    let _ = crate::source::invoke_active(
-        "logout",
-        json!({}),
-        Some(session.token.clone()),
-        Some(session.origin.clone()),
-    )
-    .await;
+pub async fn api_logout(app: &crate::app_context::AppContext, state: &Api, expected_user_id: Option<i64>, expected_origin: Option<String>, expected_source_id: Option<String>) -> Result<Value, String> {
+    let session = state.account_session(expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref())?;
+    let _ = crate::source::invoke_active("logout", json!({}), Some(session.token.clone()), Some(session.origin.clone())).await;
     if !state.session.clear_if_current(&session) {
-        return Err("账号已变化，请重试".into());
+        return Err("error.accountStateChanged".into());
     }
+    crate::source::browser_fetch::clear_all(Some(&app));
     Ok(json!({ "ok": true }))
 }
 
-pub async fn api_me(state: &Api, expected_user_id: Option<i64>, expected_origin: Option<String>) -> Result<Value, String> {
-    let session = state.account_session(expected_user_id, expected_origin.as_deref())?;
-    let me = crate::source::invoke_active(
-        "me",
-        json!({}),
-        Some(session.token.clone()),
-        Some(session.origin.clone()),
-    )
-    .await?;
+pub async fn api_me(state: &Api, expected_user_id: Option<i64>, expected_origin: Option<String>, expected_source_id: Option<String>) -> Result<Value, String> {
+    let session = state.account_session(expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref())?;
+    let me = crate::source::invoke_active("me", json!({}), Some(session.token.clone()), Some(session.origin.clone())).await?;
     let account = normalize_account(me, &session.origin)?;
-    if base() != session.origin {
-        return Err("读取账号期间线路已变化".into());
+    if crate::source::active_source_id() != session.source_id || base() != session.origin {
+        return Err("error.accountReadLineChanged".into());
     }
     if !state.session.update_user_if_current(&session, account["user"].clone()) {
-        return Err("读取账号期间登录状态已变化".into());
+        return Err("error.accountReadSessionChanged".into());
     }
     Ok(account)
 }
 
-pub async fn api_account_history(state: &Api, expected_user_id: i64, expected_origin: String, page: u32, size: u32) -> Result<Value, String> {
-    let value = state
-        .account_source_call(
-            "accountHistory",
-            json!({ "page": page.max(1), "size": size.clamp(1, 100) }),
-            Some(expected_user_id),
-            Some(&expected_origin),
-        )
-        .await?;
+pub async fn api_account_history(state: &Api, expected_user_id: i64, expected_origin: String, expected_source_id: Option<String>, page: u32, size: u32) -> Result<Value, String> {
+    let value = state.account_source_call_scoped(
+        "accountHistory", json!({ "page": page.max(1), "size": size.clamp(1, 100) }),
+        Some(expected_user_id), Some(&expected_origin), expected_source_id.as_deref(),
+    ).await?;
     normalize_account_history(value)
 }
 
-pub async fn api_account_history_record(state: &Api, expected_user_id: i64, expected_origin: String, video_id: i64, ep: u32) -> Result<Value, String> {
-    if video_id <= 0 || ep == 0 { return Err("观看记录参数无效".into()); }
-    state
-        .account_source_call(
-            "accountHistoryRecord",
-            json!({ "videoId": video_id, "ep": ep }),
-            Some(expected_user_id),
-            Some(&expected_origin),
-        )
-        .await
+pub async fn api_account_history_record(state: &Api, expected_user_id: i64, expected_origin: String, expected_source_id: Option<String>, video_id: i64, ep: u32) -> Result<Value, String> {
+    if video_id <= 0 || ep == 0 { return Err("error.accountHistoryParamsInvalid".into()); }
+    state.account_source_call_scoped(
+        "accountHistoryRecord", json!({ "videoId": video_id, "ep": ep }),
+        Some(expected_user_id), Some(&expected_origin), expected_source_id.as_deref(),
+    ).await
 }
 
-pub async fn api_account_history_delete(state: &Api, expected_user_id: i64, expected_origin: String, ids: Vec<i64>) -> Result<Value, String> {
-    if ids.is_empty() || ids.len() > 200 || ids.iter().any(|id| *id <= 0) { return Err("观看记录参数无效".into()); }
-    state
-        .account_source_call(
-            "accountHistoryDelete",
-            json!({ "ids": ids }),
-            Some(expected_user_id),
-            Some(&expected_origin),
-        )
-        .await
+pub async fn api_account_history_delete(state: &Api, expected_user_id: i64, expected_origin: String, expected_source_id: Option<String>, ids: Vec<i64>) -> Result<Value, String> {
+    if ids.is_empty() || ids.len() > 200 || ids.iter().any(|id| *id <= 0) { return Err("error.accountHistoryParamsInvalid".into()); }
+    state.account_source_call_scoped(
+        "accountHistoryDelete", json!({ "ids": ids }),
+        Some(expected_user_id), Some(&expected_origin), expected_source_id.as_deref(),
+    ).await
 }
 
 #[cfg(test)]

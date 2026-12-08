@@ -1,7 +1,7 @@
 name: Publish i18n Packs
 run-name: "Publish i18n Packs · ${{ github.ref_name }}"
 
-# 仅在 main 合入语言包／文案变更（或维护者手动触发）时自动构建并滚动发布到预发布 Release `i18n-packs`。
+# 仅在 main 合入语言包/文案变更（或维护者手动触发）时自动构建并滚动发布到预发布 Release `i18n-packs`。
 # - 首次创建 Release 后永不强推或移动 `i18n-packs` Git tag；
 # - 先上传内容寻址 `<locale>.v2.<sha8>.json`，再原子覆盖 `registry.v2.json(.sig)`，旧 v2 哈希资产保留至少 24 小时（不触碰历史 v1 资产）；
 # - 当配置了 Environment secret `I18N_PACKS_SIGNING_PRIVATE_KEY` 时自动签出 Ed25519 `registry.v2.json.sig`。

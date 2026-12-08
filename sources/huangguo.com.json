@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "manifest": {
+    "schemaVersion": 1,
+    "id": "com.huangguo.drama",
+    "name": "黄果短剧 (huangguo.com)",
+    "version": "1.0.0",
+    "apiVersion": "1",
+    "description": "huangguo.com 官方短剧站视频源（含接口 AES-256-CBC 解密与封面 XOR 解密）",
+    "author": "HGhubX",
+    "runtime": {
+      "kind": "quickjs",
+      "entry": "inline"
+    },
+    "network": {
+      "origins": [
+        "https://dqsibjrdsxx5r.cloudfront.net",
+        "https://huangguo.com"
+      ],
+      "mediaOrigins": [
+        "https://dqsibjrdsxx5r.cloudfront.net",
+        "https://huangguo.com",
+        "https://zzzznnn.lkkwip.cn",
+        "https://andhsja.kuqawj.cn",
+        "https://je6c2.com",
+        "https://wwdhsja.kuqawj.cn"
+      ]
+    },
+    "media": {
+      "imageDecrypt": {
+        "algorithm": "xor",
+        "key": "2019ysapp7527",
+        "keyEncoding": "utf8",
+        "offset": 0,
+        "limit": 100
+      },
+      "coverAspect": "portrait"
+    },
+    "capabilities": {
+      "home": true,
+      "search": true,
+      "catalog": {
+        "categories": true,
+        "topics": false,
+        "tags": true,
+        "rankings": false,
+        "authors": false
+      },
+      "detail": {
+        "episodes": true,
+        "related": true,
+        "comments": false
+      },
+      "playback": {
+        "hls": true,
+        "mp4": false,
+        "subtitles": false
+      },
+      "posts": false,
+      "account": false,
+      "lines": true
+    },
+    "catalog": {
+      "channels": [
+        {
+          "id": "newest",
+          "label": "最新"
+        },
+        {
+          "id": "hot",
+          "label": "原创热播"
+        }
+      ]
+    },
+    "links": {
+      "videoIdPathPattern": "/video/([a-f0-9]+)"
+    }
+  },
+  "code": "const DEFAULT_API = \"https://dqsibjrdsxx5r.cloudfront.net\";\nconst DEFAULT_IMG = \"https://zzzznnn.lkkwip.cn\";\nconst DATA_KEY_SALT = \"65dc07d1b7915c6b2937432b091837a7\";\n\nfunction apiBase() {\n  const b = String(host.info.baseUrl || (host.info.origins && host.info.origins[0]) || DEFAULT_API).replace(/\\/+$/, \"\");\n  if (b === \"https://huangguo.com\") return DEFAULT_API;\n  return b;\n}\n\nfunction enc(v) {\n  return encodeURIComponent(String(v == null ? \"\" : v));\n}\n\nfunction decryptApiData(b64) {\n  const rawHex = host.crypto.base64ToHex(String(b64 || \"\"));\n  if (!rawHex || rawHex.length <= 24) throw new Error(\"接口加密数据长度异常\");\n  const nonceHex = rawHex.slice(0, 24);\n  const ctHex = rawHex.slice(24);\n  const saltHex = host.crypto.utf8ToHex(DATA_KEY_SALT);\n  const iHex = saltHex + nonceHex;\n  const iBytes = iHex.length >> 1;\n  const oHex = (iBytes >> 1) * 2;\n  const lHex = host.crypto.hash({ alg: \"sha256\", dataHex: iHex }).hex.slice(16, 48);\n  const pHex = host.crypto.hash({ alg: \"sha256\", dataHex: lHex + iHex.slice(0, oHex) }).hex;\n  const hHex = host.crypto.hash({ alg: \"sha256\", dataHex: iHex.slice(oHex) + lHex }).hex;\n  const keyHex = pHex.slice(0, 16) + hHex.slice(16, 48) + pHex.slice(48, 64);\n  const ivHex = hHex.slice(0, 8) + pHex.slice(24, 40) + hHex.slice(56, 64);\n  const dec = host.crypto.aesCbcDecrypt({ bits: 256, keyHex, ivHex, ciphertextHex: ctHex });\n  return JSON.parse(dec.plaintextUtf8);\n}\n\nfunction getJson(pathAndQuery) {\n  const res = host.fetch({\n    url: apiBase() + pathAndQuery,\n    method: \"GET\",\n    headers: { Accept: \"application/json\" },\n  });\n  let parsed;\n  try {\n    parsed = JSON.parse(res.text);\n  } catch (e) {\n    throw new Error(\"HTTP \" + res.status + \" 返回非 JSON\");\n  }\n  if (!res.ok) {\n    throw new Error((parsed && (parsed.msg || parsed.message)) || (\"HTTP \" + res.status));\n  }\n  if (parsed && typeof parsed === \"object\" && \"code\" in parsed && parsed.code !== 200 && parsed.code !== 0) {\n    throw new Error(parsed.msg || parsed.message || (\"接口错误 (\" + parsed.code + \")\"));\n  }\n  if (parsed && parsed.hash === true && typeof parsed.data === \"string\") {\n    return decryptApiData(parsed.data);\n  }\n  return parsed && typeof parsed === \"object\" && \"data\" in parsed ? parsed.data : parsed;\n}\n\nfunction getImgBase() {\n  const cached = host.storage.get(\"cfg:imgBase\");\n  if (cached) return String(cached);\n  try {\n    const cfg = getJson(\"/api/app/officialWebsite?path=/\");\n    const img = cfg && cfg.sourceList && cfg.sourceList.IMAGE;\n    if (img && typeof img === \"string\") {\n      const clean = img.replace(/\\/+$/, \"\");\n      host.storage.set(\"cfg:imgBase\", clean);\n      return clean;\n    }\n  } catch (_) {}\n  return DEFAULT_IMG;\n}\n\nfunction absCover(c) {\n  const s = String(c || \"\").trim();\n  if (!s) return \"\";\n  if (/^https?:\\/\\//i.test(s)) return s;\n  return getImgBase() + \"/\" + s.replace(/^\\/+/, \"\");\n}\n\nfunction toNumId(rawId) {\n  if (typeof rawId === \"number\" && Number.isFinite(rawId) && rawId > 0) return Math.floor(rawId);\n  const s = String(rawId || \"\").trim();\n  if (!s) return 0;\n  if (/^\\d+$/.test(s)) {\n    const n = Number(s);\n    if (Number.isSafeInteger(n) && n > 0) return n;\n  }\n  let h = 2166136261;\n  for (let i = 0; i < s.length; i++) {\n    h ^= s.charCodeAt(i);\n    h = Math.imul(h, 16777619) >>> 0;\n  }\n  const h2 = (parseInt(s.slice(-6), 16) || 0) >>> 0;\n  const num = ((h & 0x7ffff) * 16777216) + (h2 & 0xffffff) + 1;\n  host.storage.set(\"id:\" + num, s);\n  return num;\n}\n\nfunction resolveRawId(id) {\n  const mapped = host.storage.get(\"id:\" + String(id));\n  return mapped ? String(mapped) : String(id);\n}\n\nfunction mapVideoCard(v) {\n  const rawId = v.id || v.playletId || \"\";\n  const id = toNumId(rawId);\n  const tags = Array.isArray(v.tags) ? v.tags.map((t) => (typeof t === \"string\" ? t : t && t.name)).filter(Boolean) : [];\n  const totalEp = Number(v.totalEpisode || v.currentEpisode || 1) || 1;\n  return {\n    id,\n    title: String(v.title || \"\"),\n    cover: absCover(v.cover || v.horizontalCover || \"\"),\n    duration: Number(v.playTime || 0) || 0,\n    views: Number(v.realHotCount || 0) || 0,\n    tags,\n    ep_count: totalEp,\n    has_hevc: false,\n    score: 0,\n  };\n}\n\nfunction mapListResponse(data, page, size) {\n  const raw = Array.isArray(data) ? data : (data && (data.list || data.records)) || [];\n  const items = raw.map(mapVideoCard);\n  const hasMore = data && typeof data.hasNext === \"boolean\" ? data.hasNext : items.length >= size;\n  return { items, total: Number(data && data.total) || items.length, page, has_more: hasMore };\n}\n\nfunction buildM3u8Url(rawId, epUrl) {\n  const s = String(epUrl || \"\").trim();\n  if (!s) return \"\";\n  if (/^https?:\\/\\//i.test(s)) return s;\n  return apiBase() + \"/officialWebsite/video/\" + enc(rawId) + \"/m3u8/\" + s.replace(/^\\/+/, \"\");\n}\n\nfunction flattenTags(node, out) {\n  if (!node) return;\n  const name = String(node.name || \"\").trim();\n  if (name) {\n    out.push({ id: String(node.id || name), name, slug: String(node.seoSlug || name) });\n  }\n  if (Array.isArray(node.children)) {\n    for (const c of node.children) flattenTags(c, out);\n  }\n}\n\nmodule.exports = {\n  init() {\n    return { ok: true };\n  },\n\n  home({ page = 1, size = 20 } = {}) {\n    const data = getJson(\"/officialWebsite/video/list?pageNumber=\" + enc(page) + \"&pageSize=\" + enc(size));\n    return mapListResponse(data, page, size);\n  },\n\n  category({ cate = \"newest\", page = 1, size = 20 } = {}) {\n    if (cate === \"hot\") {\n      const data = getJson(\"/officialWebsite/original/video?pageNumber=\" + enc(page) + \"&pageSize=\" + enc(size));\n      return mapListResponse(data, page, size);\n    }\n    if (cate && cate !== \"newest\") {\n      const data = getJson(\"/officialWebsite/search?keyword=\" + enc(cate) + \"&pageNumber=\" + enc(page) + \"&pageSize=\" + enc(size));\n      return mapListResponse(data, page, size);\n    }\n    const data = getJson(\"/officialWebsite/video/list?pageNumber=\" + enc(page) + \"&pageSize=\" + enc(size));\n    return mapListResponse(data, page, size);\n  },\n\n  search({ q = \"\", page = 1, size = 20 } = {}) {\n    const kw = String(q || \"\").trim();\n    if (!kw) return this.home({ page, size });\n    const data = getJson(\"/officialWebsite/search?keyword=\" + enc(kw) + \"&pageNumber=\" + enc(page) + \"&pageSize=\" + enc(size));\n    return mapListResponse(data, page, size);\n  },\n\n  tags() {\n    const data = getJson(\"/officialWebsite/tag/list?type=video\");\n    const list = (data && data.list) || [];\n    const flat = [];\n    for (const item of list) flattenTags(item, flat);\n    return { categories: [{ name: \"全部标签\", tags: flat.map((t) => ({ name: t.name, slug: t.name })) }] };\n  },\n\n  hotTags() {\n    const res = this.tags();\n    const list = (res.categories && res.categories[0] && res.categories[0].tags) || [];\n    return { items: list.slice(0, 24) };\n  },\n\n  tagVideos({ tag = \"\", page = 1, size = 20 } = {}) {\n    const data = getJson(\"/officialWebsite/search?keyword=\" + enc(tag) + \"&pageNumber=\" + enc(page) + \"&pageSize=\" + enc(size));\n    return mapListResponse(data, page, size);\n  },\n\n  detail({ id }) {\n    const rawId = resolveRawId(id);\n    const v = getJson(\"/officialWebsite/video/\" + enc(rawId));\n    const numId = toNumId(v.id || rawId);\n    const eps = Array.isArray(v.episodes) ? v.episodes : [];\n    const mappedEps = eps.map((e, idx) => ({\n      ep_num: Number(e.episode) || (idx + 1),\n      title: String(e.title || (\"第 \" + (idx + 1) + \" 集\")),\n      duration: Number(e.playTime || 0) || 0,\n      status: 1,\n    }));\n    host.storage.set(\"ep:\" + numId, JSON.stringify({\n      rawId: String(v.id || rawId),\n      title: String(v.title || \"\"),\n      episodes: eps.map((e, idx) => ({\n        ep_num: Number(e.episode) || (idx + 1),\n        title: String(e.title || (\"第 \" + (idx + 1) + \" 集\")),\n        duration: Number(e.playTime || 0) || 0,\n        url: e.url || \"\",\n      })),\n    }));\n    const tags = Array.isArray(v.tags) ? v.tags.map((t) => (typeof t === \"string\" ? t : t && t.name)).filter(Boolean) : [];\n    const rel = Array.isArray(v.relatedVideos) ? v.relatedVideos.map(mapVideoCard) : [];\n    host.storage.set(\"rel:\" + numId, JSON.stringify(rel));\n    return {\n      id: numId,\n      title: String(v.title || \"\"),\n      desc: String(v.description || \"\"),\n      cover: absCover(v.cover || v.horizontalCover || \"\"),\n      duration: mappedEps[0] ? mappedEps[0].duration : 0,\n      views: Number(v.realHotCount || 0) || 0,\n      tags,\n      episodes: mappedEps.length ? mappedEps : [{ ep_num: 1, title: \"正片\", duration: 0, status: 1 }],\n      author: { id: 0, name: Array.isArray(v.actors) && v.actors.length ? v.actors.join(\" / \") : \"黄果短剧\" },\n      counts: { like: 0, collect: 0, comment: 0 },\n      video_url: eps[0] ? buildM3u8Url(v.id || rawId, eps[0].url) : \"\",\n    };\n  },\n\n  playback({ id, ep = 1 }) {\n    const epNum = Math.max(1, Number(ep) || 1);\n    let cache = null;\n    const rawCache = host.storage.get(\"ep:\" + String(id));\n    if (rawCache) {\n      try { cache = JSON.parse(rawCache); } catch (_) {}\n    }\n    if (!cache) {\n      this.detail({ id });\n      const retry = host.storage.get(\"ep:\" + String(id));\n      if (retry) {\n        try { cache = JSON.parse(retry); } catch (_) {}\n      }\n    }\n    const eps = (cache && cache.episodes) || [];\n    const chosen = eps.find((e) => Number(e.ep_num) === epNum) || eps[epNum - 1] || eps[0];\n    if (!chosen || !chosen.url) throw new Error(\"未找到可播放的分集地址\");\n    return {\n      id: Number(id) || 0,\n      ep: epNum,\n      duration: Number(chosen.duration || 0) || 0,\n      title: chosen.title || (cache && cache.title) || (\"第 \" + epNum + \" 集\"),\n      video_url: buildM3u8Url((cache && cache.rawId) || resolveRawId(id), chosen.url),\n    };\n  },\n\n  related({ id }) {\n    const rawRel = host.storage.get(\"rel:\" + String(id));\n    if (rawRel) {\n      try { return { items: JSON.parse(rawRel) }; } catch (_) {}\n    }\n    this.detail({ id });\n    const retry = host.storage.get(\"rel:\" + String(id));\n    return { items: retry ? JSON.parse(retry) : [] };\n  },\n\n  discoverMirrors() {\n    return {\n      items: [\n        { url: DEFAULT_API, name: \"黄果短剧 API 主线路\" },\n      ],\n    };\n  },\n\n  probeLine({ baseUrl }) {\n    const b = String(baseUrl || apiBase()).replace(/\\/+$/, \"\");\n    const res = host.fetch({ url: b + \"/officialWebsite/video/list?pageNumber=1&pageSize=1\", method: \"GET\" });\n    return { ok: res.ok };\n  },\n};\n",
+  "updateUrls": []
+}

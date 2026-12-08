@@ -43,14 +43,22 @@ pub fn key_fingerprint(raw_pub: &[u8]) -> String {
 
 /// Deterministic, language-independent signing payload shared with `scripts/pack-source.mjs`.
 pub fn canonical_payload(pkg: &SourcePackage) -> Vec<u8> {
+    use std::fmt::Write as _;
+
     let m = &pkg.manifest;
-    let img_dec = m
-        .media
-        .as_ref()
-        .and_then(|media| media.image_decrypt.as_ref())
-        .map(|d| format!("{}:{}:{}", d.algorithm, d.key, d.iv))
+    let media = m.media.as_ref();
+    let img_dec_cfg = media.and_then(|mc| mc.image_decrypt.as_ref());
+    let img_dec = img_dec_cfg
+        .map(|d| {
+            format!(
+                "{}:{}:{}",
+                d.algorithm,
+                d.key.as_deref().unwrap_or(""),
+                d.iv.as_deref().unwrap_or(""),
+            )
+        })
         .unwrap_or_default();
-    format!(
+    let mut payload = format!(
         "hghubx-source-v1\nid={}\nversion={}\napi={}\nruntime={}\norigins={}\nmedia={}\npublish={}\nupdates={}\nimgdec={}\ncode_sha256={}\n",
         m.id,
         m.version,
@@ -62,24 +70,93 @@ pub fn canonical_payload(pkg: &SourcePackage) -> Vec<u8> {
         pkg.update_urls.join(","),
         img_dec,
         sha256_hex(pkg.code.as_bytes()),
-    )
-    .into_bytes()
+    );
+    let hls_unwrap_cfg = media.and_then(|mc| mc.hls_unwrap.as_ref());
+    if let Some(u) = hls_unwrap_cfg {
+        let _ = writeln!(
+            payload,
+            "hlsunwrap={}:{}:{}",
+            u.kind,
+            u.chunk.as_deref().unwrap_or(""),
+            u.encoding.as_deref().unwrap_or(""),
+        );
+    }
+    if m.network.is_browser_mode() {
+        payload.push_str("netmode=browser\n");
+    }
+    // Optional v1 extensions appended strictly when declared so existing signed v1 manifests
+    // without these fields produce the exact same byte-for-byte signing payload.
+    if let Some(d) = img_dec_cfg {
+        let mut opts: Vec<String> = Vec::new();
+        if let Some(enc) = d.key_encoding.as_deref() {
+            opts.push(format!("enc={enc}"));
+        }
+        if let Some(offset) = d.offset {
+            opts.push(format!("offset={offset}"));
+        }
+        if let Some(limit) = d.limit {
+            opts.push(format!("limit={limit}"));
+        }
+        if let Some(strip) = d.strip_bytes {
+            opts.push(format!("strip={strip}"));
+        }
+        if let Some(scan) = d.max_scan_bytes {
+            opts.push(format!("scan={scan}"));
+        }
+        if !opts.is_empty() {
+            let _ = writeln!(payload, "imgdec_opts={}", opts.join(","));
+        }
+    }
+    if let Some(u) = hls_unwrap_cfg {
+        let mut opts: Vec<String> = Vec::new();
+        if let Some(strip) = u.strip_bytes {
+            opts.push(format!("strip={strip}"));
+        }
+        if let Some(scan) = u.max_scan_bytes {
+            opts.push(format!("scan={scan}"));
+        }
+        if let Some(fmp4) = u.allow_fmp4 {
+            opts.push(format!("fmp4={}", u8::from(fmp4)));
+        }
+        if !opts.is_empty() {
+            let _ = writeln!(payload, "hlsunwrap_opts={}", opts.join(","));
+        }
+    }
+    if let Some(mc) = media {
+        if !mc.image_hosts.is_empty() {
+            let _ = writeln!(payload, "imghosts={}", mc.image_hosts.join(","));
+        }
+        if !mc.image_headers.is_empty() {
+            let mut entries: Vec<(String, &str, &str)> = mc
+                .image_headers
+                .iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), k.as_str(), v.trim()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            for (lower_k, _, val) in entries {
+                let _ = writeln!(payload, "imgheader.{lower_k}={val}");
+            }
+        }
+    }
+    payload.into_bytes()
 }
 
 fn verify_ed25519(raw_pub: &[u8], payload: &[u8], sig_b64url: &str) -> Result<(), String> {
     let pub_arr: [u8; 32] = raw_pub
         .try_into()
-        .map_err(|_| "签名公钥长度无效".to_string())?;
-    let vk = VerifyingKey::from_bytes(&pub_arr).map_err(|_| "签名公钥无效".to_string())?;
+        .map_err(|_| crate::i18n_err::key("error.sourceSigPublicKeyInvalid"))?;
+    let verifying_key = VerifyingKey::from_bytes(&pub_arr)
+        .map_err(|_| crate::i18n_err::key("error.sourceSigPublicKeyInvalid"))?;
     let sig_bytes = B64_URL
         .decode(sig_b64url.trim().as_bytes())
-        .map_err(|_| "签名编码无效")?;
+        .map_err(|_| crate::i18n_err::key("error.sourceSigInvalid"))?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
-        .map_err(|_| "签名长度无效".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(payload, &sig)
-        .map_err(|_| "视频源签名验证失败：内容可能已被篡改".into())
+        .map_err(|_| crate::i18n_err::key("error.sourceSigInvalid"))?;
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify(payload, &signature)
+        .map_err(|_| crate::i18n_err::key("error.sourceSigVerifyFailed"))
 }
 
 fn find_trusted_key_by_id<'a>(keys: &'a [(&'a str, &'a str)], key_id: &str) -> Option<&'a str> {
@@ -115,13 +192,16 @@ pub(crate) fn verify_package_with_keys(
         });
     };
     if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
-        return Err(format!("不支持的签名算法：{}", sig.algorithm));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceSigUnsupportedAlg",
+            &sig.algorithm,
+        ));
     }
 
     if let Some(trusted_b64) = find_trusted_key_by_id(trusted_keys, sig.key_id.trim()) {
         let raw_pub = B64_URL
             .decode(trusted_b64.as_bytes())
-            .map_err(|_| "内置受信任公钥格式异常")?;
+            .map_err(|_| crate::i18n_err::key("error.sourceSigPublicKeyInvalid"))?;
         verify_ed25519(&raw_pub, &payload, &sig.sig)?;
         return Ok(SignatureInfo {
             status: "trusted".into(),
@@ -133,7 +213,7 @@ pub(crate) fn verify_package_with_keys(
     if let Some(pub_b64) = sig.public_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let raw_pub = B64_URL
             .decode(pub_b64.as_bytes())
-            .map_err(|_| "视频源附带公钥编码无效")?;
+            .map_err(|_| crate::i18n_err::key("error.sourceSigPublicKeyInvalid"))?;
         verify_ed25519(&raw_pub, &payload, &sig.sig)?;
         let fp = key_fingerprint(&raw_pub);
         if let Some(trusted_id) = find_trusted_id_by_key(trusted_keys, pub_b64) {
@@ -158,16 +238,15 @@ pub(crate) fn verify_package_with_keys(
 }
 
 #[cfg(test)]
-pub(crate) fn sign_for_test(pkg: &mut SourcePackage, seed_bytes: &[u8], key_id: &str, include_pub: bool) {
+pub(crate) fn sign_for_test(pkg: &mut SourcePackage, seed: &[u8; 32], key_id: &str, include_pub: bool) {
     use ed25519_dalek::{Signer, SigningKey};
-    let seed: [u8; 32] = seed_bytes.try_into().expect("valid 32-byte ed25519 seed");
-    let pair = SigningKey::from_bytes(&seed);
+    let signing = SigningKey::from_bytes(seed);
     let payload = canonical_payload(pkg);
-    let sig = pair.sign(&payload);
+    let sig = signing.sign(&payload);
     pkg.signature = Some(super::manifest::SourceSignature {
         algorithm: "ed25519".into(),
         key_id: key_id.into(),
-        public_key: include_pub.then(|| B64_URL.encode(pair.verifying_key().as_bytes())),
+        public_key: include_pub.then(|| B64_URL.encode(signing.verifying_key().as_bytes())),
         sig: B64_URL.encode(sig.to_bytes()),
     });
 }

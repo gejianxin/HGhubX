@@ -19,6 +19,7 @@ pub struct ServerEvent {
     pub payload: Value,
 }
 
+#[derive(Clone)]
 pub struct AppContext {
     pub api: Arc<crate::api::Api>,
     pub data_dir: PathBuf,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   api,
@@ -11,27 +11,25 @@ import {
   type TvSyncData,
 } from "../../shared/api/api";
 import { formatSourceImportError } from "../../shared/api/errorFormat";
-import { decodeQrFromFile, decodeQrFromVideo, hasNativeBarcodeDetector, parseTvLanTarget } from "../../shared/lib/qrDecode";
+import { decodeQrFromFile, decodeQrFromVideo, hasNativeBarcodeDetector, parseLanQrTarget, parseTvLanTarget } from "../../shared/lib/qrDecode";
 import { registerOverlayBack } from "../../shared/lib/back";
+import { notifySourceChanged } from "../../shared/lib/sourceEvents";
+import { retainDarkSystemBarSurface } from "../../shared/lib/systemTheme";
 import { useContentPreferences, mergeContentPreferences } from "../../shared/model/contentPreferences";
-import { useHistory, useStore } from "../../shared/model/store";
+import { useAccount, useHistory, usePreferences, useToast } from "../../shared/model/store";
 import { autoLineEnabled } from "../../shared/network/autoLine";
-import { tr } from "../../shared/i18n";
+import { tr, trDynamic } from "../../shared/i18n";
 import { ICheck, IClose, IRefresh, IScan } from "../../shared/ui/icons";
 import { Button, Input, Surface } from "../../shared/ui/ios/controls";
 import { useDialogFocusTrap } from "../../shared/ui/ios/dialogFocus";
 import { Loader } from "../../shared/ui/ios/effects";
 import { Modal, Sheet } from "../../shared/ui/ui";
+import { LiveSourceTransferProgress } from "../../shared/ui/SourceTransferProgressCard";
 import "./tv-qr-sync.css";
-
-function notifySourceChanged() {
-  window.dispatchEvent(new CustomEvent("hg:line-changed"));
-  window.dispatchEvent(new CustomEvent("hg:source-changed"));
-}
 
 function defaultPhoneName() {
   if (platform === "ios") return "iPhone";
-  if (platform === "android") return "Android 手机";
+  if (platform === "android") return tr("tvSync.androidPhone");
   if (platform === "harmony") return "HarmonyOS";
   if (platform === "macos") return "Mac";
   if (platform === "windows") return "Windows";
@@ -141,16 +139,21 @@ export default function TvQrSyncModal({
   onClose,
   onSuccess,
   onSubscription,
+  onLanTarget,
   initialView = "scan",
 }: {
   open: boolean;
   onClose: () => void;
-  onSuccess?: () => void;
+  onSuccess?: (importedIds?: string[]) => void;
   /** 扫到订阅清单时交给调用方展示订阅选择器；未提供时提示到「视频源」导入。 */
   onSubscription?: (preview: SubscriptionPreview) => void;
+  /** 扫到局域网互联目标（v2 或兼容 v1）时转交统一「局域网互联」处理。 */
+  onLanTarget?: (raw: string) => void;
   initialView?: "scan" | "hub";
 }) {
-  const { favs, postFavs, preferHevc, mergePeerLibrary, toast } = useStore();
+  const { favs, postFavs, mergePeerLibrary } = useAccount();
+  const { preferHevc } = usePreferences();
+  const toast = useToast();
   const history = useHistory(open);
   const { preferences } = useContentPreferences();
 
@@ -160,6 +163,7 @@ export default function TvQrSyncModal({
   const [discovering, setDiscovering] = useState(false);
 
   const [cameraState, setCameraState] = useState<"starting" | "ready" | "error">("starting");
+  const [pageVisible, setPageVisible] = useState(() => typeof document === "undefined" || !document.hidden);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualText, setManualText] = useState("");
   const [codeTarget, setCodeTarget] = useState<{ name: string; ip: string; port: number } | null>(null);
@@ -312,7 +316,7 @@ export default function TvQrSyncModal({
 
     const title = res.legacySourceOnly
       ? tr("tvSync.sourceConfiguredOlderTvDoesntSupport")
-      : tr("tvSync.syncedWith", res.tvName);
+      : tr("tvSync.syncedWith", trDynamic(res.tvName));
     setDoneBanner({ title, badges });
     setStatus("done");
     toast(badges.length ? `${title} · ${badges.join(" · ")}` : title, res.legacySourceOnly ? "info" : "ok");
@@ -336,6 +340,21 @@ export default function TvQrSyncModal({
     setStatus("syncing");
 
     try {
+      const lanTarget = parseLanQrTarget(raw);
+      if (lanTarget) {
+        if (onLanTarget) {
+          setStatus("idle");
+          onLanTarget(raw);
+          onClose();
+          return;
+        }
+        if (lanTarget.protocolVersion === 2) {
+          setStatus("idle");
+          window.dispatchEvent(new CustomEvent("hg:open-lan-interconnect", { detail: { initialTarget: raw } }));
+          onClose();
+          return;
+        }
+      }
       const target = parseTvLanTarget(raw);
       if (target) {
         const res = await api.tvPeerPairQr(
@@ -354,12 +373,28 @@ export default function TvQrSyncModal({
           onClose();
           return;
         }
+        if (res.kind === "bundleImported") {
+          if (!res.imported.length) {
+            throw new Error(res.failed[0] ? formatSourceImportError(res.failed[0].error).message : tr("common.failed"));
+          }
+          const msg = res.failed.length > 0
+            ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
+            : tr("app.importedVideoSources", res.imported.length);
+          notifySourceChanged();
+          setDoneBanner({ title: msg, badges: [] });
+          setStatus("done");
+          toast(msg, res.failed.length > 0 ? "info" : "ok");
+          onSuccess?.(res.imported.map((s) => s.id));
+          window.clearTimeout(autoCloseRef.current);
+          autoCloseRef.current = window.setTimeout(() => onClose(), 900);
+          return;
+        }
         const summary = res.summary;
         notifySourceChanged();
         setDoneBanner({ title: tr("common.importedV", summary.name, summary.version), badges: [] });
         setStatus("done");
         toast(tr("common.importedV", summary.name, summary.version), "ok");
-        onSuccess?.();
+        onSuccess?.([summary.id]);
         window.clearTimeout(autoCloseRef.current);
         autoCloseRef.current = window.setTimeout(() => onClose(), 900);
       }
@@ -369,7 +404,7 @@ export default function TvQrSyncModal({
     } finally {
       busyRef.current = false;
     }
-  }, [stopCamera, buildSyncPayload, finishBidirectionalSync, toast, onSuccess, onSubscription, onClose]);
+  }, [stopCamera, buildSyncPayload, finishBidirectionalSync, toast, onSuccess, onSubscription, onLanTarget, onClose]);
 
   const syncWithPairedTv = useCallback(async (tv: MergedTvItem) => {
     if (!tv.pairId || busyRef.current) return;
@@ -444,9 +479,17 @@ export default function TvQrSyncModal({
     }
   };
 
+  useEffect(() => {
+    if (!open || typeof document === "undefined") return;
+    const syncVisibility = () => setPageVisible(!document.hidden);
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, [open]);
+
   // Camera viewfinder loop when in full-screen "scan" mode and idle
   useEffect(() => {
-    if (!open || view !== "scan" || manualOpen || codeTarget || status !== "idle") {
+    if (!open || view !== "scan" || manualOpen || codeTarget || status !== "idle" || !pageVisible) {
       stopCamera();
       return;
     }
@@ -507,7 +550,7 @@ export default function TvQrSyncModal({
 
         const intervalMs = hasNativeBarcodeDetector() ? 180 : 260;
         const tick = async () => {
-          if (!alive) return;
+          if (!alive || document.hidden) return;
           if (!decodingRef.current && videoRef.current) {
             decodingRef.current = true;
             try {
@@ -522,7 +565,7 @@ export default function TvQrSyncModal({
               decodingRef.current = false;
             }
           }
-          if (alive) timer = window.setTimeout(() => void tick(), intervalMs);
+          if (alive && !document.hidden) timer = window.setTimeout(() => void tick(), intervalMs);
         };
         timer = window.setTimeout(() => void tick(), 200);
       } catch {
@@ -536,7 +579,7 @@ export default function TvQrSyncModal({
       window.clearTimeout(timer);
       stopCamera();
     };
-  }, [open, view, manualOpen, codeTarget, status, selectedCameraId, handleDecodedRaw, stopCamera]);
+  }, [open, view, manualOpen, codeTarget, status, pageVisible, selectedCameraId, handleDecodedRaw, stopCamera]);
 
   const cycleRearCamera = () => {
     if (rearCameraIds.length < 2) return;
@@ -632,6 +675,11 @@ export default function TvQrSyncModal({
     />
   );
 
+  useLayoutEffect(() => {
+    if (!open || view !== "scan") return;
+    return retainDarkSystemBarSurface();
+  }, [open, view]);
+
   if (!open) return null;
 
   if (view === "scan") {
@@ -643,6 +691,7 @@ export default function TvQrSyncModal({
         aria-modal="true"
         aria-label={tr("account.scanQr")}
         className="tv-sync-camera fixed inset-0 z-[290] bg-black text-white flex flex-col select-none"
+        style={{ paddingBottom: "max(16px, var(--native-sab, 0px), env(safe-area-inset-bottom, 0px), var(--native-ime-overlap, 0px))" }}
       >
         {fileInput}
         <video
@@ -656,7 +705,7 @@ export default function TvQrSyncModal({
         {/* Top bar */}
         <div
           className="relative z-10 flex items-center justify-between gap-3 px-4 pb-3"
-          style={{ paddingTop: "max(14px, var(--native-sat, env(safe-area-inset-top, 0px)))" }}
+          style={{ paddingTop: "max(14px, var(--native-sat, 0px), env(safe-area-inset-top, 0px))" }}
         >
           <Button onClick={handleClose} disabled={isBusy} aria-label={tr("common.close")} className="ios-icon-button">
             <IClose size={18} />
@@ -691,7 +740,7 @@ export default function TvQrSyncModal({
         </div>
 
         {/* Center viewport */}
-        <div className="relative z-10 flex-1 flex items-center justify-center px-6" onClick={triggerTapFocus}>
+        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-6" onClick={triggerTapFocus}>
           {focusPulse && (
             <span
               aria-hidden
@@ -699,15 +748,21 @@ export default function TvQrSyncModal({
               style={{ left: focusPulse.x, top: focusPulse.y }}
             />
           )}
-          {status === "syncing" && (
-            <div className="w-full max-w-[300px] rounded-2xl bg-black/75 backdrop-blur-xl border border-white/15 p-6 flex flex-col items-center gap-3 text-center">
-              <Loader />
-              <div className="text-[14px] font-medium text-white">{tr("tvSync.connectingAndSyncing")}</div>
-            </div>
-          )}
+          <LiveSourceTransferProgress
+            kind="import"
+            active={status === "syncing"}
+            surface="overlay"
+            className="max-w-[320px]"
+            fallback={(
+              <div className="w-full max-w-[300px] rounded-2xl bg-black/85 border border-white/15 p-6 flex flex-col items-center gap-3 text-center">
+                <Loader />
+                <div className="text-[14px] font-medium text-white">{tr("tvSync.connectingAndSyncing")}</div>
+              </div>
+            )}
+          />
 
           {status === "done" && doneBanner && (
-            <div className="w-full max-w-[320px] rounded-2xl bg-black/80 backdrop-blur-xl border border-mint/40 p-6 flex flex-col items-center gap-3 text-center">
+            <div className="w-full max-w-[320px] rounded-2xl bg-black/85 border border-mint/40 p-6 flex flex-col items-center gap-3 text-center">
               <div className="w-11 h-11 rounded-full bg-mint/20 border border-mint/50 flex items-center justify-center text-mint">
                 <ICheck size={22} />
               </div>
@@ -723,7 +778,7 @@ export default function TvQrSyncModal({
           )}
 
           {status === "error" && (
-            <div className="w-full max-w-[320px] rounded-2xl bg-black/80 backdrop-blur-xl border border-danger/40 p-5 flex flex-col items-center gap-3 text-center">
+            <div className="w-full max-w-[320px] rounded-2xl bg-black/85 border border-danger/40 p-5 flex flex-col items-center gap-3 text-center">
               <p role="alert" className="text-[13px] text-danger break-words">{error}</p>
               <Button
                 variant="primary"
@@ -736,9 +791,10 @@ export default function TvQrSyncModal({
           )}
 
           {status === "idle" && manualOpen && (
-            <div className="w-full max-w-[340px] rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 p-4 space-y-3">
+            <div className="w-full max-w-[340px] rounded-2xl bg-black/85 border border-white/15 p-4 space-y-3">
               <Input
                 aria-label={tr("common.importSource")}
+                placeholder={tr("tvSync.manualInputPlaceholder")}
                 value={manualText}
                 onChange={(e) => setManualText(e.target.value)}
                 className="tv-sync-input"
@@ -766,7 +822,7 @@ export default function TvQrSyncModal({
           )}
 
           {status === "idle" && !manualOpen && codeTarget && (
-            <div className="w-full max-w-[320px] rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 p-5 space-y-3 text-center">
+            <div className="w-full max-w-[320px] rounded-2xl bg-black/85 border border-white/15 p-5 space-y-3 text-center">
               <div className="text-[15px] font-bold text-white">{codeTarget.name}</div>
               <Input
                 inputMode="numeric"
@@ -817,11 +873,8 @@ export default function TvQrSyncModal({
         </div>
 
         {/* Bottom LAN discovery tray */}
-        <div
-          className="relative z-10 mx-auto w-full max-w-[480px] px-4 pt-2"
-          style={{ paddingBottom: "max(16px, var(--native-sab, env(safe-area-inset-bottom, 0px)))" }}
-        >
-          <div className="rounded-2xl bg-black/70 backdrop-blur-xl border border-white/12 p-3.5 space-y-2.5">
+        <div className="relative z-10 shrink-0 mx-auto w-full max-w-[480px] px-4 pt-2">
+          <div className="rounded-2xl bg-black/82 border border-white/12 p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-semibold text-white/80">{tr("tvSync.tvsOnSameWiFi")}</span>
               <Button
@@ -886,7 +939,7 @@ export default function TvQrSyncModal({
 
   // "hub" view: Paired & discovered TVs inside Settings Sheet/Modal
   const hubBody = (
-    <div className="flex flex-col min-h-0 max-h-[82dvh]">
+    <div data-sheet-body="" className={`flex flex-col min-h-0 ${isMobile ? "max-h-full" : "max-h-[82dvh]"}`}>
       {fileInput}
       <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-3.5 border-b border-s3">
         <div className="flex items-center gap-2 min-w-0">
@@ -901,7 +954,7 @@ export default function TvQrSyncModal({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 scroll-y p-4 space-y-3">
+      <div className="flex-1 min-h-0 scroll-y overflow-y-auto p-4 space-y-3">
         {codeTarget && (
           <Surface className="rounded-(--r-md) bg-s2 p-3.5 space-y-2.5">
             <div className="text-[13px] font-semibold text-on">{tr("tvSync.enter4DigitPinOn", codeTarget.name)}</div>
@@ -990,6 +1043,6 @@ export default function TvQrSyncModal({
   );
 
   return isMobile
-    ? <Sheet open={open} onClose={handleClose} label={tr("settings.connectTv")}>{hubBody}</Sheet>
+    ? <Sheet open={open} onClose={handleClose} label={tr("settings.connectTv")} avoidNativeKeyboard>{hubBody}</Sheet>
     : <Modal open={open} onClose={handleClose} label={tr("settings.connectTv")} width={460}>{hubBody}</Modal>;
 }

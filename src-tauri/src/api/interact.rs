@@ -10,15 +10,12 @@ pub async fn api_like(
     on: bool,
     expected_user_id: Option<i64>,
     expected_origin: Option<String>,
+    expected_source_id: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .account_source_call(
-            "like",
-            json!({ "id": id, "ep": ep, "on": on }),
-            expected_user_id,
-            expected_origin.as_deref(),
-        )
-        .await
+    state.account_source_call_scoped(
+        "like", json!({ "id": id, "ep": ep, "on": on }),
+        expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref(),
+    ).await
 }
 
 pub async fn api_collect(
@@ -27,15 +24,12 @@ pub async fn api_collect(
     on: bool,
     expected_user_id: Option<i64>,
     expected_origin: Option<String>,
+    expected_source_id: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .account_source_call(
-            "collect",
-            json!({ "id": id, "on": on }),
-            expected_user_id,
-            expected_origin.as_deref(),
-        )
-        .await
+    state.account_source_call_scoped(
+        "collect", json!({ "id": id, "on": on }),
+        expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref(),
+    ).await
 }
 
 pub async fn api_follow(
@@ -44,15 +38,12 @@ pub async fn api_follow(
     on: bool,
     expected_user_id: Option<i64>,
     expected_origin: Option<String>,
+    expected_source_id: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .account_source_call(
-            "follow",
-            json!({ "uid": uid, "on": on }),
-            expected_user_id,
-            expected_origin.as_deref(),
-        )
-        .await
+    state.account_source_call_scoped(
+        "follow", json!({ "uid": uid, "on": on }),
+        expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref(),
+    ).await
 }
 
 pub async fn api_post_like(
@@ -61,15 +52,12 @@ pub async fn api_post_like(
     on: bool,
     expected_user_id: Option<i64>,
     expected_origin: Option<String>,
+    expected_source_id: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .account_source_call(
-            "postLike",
-            json!({ "id": id, "on": on }),
-            expected_user_id,
-            expected_origin.as_deref(),
-        )
-        .await
+    state.account_source_call_scoped(
+        "postLike", json!({ "id": id, "on": on }),
+        expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref(),
+    ).await
 }
 
 pub async fn api_post_collect(
@@ -78,15 +66,12 @@ pub async fn api_post_collect(
     on: bool,
     expected_user_id: Option<i64>,
     expected_origin: Option<String>,
+    expected_source_id: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .account_source_call(
-            "postCollect",
-            json!({ "id": id, "on": on }),
-            expected_user_id,
-            expected_origin.as_deref(),
-        )
-        .await
+    state.account_source_call_scoped(
+        "postCollect", json!({ "id": id, "on": on }),
+        expected_user_id, expected_origin.as_deref(), expected_source_id.as_deref(),
+    ).await
 }
 
 pub async fn api_post_comments(

@@ -7,6 +7,7 @@ import type {
 } from "../api/api";
 
 export const DEFAULT_LOCALE = "zh-CN";
+export const DEFAULT_FALLBACK_LOCALE = "en";
 export const BUILTIN_LOCALE = "zh-CN";
 export const BUILTIN_LOCALES = ["zh-CN", "zh-TW", "en"] as const;
 
@@ -22,6 +23,9 @@ let reverseBaseMap: Map<string, MessageKey> | null = null;
 export function isMessageKey(value: string): value is MessageKey {
   return Object.prototype.hasOwnProperty.call(BASE_MESSAGES, value);
 }
+
+/** 只标记、不翻译：用于模块级常量或底层抛错。使用处必须再用 `tr()`/`trDynamic()` 显示，语言切换后才会更新。 */
+export const N_ = <K extends MessageKey>(key: K): K => key;
 
 /** Lazily map a known Simplified Chinese runtime string (e.g. Rust error text) to its semantic MessageKey. */
 export function findKeyByBaseText(text: string): MessageKey | null {
@@ -146,14 +150,69 @@ type BuiltinPackJsonModule = {
   default?: { messages?: Record<string, string> };
 };
 
+declare const __HGHUBX_TV_I18N_SCRIPTS__: Readonly<Partial<Record<BuiltinLocale, string>>> | null | undefined;
+
+type TvI18nGlobal = typeof globalThis & {
+  __HGHUBX_I18N_PACKS__?: Partial<Record<BuiltinLocale, Record<string, string>>>;
+};
+
+/**
+ * TV production builds emit pruned `zh-TW` / `en` packs as classic `<script>` assets
+ * (`script-src 'self'`, Chrome 60 native, CSP-safe without `fetch()`) so the cold-start
+ * IIFE only carries `zh-CN`.
+ */
+function loadTvClassicI18nPack(locale: BuiltinLocale): Promise<BuiltinPackJsonModule> {
+  const store = (globalThis as TvI18nGlobal).__HGHUBX_I18N_PACKS__;
+  const existing = store?.[locale];
+  if (existing && typeof existing === "object") {
+    return Promise.resolve({ messages: existing });
+  }
+  const relPath =
+    typeof __HGHUBX_TV_I18N_SCRIPTS__ === "object" && __HGHUBX_TV_I18N_SCRIPTS__
+      ? __HGHUBX_TV_I18N_SCRIPTS__[locale]
+      : undefined;
+  if (!relPath || typeof document === "undefined") {
+    return Promise.reject(new Error(N_("i18n.loadFailed")));
+  }
+  const base = import.meta.env.BASE_URL || "/";
+  const src = `${base.endsWith("/") ? base : `${base}/`}${relPath.replace(/^\/+/, "")}`;
+  return new Promise<BuiltinPackJsonModule>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.async = true;
+    script.src = src;
+    script.onload = () => {
+      const loaded = (globalThis as TvI18nGlobal).__HGHUBX_I18N_PACKS__?.[locale];
+      if (loaded && typeof loaded === "object") {
+        resolve({ messages: loaded });
+      } else {
+        script.remove();
+        reject(new Error(N_("i18n.loadFailed")));
+      }
+    };
+    script.onerror = () => {
+      script.remove();
+      reject(new Error(N_("i18n.loadFailed")));
+    };
+    document.head.appendChild(script);
+  });
+}
+
 /**
  * Lazy code-split dynamic JSON imports referencing `i18n/packs/{zh-TW,en}.json` directly
  * as the single source of truth (zero file duplication, minimal cold-start bundle).
+ * In TV production builds (`format: "iife"`, `inlineDynamicImports: true`), load via classic
+ * `<script>` tags so unused locales stay outside the synchronous boot bundle.
  */
-const BUILTIN_PACK_LOADERS: Partial<Record<BuiltinLocale, () => Promise<BuiltinPackJsonModule>>> = {
-  "zh-TW": () => import("../../../i18n/packs/zh-TW.json") as Promise<BuiltinPackJsonModule>,
-  en: () => import("../../../i18n/packs/en.json") as Promise<BuiltinPackJsonModule>,
-};
+const BUILTIN_PACK_LOADERS: Partial<Record<BuiltinLocale, () => Promise<BuiltinPackJsonModule>>> =
+  !import.meta.env.DEV && import.meta.env.VITE_APP_EDITION === "tv"
+    ? {
+        "zh-TW": () => loadTvClassicI18nPack("zh-TW"),
+        en: () => loadTvClassicI18nPack("en"),
+      }
+    : {
+        "zh-TW": () => import("../../../i18n/packs/zh-TW.json") as Promise<BuiltinPackJsonModule>,
+        en: () => import("../../../i18n/packs/en.json") as Promise<BuiltinPackJsonModule>,
+      };
 
 const builtinDictCache = new Map<BuiltinLocale, Dictionary>();
 const builtinDictPending = new Map<BuiltinLocale, Promise<Dictionary>>();
@@ -174,7 +233,7 @@ export async function loadBuiltinDictionary(locale: BuiltinLocale): Promise<Dict
     .then((mod) => {
       const raw = mod?.messages ?? mod?.default?.messages;
       const dict = toNullProtoDict(raw);
-      if (!dict) throw new Error("语言包加载失败");
+      if (!dict) throw new Error(N_("i18n.loadFailed"));
       builtinDictCache.set(locale, dict);
       return dict;
     })
@@ -331,6 +390,27 @@ export function resolveLocaleMeta(
     dir: "ltr",
     builtin: false,
   };
+}
+
+export function isChineseLocale(locale: Locale): boolean {
+  return locale.split("-")[0]?.toLowerCase() === "zh";
+}
+
+/**
+ * Pick the default built-in fallback locale for missing translations.
+ * - Chinese variants (`zh-*`) fall back within Chinese (`familyFallback` -> `zh-CN` canonical base).
+ * - `en` and locales whose `familyFallback` is already `en` (e.g. `en-GB`) skip the duplicate layer.
+ * - All other locales (e.g. `th`, `ja`, `ko`, `fr`, `fr-CA`) fall back to built-in `en` before `zh-CN`.
+ */
+export function pickDefaultFallbackCode(
+  locale: Locale,
+  familyFallbackCode: string | null,
+): BuiltinLocale | null {
+  if (isChineseLocale(locale)) return null;
+  if (locale === DEFAULT_FALLBACK_LOCALE || familyFallbackCode === DEFAULT_FALLBACK_LOCALE) {
+    return null;
+  }
+  return DEFAULT_FALLBACK_LOCALE;
 }
 
 /** Pick the best same-language-family installed fallback (e.g. zh-HK -> zh-TW, en-GB -> en). */

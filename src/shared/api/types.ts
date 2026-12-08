@@ -57,6 +57,12 @@ export type Detail = {
   tracking_episodes?: Record<string, { video_id?: string | number }>;
 };
 
+export type PlayHeaders = {
+  Referer?: string;
+  "User-Agent"?: string;
+  Origin?: string;
+};
+
 export type PlayInfo = {
   id: number | string;
   /** Current endpoints use ep, older endpoints use ep_num. Both may be strings. */
@@ -67,6 +73,7 @@ export type PlayInfo = {
   video_url: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
+  headers?: PlayHeaders;
 };
 
 export type RankItem = {
@@ -213,7 +220,7 @@ export type AccountInteractions = {
   favorite_post_ids?: number[];
 };
 export type AccountSnapshot = { user: User; interactions?: AccountInteractions; origin: string };
-export type AccountIdentity = { expectedUserId: number; expectedOrigin: string };
+export type AccountIdentity = { expectedUserId: number; expectedOrigin: string; expectedSourceId?: string };
 export type AccountHistoryItem = {
   id: number; video_id: number; target_type: "video"; last_ep: number; updated_at: string;
 };

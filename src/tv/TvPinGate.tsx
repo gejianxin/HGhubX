@@ -3,7 +3,7 @@ import { tr, useLocale } from "../shared/i18n";
 import { exitApp } from "../shared/lib/appLifecycle";
 import { Logo } from "../shared/ui/icons";
 import { disableTvPin, enableTvPin, unlockTvSession, useTvPin, verifyTvPin } from "./pinLock";
-import { focusElement, useRemoteScope, type RemoteKey } from "./remote";
+import { focusElement, registerModalElement, useRemoteScope, type RemoteKey } from "./remote";
 import { TvModal } from "./ui";
 
 const KEYPAD = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "delete"] as const;
@@ -112,14 +112,28 @@ function TvPinPad({
         {KEYPAD.map(item => {
           if (item === "clear") {
             return (
-              <button key={item} type="button" className="tv-pin-action" data-tv-focus={`${focusPrefix}-key-clear`} onClick={clearAll}>
-                {tr("common.clear")}
+              <button
+                key={item}
+                type="button"
+                className="tv-pin-action"
+                aria-disabled={lockedOut || undefined}
+                data-tv-focus={`${focusPrefix}-key-clear`}
+                onClick={clearAll}
+              >
+                {tr("common.clearShort")}
               </button>
             );
           }
           if (item === "delete") {
             return (
-              <button key={item} type="button" className="tv-pin-action" data-tv-focus={`${focusPrefix}-key-delete`} onClick={() => { removeLast(); }}>
+              <button
+                key={item}
+                type="button"
+                className="tv-pin-action"
+                aria-disabled={lockedOut || undefined}
+                data-tv-focus={`${focusPrefix}-key-delete`}
+                onClick={() => { removeLast(); }}
+              >
                 {tr("common.delete")}
               </button>
             );
@@ -128,6 +142,7 @@ function TvPinPad({
             <button
               key={item}
               type="button"
+              aria-disabled={lockedOut || undefined}
               data-tv-initial={item === "1" ? "" : undefined}
               data-tv-focus={`${focusPrefix}-key-${item}`}
               aria-label={tr("tv.digit", item)}
@@ -248,8 +263,10 @@ export function TvPinSettingsModal({
         error={error}
         cooldownLeft={step === "verify" ? cooldownLeft : 0}
         onClearError={() => setError("")}
+        onBackEmpty={onClose}
         onComplete={handleComplete}
       />
+      {mode === "setup" && <p className="tv-pin-recovery">{tr("tv.pinRecoveryHint")}</p>}
     </TvModal>
   );
 }
@@ -259,10 +276,12 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
   const pin = useTvPin();
   const rootRef = useRef<HTMLElement>(null);
   const [error, setError] = useState("");
+  const [hadFailure, setHadFailure] = useState(false);
   const { cooldownLeft, recordFailure, resetFailures } = usePinCooldown();
 
   useLayoutEffect(() => {
     if (!pin.locked) return undefined;
+    const unregisterModal = registerModalElement(rootRef.current);
     const focusInitial = () => {
       const initial = rootRef.current?.querySelector<HTMLElement>("[data-tv-initial]");
       if (initial && (!document.activeElement || !rootRef.current?.contains(document.activeElement))) {
@@ -271,7 +290,10 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
     };
     focusInitial();
     const frame = window.requestAnimationFrame(focusInitial);
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      unregisterModal();
+      window.cancelAnimationFrame(frame);
+    };
   }, [pin.locked]);
 
   if (!pin.locked) return <>{children}</>;
@@ -296,13 +318,16 @@ export default function TvPinGate({ children }: { children: ReactNode }) {
           onComplete={code => {
             if (unlockTvSession(code)) {
               resetFailures();
+              setHadFailure(false);
               setError("");
             } else {
               recordFailure();
+              setHadFailure(true);
               setError(tr("tv.incorrectPinPleaseTryAgain"));
             }
           }}
         />
+        {hadFailure && <p className="tv-pin-recovery">{tr("tv.pinRecoveryHint")}</p>}
       </section>
     </main>
   );

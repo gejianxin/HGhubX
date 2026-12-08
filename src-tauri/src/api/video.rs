@@ -1,23 +1,20 @@
 //! Video detail, playback and comments (100% plugin-driven).
 
 use super::Api;
-use crate::source::commands::{has_play_url, normalize_play_info};
+use crate::source::commands::normalize_play_info;
 use serde_json::{json, Value};
 
 pub async fn api_video(state: &Api, id: i64) -> Result<Value, String> {
     state.source_call("detail", json!({ "id": id })).await
 }
 
-pub(crate) async fn resolve_play_info(state: &Api, id: i64, ep: u32) -> Result<Value, String> {
+pub async fn api_play(state: &Api, id: i64, ep: u32) -> Result<Value, String> {
     let mut info = state
         .source_call("playback", json!({ "id": id, "ep": ep }))
         .await?;
     normalize_play_info(&mut info);
+    crate::media_referer::register_play_info_media(&mut info);
     Ok(info)
-}
-
-pub async fn api_play(state: &Api, id: i64, ep: u32) -> Result<Value, String> {
-    resolve_play_info(state, id, ep).await
 }
 
 pub async fn api_comments(
@@ -51,7 +48,7 @@ pub async fn api_comment_send(
 
 #[cfg(test)]
 mod tests {
-    use super::{has_play_url, normalize_play_info};
+    use crate::source::commands::{has_play_url, normalize_play_info};
     use serde_json::json;
 
     #[test]

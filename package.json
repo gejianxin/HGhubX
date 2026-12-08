@@ -1,12 +1,13 @@
 {
   "name": "hghubx",
   "private": true,
-  "version": "3.4.1",
+  "version": "3.6.5",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && tsc --project tsconfig.node.json && tsc --project tsconfig.tests.json && vite build",
+    "build": "node scripts/typecheck.mjs && vite build",
+    "build:web": "vite build",
     "build:tv": "node scripts/build-android-tv.mjs",
     "dev:tv": "node scripts/build-android-tv.mjs --dev",
     "preview": "vite preview",
@@ -40,6 +41,7 @@
     "test:error-boundary": "node scripts/test-error-boundary.mjs",
     "test:ui-resilience": "node scripts/test-ui-resilience.mjs",
     "test:tv-fixes": "node scripts/test-tv-fixes.mjs",
+    "test:lan-sync-merge": "node scripts/test-lan-sync-merge.mjs",
     "test:smoke": "node scripts/test-smoke.mjs",
     "app:dev": "cargo run",
     "app:build": "pnpm build && cargo build --release",
@@ -47,6 +49,7 @@
     "test:category-hitbox": "node scripts/test-category-hitbox.mjs"
   },
   "dependencies": {
+    "@material/material-color-utilities": "0.4.0",
     "clsx": "2.1.1",
     "dompurify": "3.4.17",
     "hls.js": "1.6.19",
