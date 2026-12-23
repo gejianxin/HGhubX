@@ -1,5 +1,7 @@
-import type { Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, ReactNode, SetStateAction } from "react";
+import { memo, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { Button } from "../../shared/ui/ios/controls";
+import { PreferenceStorageNotice } from "../../shared/ui/PreferenceStorageNotice";
+import { Loader } from "../../shared/ui/ios/effects";
 import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
 import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
@@ -20,6 +22,8 @@ import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/dem
 import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
+const FEED_BUFFERING_INDICATOR_DELAY_MS = 750;
+
 function MobileTagHint() {
   const tagHint = useTagHint();
   if (tagHint.dismissed) return null;
@@ -27,6 +31,33 @@ function MobileTagHint() {
     <span>{tr("feed.tapToBrowseHoldToBlock")}</span>
     <Button type="button" className="current-video-tags-hint-dismiss"
       aria-label={tr("feed.dismissTagActionHint")} onClick={tagHint.dismiss}>{tr("feed.dontShowAgain")}</Button>
+  </div>;
+}
+
+export function FeedSkippingBlocked({ active }: { active: boolean }) {
+  return <div className="absolute inset-0 bg-black flex items-center justify-center" inert={!active || undefined} aria-hidden={!active || undefined}>
+    {active && <Loader className="w-9 h-9 spinner" label={tr("feed.skippingBlockedItem")} />}
+  </div>;
+}
+
+export function FeedEmpty({ active, onBack }: { active: boolean; onBack?: () => void }) {
+  return <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-3" inert={!active || undefined} aria-hidden={!active || undefined}>
+    <span className="text-[14px] text-white/70">{tr("feed.noPlayableItemsInCurrentList")}</span>
+    <PreferenceStorageNotice className="mx-4 max-w-sm" />
+    {onBack && <Button onClick={onBack} className="min-h-11 rounded-full bg-white/10 px-5 text-white">{tr("common.back")}</Button>}
+  </div>;
+}
+
+export function FeedTagGatePending({ active, error, recoveryKey, onRetry }: {
+  active: boolean; error?: string; recoveryKey: string; onRetry: () => void;
+}) {
+  return <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-3"
+    inert={!active || undefined} aria-hidden={!active || undefined}>
+    {error ? <>
+      <span className="text-[13px] text-white/70">{tr("feed.unableToLoadContentRightNow")}</span>
+      <Button onClick={onRetry} className="min-h-11 rounded-full bg-white/10 px-4 text-white">{tr("common.retry")}</Button>
+      <ErrorRecoveryActions variant="overlay" siteAccessOnly error={error} onSiteAccessResolved={onRetry} recoveryKey={recoveryKey} />
+    </> : active && <Loader className="w-9 h-9 spinner" label={tr("feed.loadingContent")} />}
   </div>;
 }
 
@@ -94,6 +125,8 @@ type Props = {
   onBarMove: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onBarUp: (e: ReactPointerEvent<HTMLDivElement>, cancelled?: boolean) => void;
   onRetryStream: () => void;
+  onSiteAccessResolved?: () => void;
+  recoveryKey?: string;
   onDownload?: () => void;
   downloadLabel?: string;
   downloadActive?: boolean;
@@ -101,7 +134,7 @@ type Props = {
   topTools?: ReactNode;
 };
 
-export default function FeedItemChrome({
+const FeedItemChrome = memo(function FeedItemChrome({
   isActive, pageActive = true, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
   curEp, duration, meta, post, desktopScrubbing = false,
   landscapeVideo, capsuleOn, zoom, setZoom,
@@ -109,7 +142,7 @@ export default function FeedItemChrome({
   paused, onTogglePlay, waiting, err, scrubbing: isScrubbing, scrubPreview, scrub = null, barPct = null, barRef, playbackClock,
   onBack, enterFs, stepDir, canStep, onLike, onFav, setPanel, openTag, openTagMenu, onOpenAuthor,
   muted, onToggleMuted, swipeEnabled, swipeEp, onToggleSwipe, onLock,
-  onBarDown, onBarMove, onBarUp, onRetryStream, onDownload, downloadLabel, downloadActive, topTools,
+  onBarDown, onBarMove, onBarUp, onRetryStream, onSiteAccessResolved, recoveryKey, onDownload, downloadLabel, downloadActive, topTools,
 }: Props) {
   const { capabilities, activeSource } = useSourceState();
   const { hiddenPlaybackButtons } = usePreferences();
@@ -199,8 +232,8 @@ export default function FeedItemChrome({
             right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)",
             top: "calc(var(--sat, 0px) + 56px)",
           }}>
-          <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] backdrop-blur-xl elev-2"
-            style={{ background: "rgba(12,15,22,.58)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.09)" }}>
+          <div className="flex flex-col items-stretch gap-1 p-1 rounded-[18px] elev-2"
+            style={{ background: "rgba(12,15,22,.82)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
             <Button type="button" onClick={() => setZoom({ s: 1, x: 0, y: 0, g: false })}
               className="whitespace-nowrap flex items-center justify-center gap-1 min-h-0 h-[26px] px-3 rounded-full text-[12px] font-semibold pressable transition-colors duration-150"
               style={{ color: "rgba(255,255,255,.9)" }}>{tr("feed.restoreX", zoom.s.toFixed(1))}</Button>
@@ -315,7 +348,7 @@ export default function FeedItemChrome({
               )}
             </div>
 
-            <p className="mt-1 text-[14px] leading-snug hg-ink-2 hg-ov-shadow clamp-2">{meta.title}</p>
+            <p className="mt-1 text-[14px] leading-snug hg-ink-2 hg-ov-shadow clamp-2">{meta.episodeTitle || meta.title}</p>
 
             {meta.desc && <p className="mt-1 text-[12px] leading-relaxed hg-ink-4 clamp-1">{meta.desc}</p>}
             <div className="mt-2 flex flex-wrap gap-2">
@@ -356,7 +389,7 @@ export default function FeedItemChrome({
                 ) : (
                   <div className="mobile-video-author truncate">@{meta.author}</div>
                 ))}
-                <p className="text-[15px] font-semibold leading-snug hg-ink-2 hg-ov-shadow-strong clamp-2">{meta.title}</p>
+                <p className="text-[15px] font-semibold leading-snug hg-ink-2 hg-ov-shadow-strong clamp-2">{meta.episodeTitle || meta.title}</p>
                 {kind === "video" && (capabilities.detail.episodes ? (
                   <div className="min-w-0">
                     <Button type="button" onClick={() => setPanel("episodes")}
@@ -446,27 +479,30 @@ export default function FeedItemChrome({
       {isActive && !playbackDisabled && paused && !err && !scrubbing && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
           <Button type="button" aria-label={tr("settings.group.playback")} onClick={onTogglePlay}
-            className="w-[66px] h-[66px] rounded-full flex items-center justify-center backdrop-blur-md pointer-events-auto pressable"
-            style={{ background: "rgba(0,0,0,.55)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
+            className="w-[66px] h-[66px] rounded-full flex items-center justify-center pointer-events-auto pressable"
+            style={{ background: "rgba(0,0,0,.64)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.14)" }}>
             <IPlayF size={28} className="hg-ink ml-0.5" />
           </Button>
         </div>
       )}
-      {effectiveActive && !playbackDisabled && waiting && !err && !paused && (
+      {effectiveActive && !playbackDisabled && waiting && !err && !paused && !scrubbing && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-          <BufferingIndicator active={effectiveActive} />
+          <BufferingIndicator key={recoveryKey} delayMs={FEED_BUFFERING_INDICATOR_DELAY_MS} />
         </div>
       )}
       {isActive && err && (
         <div className="absolute inset-0 z-20 flex items-center justify-center pb-[18%] px-4 pointer-events-none">
-          <div className="max-w-[min(320px,calc(100vw-32px))] rounded-[22px] px-6 py-5 flex flex-col items-center gap-3 text-[14px] text-white/95 border border-white/15 backdrop-blur-md shadow-2xl pointer-events-auto" style={{ background: "rgba(24,24,28,.82)" }}>
+          <div className="max-w-[min(320px,calc(100vw-32px))] rounded-[22px] px-6 py-5 flex flex-col items-center gap-3 text-[14px] text-white/95 border border-white/15 shadow-2xl pointer-events-auto" style={{ background: "rgba(24,24,28,.92)" }}>
             <span className="font-semibold">{tr("feed.videoTemporarilyUnavailable")}</span>
             <span className="text-[12px] text-white/75 max-w-[268px] leading-relaxed text-center break-words">{err}</span>
-            <Button className="mt-1 min-h-10 px-6 rounded-full bg-white text-[#191919] text-[13.5px] font-semibold pressable" onClick={onRetryStream}>{tr("common.retry")}</Button>
-            <ErrorRecoveryActions variant="overlay" />
+            <Button className="mt-1 w-full min-h-10 px-6 rounded-full bg-white text-[#191919] text-[13.5px] font-semibold pressable" onClick={onRetryStream}>{tr("common.retry")}</Button>
+            <ErrorRecoveryActions variant="overlay" error={err} onRetry={onSiteAccessResolved}
+              onSiteAccessResolved={onSiteAccessResolved} recoveryKey={recoveryKey} />
           </div>
         </div>
       )}
     </>
   );
-}
+});
+
+export default FeedItemChrome;

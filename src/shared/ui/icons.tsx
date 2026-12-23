@@ -1,4 +1,5 @@
-import React, { useId } from "react";
+import React from "react";
+import { BrandMarkSvg } from "./brandMark";
 import { useAndroidMd3Enabled } from "../lib/dynamicColor";
 
 type P = { size?: number; className?: string; style?: React.CSSProperties; strokeWidth?: number };
@@ -92,30 +93,15 @@ export const ISortDesc = S(<><path d="M12 3.5v16" /><path d="m5.8 13.7 6.2 6.2 6
 export const ISortAsc = S(<><path d="M12 20.5v-16" /><path d="m5.8 10.3 6.2-6.2 6.2 6.2" /></>);
 export const IRestore = S(<><rect x="4" y="8" width="12" height="12" rx="1.5" /><path d="M8 5V4h12v12h-1" /></>);
 export const ITheater = S(<><rect x="2.5" y="5" width="19" height="14" rx="2.5" /><path d="M6.5 5v14M17.5 5v14" /></>);
+export const IPortraitDock = S(<><rect x="6.5" y="2.5" width="11" height="19" rx="2.2" /><path d="M12 6.5v11" /><path d="m9.6 8.9 2.4-2.4 2.4 2.4" /><path d="m9.6 15.1 2.4 2.4 2.4-2.4" /></>);
+export const IPortraitDockExit = S(<><rect x="3" y="5" width="18" height="14" rx="2.4" /><path d="M7.5 12h9" /><path d="m9.8 9.7-2.3 2.3 2.3 2.3" /><path d="m14.2 9.7 2.3 2.3-2.3 2.3" /></>);
+export const IPrev = S(<><path d="M19 5v14L9 12Z" fill="currentColor" stroke="none" /><path d="M6 5v14" /></>);
 export const INext = S(<><path d="M5 5v14l10-7Z" fill="currentColor" stroke="none" /><path d="M18 5v14" /></>);
 export const ISun = S(<><circle cx="12" cy="12" r="3.4" /><path d="M12 2.8v2.2M12 19v2.2M2.8 12h2.2M19 12h2.2M5.2 5.2l1.6 1.6M17.2 17.2l1.6 1.6M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6" /></>);
 export const IMoon = S(<path d="M16.5 13.2A6.6 6.6 0 0 1 10.2 5 6.8 6.8 0 1 0 16.5 13.2Z" />);
 
 export function Logo({ size = 28, className = "" }: { size?: number; className?: string }) {
-  const gradId = `logo-x-night-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
-  return (
-    <svg width={size} height={size} viewBox="0 0 64 64" className={className} aria-hidden>
-      <defs>
-        <linearGradient id={gradId} x1="4" y1="0" x2="60" y2="64" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#06465b" />
-          <stop offset="1" stopColor="#002837" />
-        </linearGradient>
-      </defs>
-      <rect width="64" height="64" rx="17.455" fill={`url(#${gradId})`} />
-      <rect x=".65" y=".65" width="62.7" height="62.7" rx="16.8" fill="none" stroke="#60cdff" strokeOpacity=".14" strokeWidth=".8" />
-      <g transform="translate(-2.909091 -2.909091) scale(1.4545455)">
-        <path d="M14 13v22M14 24h10M24 13v22" stroke="#60cdff" strokeWidth="4.4" strokeLinecap="round" fill="none" />
-        <path d="M31 17.5c3.2 0 5.5 2.6 5.5 6.5S34.2 30.5 31 30.5" stroke="#60cdff" strokeWidth="4" strokeLinecap="round" fill="none" />
-      </g>
-      <path d="M40 27.2 46.3 31.9 40 36.6Z" fill="#b1f5dc" />
-      <path d="M46.7 11.3 52.5 17.1M52.5 11.3 46.7 17.1" stroke="#b1f5dc" strokeWidth="2.9" strokeLinecap="round" />
-    </svg>
-  );
+  return <BrandMarkSvg size={size} className={className} idPrefix="logo-x-night" />;
 }
 export const IFilter = S(<><path d="M4 5.5h16" /><path d="M7 12h10" /><path d="M10 18.5h5" /></>);
 export const IList = S(<><path d="M8.5 6.5h11" /><path d="M8.5 12h11" /><path d="M8.5 17.5h11" /><circle cx="4.6" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="4.6" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="4.6" cy="17.5" r="1.2" fill="currentColor" stroke="none" /></>);
@@ -190,5 +176,26 @@ export const IDownload = S(
     <path d="M12 4v11" />
     <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
     <path d="M5 19h14" />
+  </>,
+);
+export const IDanmaku = S(
+  <>
+    <rect x="3" y="5" width="18" height="14" rx="2.5" />
+    <path d="M6.5 9.5h5M13.5 9.5h4M7.5 13h7.5M10 16h5.5" />
+  </>,
+);
+export const IPlus = S(<path d="M12 5v14M5 12h14" />);
+export const ITrash = S(
+  <>
+    <path d="M4 7h16" />
+    <path d="M9.5 4h5" />
+    <path d="M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5L17.5 7" />
+    <path d="M10 11v6M14 11v6" />
+  </>,
+);
+export const IClipboard = S(
+  <>
+    <rect x="8.5" y="3" width="7" height="3.5" rx="1.2" />
+    <path d="M8.5 5H6.5A2 2 0 0 0 4.5 7v12a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
   </>,
 );

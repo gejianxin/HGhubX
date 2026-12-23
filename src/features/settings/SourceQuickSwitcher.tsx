@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { api, isMobile, type SourceStateSnapshot } from "../../shared/api/api";
+import { api, hasBrowsableSourceOrigin, isMobile, type SourceStateSnapshot } from "../../shared/api/api";
+import { tracePlayback } from "../../shared/diagnostics/playbackDiagnostics";
+import { openSiteAccess } from "../../shared/model/quickOverlays";
 import { useSourceState, useToast } from "../../shared/model/store";
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
@@ -8,12 +10,24 @@ import { DialogHeader, Modal, Sheet } from "../../shared/ui/ui";
 import { ICheck, ILink, IPin } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
 import { isDemoOfflineSource } from "../../shared/lib/demoSource";
-import { extractSourceChangedSnapshot, notifySourceChanged } from "../../shared/lib/sourceEvents";
-import { STORAGE_KEYS } from "../../shared/storage/storage";
+import { applySourceCatalogChange, extractSourceChangedSnapshot, mergeSourceCatalogSnapshot, notifySourceChanged, SOURCE_CATALOG_CHANGED_EVENT } from "../../shared/lib/sourceEvents";
+import { readRecentSourceIds, RECENT_SOURCES_CHANGED_EVENT, STORAGE_KEYS } from "../../shared/storage/storage";
 import {
-  EMPTY_ORGANIZATION, filterOrganizedSources, organizationEntry, readSourceOrganization,
+  EMPTY_ORGANIZATION, filterOrganizedSources, organizationEntry, readSourceOrganization, sourceDisplayName,
 } from "./sourceOrganization";
 import { readSourceChecks, sourceCheckFor, type SourceCheckSnapshot } from "./useSourceChecks";
+
+function IShield({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" />
+      <path d="m9.5 12.2 1.8 1.8 3.5-3.8" />
+    </svg>
+  );
+}
+
+const SWITCHER_BATCH = 40;
 
 export default function SourceQuickSwitcher({ open, onClose, onManage }: {
   open: boolean;
@@ -22,12 +36,20 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
 }) {
   const { sourceState } = useSourceState();
   const toast = useToast();
-  const initialState = sourceState && sourceState !== "unsupported" ? sourceState : null;
-  const [state, setState] = useState<SourceStateSnapshot | null>(initialState);
+  const providerSnapshot = sourceState === "unsupported" ? null : sourceState;
+  const providerSnapshotRef = useRef(providerSnapshot);
+  providerSnapshotRef.current = providerSnapshot;
+  const [fallbackSnapshot, setFallbackSnapshot] = useState<SourceStateSnapshot | null>(null);
+  const state = providerSnapshot ?? fallbackSnapshot;
   const [organization, setOrganization] = useState(EMPTY_ORGANIZATION);
+  const [recentIds, setRecentIds] = useState<string[]>(() => readRecentSourceIds());
   const [checks, setChecks] = useState<ReadonlyMap<string, SourceCheckSnapshot>>(() => new Map());
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("all");
+  const [showArchived, setShowArchived] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(SWITCHER_BATCH);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const scrollListRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
@@ -35,23 +57,24 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
   const openRef = useRef(open);
   openRef.current = open;
   const loadSeqRef = useRef(0);
+  const activationRef = useRef(false);
 
   const load = useCallback(async (showError: boolean) => {
     const seq = ++loadSeqRef.current;
     if (showError) setLoading(true);
     try {
       const next = await api.sourceState();
-      if (!openRef.current || loadSeqRef.current !== seq) return;
-      setState(next);
+      if (!openRef.current || loadSeqRef.current !== seq || providerSnapshotRef.current) return;
+      setFallbackSnapshot(prev => mergeSourceCatalogSnapshot(prev, next));
       if (showError) setError("");
     } catch (e) {
-      if (!openRef.current || loadSeqRef.current !== seq) return;
+      if (!openRef.current || loadSeqRef.current !== seq || providerSnapshotRef.current) return;
       if (showError) {
         const msg = e instanceof Error ? e.message : String(e || "");
         setError(msg.trim() || tr("common.loadFailed"));
       }
     } finally {
-      if (openRef.current && loadSeqRef.current === seq && showError) {
+      if (openRef.current && loadSeqRef.current === seq) {
         setLoading(false);
       }
     }
@@ -65,17 +88,21 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
   useEffect(() => {
     if (!open) {
       loadSeqRef.current += 1;
-      setBusyId("");
+      setFallbackSnapshot(null);
       setError("");
       setLoading(false);
       setFocusedId("");
       setQuery("");
       setGroupFilter("all");
+      setShowArchived(false);
+      setVisibleLimit(SWITCHER_BATCH);
       return;
     }
-    if (initialState) setState(initialState);
     const refreshOrg = () => {
       try { setOrganization(readSourceOrganization()); } catch { /* 保留默认排序 */ }
+    };
+    const refreshRecent = () => {
+      setRecentIds(readRecentSourceIds());
     };
     const refreshChecks = () => {
       try { setChecks(readSourceChecks()); } catch { /* 忽略损坏的检测缓存，绝不发网络探测 */ }
@@ -84,30 +111,37 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
       const snapshot = extractSourceChangedSnapshot(event);
       if (snapshot) {
         loadSeqRef.current += 1;
-        setState(snapshot);
+        setFallbackSnapshot(providerSnapshotRef.current ? null : snapshot);
         setLoading(false);
         setError("");
         return;
       }
-      void load(false);
+      // AppProvider refreshes its snapshot in response to the same event.
+      if (!providerSnapshotRef.current) void load(false);
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key === STORAGE_KEYS.sourceOrganization || event.key === null) refreshOrg();
       if (event.key === STORAGE_KEYS.sourceChecks || event.key === null) refreshChecks();
+      if (event.key === STORAGE_KEYS.recentSources || event.key === null) refreshRecent();
     };
     refreshOrg();
+    refreshRecent();
     refreshChecks();
-    void load(true);
+    const onCatalogChanged = (event: Event) => setFallbackSnapshot(prev => applySourceCatalogChange(prev, event));
     window.addEventListener("hg:source-changed", onSourceChanged);
+    window.addEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
     window.addEventListener("storage", onStorage);
     window.addEventListener("hg:source-org-changed", refreshOrg);
+    window.addEventListener(RECENT_SOURCES_CHANGED_EVENT, refreshRecent);
+    if (!providerSnapshotRef.current) void load(true);
     return () => {
       loadSeqRef.current += 1;
       window.removeEventListener("hg:source-changed", onSourceChanged);
+      window.removeEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("hg:source-org-changed", refreshOrg);
+      window.removeEventListener(RECENT_SOURCES_CHANGED_EVENT, refreshRecent);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, load]);
 
   const installed = state?.sources ?? [];
@@ -121,12 +155,51 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
     () => new Map(organization.groups.map((group) => [group.id, group.name])),
     [organization.groups],
   );
-  const orderedSources = useMemo(
-    () => filterOrganizedSources(installed, organization, activeGroupFilter, effectiveQuery),
-    [installed, organization, activeGroupFilter, effectiveQuery],
+  const archivedCount = useMemo(
+    () => installed.filter((src) => organizationEntry(organization, src.id).archived && !src.active).length,
+    [installed, organization],
   );
-  const activeSourceId = orderedSources.find((src) => src.active)?.id ?? orderedSources[0]?.id ?? "";
-  const tabStopId = orderedSources.some((src) => src.id === focusedId) ? focusedId : activeSourceId;
+  const orderedSources = useMemo(() => {
+    const filtered = filterOrganizedSources(installed, organization, activeGroupFilter, effectiveQuery);
+    if (showArchived || effectiveQuery.trim()) return filtered;
+    return filtered.filter((src) => src.active || !organizationEntry(organization, src.id).archived);
+  }, [installed, organization, activeGroupFilter, effectiveQuery, showArchived]);
+  const recentQuickSources = useMemo(() => {
+    if (installed.length <= 3 || effectiveQuery.trim()) return [];
+    const byId = new Map(installed.map((src) => [src.id, src]));
+    const picked: typeof installed = [];
+    for (const id of recentIds) {
+      const src = byId.get(id);
+      if (!src || src.active || organizationEntry(organization, src.id).archived) continue;
+      picked.push(src);
+      if (picked.length >= 4) break;
+    }
+    return picked;
+  }, [installed, recentIds, effectiveQuery, organization]);
+  useEffect(() => {
+    setVisibleLimit(SWITCHER_BATCH);
+  }, [query, activeGroupFilter, showArchived]);
+  const renderedSources = useMemo(
+    () => (orderedSources.length > visibleLimit ? orderedSources.slice(0, visibleLimit) : orderedSources),
+    [orderedSources, visibleLimit],
+  );
+  const hasMoreSources = orderedSources.length > visibleLimit;
+  useEffect(() => {
+    if (!open || !hasMoreSources) return;
+    const sentinel = sentinelRef.current;
+    const root = scrollListRef.current;
+    if (!sentinel || !root || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) setVisibleLimit((prev) => prev + SWITCHER_BATCH);
+      },
+      { root, rootMargin: "160px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [open, hasMoreSources, renderedSources.length]);
+  const activeSourceId = renderedSources.find((src) => src.active)?.id ?? renderedSources[0]?.id ?? "";
+  const tabStopId = renderedSources.some((src) => src.id === focusedId) ? focusedId : activeSourceId;
 
   const onRadioGroupKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -152,27 +225,32 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
   };
 
   const handleClose = () => {
-    if (!busyId) onClose();
+    if (!activationRef.current) onClose();
   };
 
   const selectSource = async (id: string, name: string, active: boolean) => {
-    if (busyId) return;
+    if (activationRef.current) return;
     if (active) {
       onClose();
       return;
     }
+    activationRef.current = true;
     setBusyId(id);
     setError("");
+    const started = performance.now();
+    let outcome = "error";
     try {
       const next = await api.sourceActivate(id);
-      setState(next);
       notifySourceChanged(next);
       toast(tr("settings.enabled", name), "ok");
       onClose();
+      outcome = "ok";
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e || tr("common.failed")));
     } finally {
+      activationRef.current = false;
       setBusyId("");
+      tracePlayback("source.switch", { outcome, elapsed_ms: Math.round(performance.now() - started) });
     }
   };
 
@@ -205,9 +283,34 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
         </div>
       ) : (
         <>
-          {(error || showDiscovery) && (
+          {(error || showDiscovery || recentQuickSources.length > 0 || (archivedCount > 0 && !effectiveQuery.trim())) && (
             <div className="shrink-0 px-4 pt-3 pb-1.5 space-y-2.5">
               {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
+              {recentQuickSources.length > 0 && (
+                <div role="group" aria-label={tr("source.recentSources")} className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-mut">{tr("source.recentSources")}</div>
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                    {recentQuickSources.map((src) => {
+                      const label = sourceDisplayName(src, organization);
+                      return (
+                        <Button
+                          key={src.id}
+                          type="button"
+                          disabled={!!busyId}
+                          onClick={() => void selectSource(src.id, label, src.active)}
+                          className={
+                            isMobile
+                              ? "ios-filter-pill is-toolbar-action min-h-10 shrink-0 whitespace-nowrap max-w-[160px] truncate"
+                              : "ios-filter-pill !min-h-8 !px-3 !py-1 !text-[12px] shrink-0 whitespace-nowrap max-w-[160px] truncate"
+                          }
+                        >
+                          {label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               {showDiscovery && (
                 <>
                   <LocalSearchInput
@@ -254,23 +357,38 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                   )}
                 </>
               )}
+              {archivedCount > 0 && !effectiveQuery.trim() && (
+                <div className="flex items-center justify-end">
+                  <Button
+                    type="button"
+                    aria-pressed={showArchived}
+                    onClick={() => setShowArchived((prev) => !prev)}
+                    className="min-h-8 px-2 text-[12px] text-mut hover:text-on"
+                  >
+                    {showArchived ? tr("source.hideArchived") : tr("source.showArchivedCount", archivedCount)}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
           {orderedSources.length === 0 ? (
-            <div className={`px-4 ${error || showDiscovery ? "pt-1.5 " : "pt-3 "}pb-2`}>
+            <div className={`px-4 ${error || showDiscovery || recentQuickSources.length > 0 || (archivedCount > 0 && !effectiveQuery.trim()) ? "pt-1.5 " : "pt-3 "}pb-2`}>
               <Surface className="rounded-(--r-md) bg-s2 p-4 text-center text-[13px] text-mut">
                 {tr("settings.noMatchingSourcesFound")}
               </Surface>
             </div>
           ) : (
             <div
+              ref={scrollListRef}
               role="radiogroup"
               aria-label={tr("common.switchSource")}
               onKeyDown={onRadioGroupKeyDown}
-              className={`flex-1 min-h-0 scroll-y overflow-y-auto px-4 ${error || showDiscovery ? "pt-1.5 " : "pt-3 "}pb-2 space-y-1.5`}
+              className={`flex-1 min-h-0 scroll-y overflow-y-auto px-4 ${error || showDiscovery || recentQuickSources.length > 0 || (archivedCount > 0 && !effectiveQuery.trim()) ? "pt-1.5 " : "pt-3 "}pb-2 space-y-1.5`}
             >
-              {orderedSources.map((src) => {
+              {renderedSources.map((src) => {
                 const entry = organizationEntry(organization, src.id);
+                const displayName = sourceDisplayName(src, organization);
+                const origName = entry.alias && entry.alias !== src.name ? src.name : "";
                 const groupName = entry.groupId ? groupNames.get(entry.groupId) : undefined;
                 const checkResult = sourceCheckFor(checks, src);
                 const healthLabel = checkResult
@@ -281,9 +399,11 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                       : tr("settings.checkDidNotPass")
                   : "";
                 const switching = busyId === src.id;
-                return (
+                const showSiteAccessShortcut =
+                  src.active && !isDemoOfflineSource(src) && hasBrowsableSourceOrigin(src.origins);
+                const rowButton = (
                   <Button
-                    key={src.id}
+                    key={showSiteAccessShortcut ? undefined : src.id}
                     type="button"
                     role="radio"
                     aria-checked={src.active}
@@ -292,10 +412,10 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                     data-autofocus={src.active ? "" : undefined}
                     disabled={!!busyId}
                     onFocus={() => setFocusedId(src.id)}
-                    onClick={() => void selectSource(src.id, src.name, src.active)}
-                    className={`w-full min-h-12 px-3 py-2.5 rounded-(--r-md) text-left flex items-center justify-between gap-3 transition-colors pressable ${
+                    onClick={() => void selectSource(src.id, displayName, src.active)}
+                    className={`${showSiteAccessShortcut ? "flex-1 min-w-0" : "w-full"} min-h-12 px-3 py-2.5 rounded-(--r-md) text-left flex items-center justify-between gap-3 transition-colors pressable ${
                       src.active
-                        ? "bg-primary/14 ring-1 ring-primary/45 text-on"
+                        ? "bg-pc text-on-pc inset-ring inset-ring-accent"
                         : "bg-s2 text-on"
                     }`}
                   >
@@ -319,15 +439,16 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                             <span className="sr-only">{healthLabel}</span>
                           </>
                         )}
-                        <span className="text-[14px] font-semibold truncate">{src.name}</span>
-                        <span className="shrink-0 text-[11px] font-mono text-dim">v{src.version}</span>
+                        <span className="text-[14px] font-semibold truncate">{displayName}</span>
+                        <span className={`shrink-0 text-[11px] font-mono ${src.active ? "text-on-pc" : "text-dim"}`}>v{src.version}</span>
                         {isDemoOfflineSource(src) && (
                           <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-s3 text-[10px] font-medium text-mut">{tr("common.demo")}</span>
                         )}
                       </div>
-                      {(groupName || entry.note) && (
+                      {(groupName || origName || entry.note) && (
                         <div className="flex items-center gap-1.5 min-w-0 text-[12px] text-mut">
                           {groupName && <span className="shrink-0 px-1.5 py-px rounded-md bg-s3 text-[11px]">{groupName}</span>}
+                          {origName && <span className="shrink-0 truncate max-w-[45%]">{origName}</span>}
                           {entry.note && <span className="truncate">{entry.note}</span>}
                         </div>
                       )}
@@ -336,7 +457,7 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                       {switching ? (
                         <span className="text-mut">{tr("settings.switching")}</span>
                       ) : src.active ? (
-                        <span className="inline-flex items-center gap-1 text-primary">
+                        <span className="inline-flex items-center gap-1">
                           <ICheck size={15} aria-hidden="true" />
                           <span>{tr("common.active")}</span>
                         </span>
@@ -344,7 +465,37 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
                     </div>
                   </Button>
                 );
+                if (!showSiteAccessShortcut) return rowButton;
+                return (
+                  <div key={src.id} className="flex items-stretch gap-1.5">
+                    {rowButton}
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={!!busyId}
+                      aria-label={tr("source.siteAccess")}
+                      title={tr("source.siteAccess")}
+                      onClick={() => openSiteAccess(src.id)}
+                      className="shrink-0 min-h-12 px-3 rounded-(--r-md) bg-s2 text-mut hover:text-on inline-flex items-center justify-center gap-1.5 text-[12px] font-medium pressable"
+                    >
+                      <IShield size={15} />
+                      {!isMobile && <span>{tr("source.cookieManagerButton")}</span>}
+                    </Button>
+                  </div>
+                );
               })}
+              {hasMoreSources && (
+                <div ref={sentinelRef} className="flex justify-center pt-1 pb-1">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => setVisibleLimit((prev) => prev + SWITCHER_BATCH)}
+                    className="min-h-9 px-4 text-[12px]"
+                  >
+                    {tr("common.loadMore")}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </>
@@ -355,7 +506,7 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
           type="button"
           variant="secondary"
           disabled={!!busyId}
-          onClick={() => { onClose(); onManage(); }}
+          onClick={() => { if (!activationRef.current) { onClose(); onManage(); } }}
           className="w-full min-h-11 text-[13px] font-medium inline-flex items-center justify-center gap-1.5"
         >
           <ILink size={15} aria-hidden="true" />

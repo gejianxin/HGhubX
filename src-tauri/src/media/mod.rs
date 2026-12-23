@@ -9,7 +9,7 @@ mod image;
 mod response;
 mod segment;
 
-use crate::media_range::{respond_body, respond_error, serve_cached_body, serve_segment, MediaBody};
+use crate::media_range::{respond_body, respond_error, serve_cached_body, serve_segment, MediaBody, MediaProxyDiagnostic};
 use http::Response;
 
 #[cfg(test)]
@@ -17,7 +17,7 @@ pub(crate) use response::fixture_response;
 use hls::{dec, load_playlist};
 pub(crate) use hls::rewrite_playlist;
 use image::load_image;
-pub(crate) use segment::{get_cached_segment, is_cached_segment, load_segment, load_segment_raw};
+pub(crate) use segment::{get_cached_segment, is_cached_segment, load_segment, load_segment_raw, load_segment_raw_with_unwrap};
 use response::PROXIED_IMAGE_CACHE_CONTROL;
 pub(crate) use response::{apply_byte_range, respond, segment_response, PROXIED_MEDIA_CACHE_CONTROL};
 pub(super) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -36,10 +36,11 @@ pub const LOCAL_ORIGIN: &str = "http://127.0.0.1:17650";
 pub const LOCAL_ORIGIN: &str = "hg://localhost";
 
 /// 清空封面 / 播放列表 / Key / 分片与直链范围内存缓存
-pub fn clear_caches() {
+pub fn clear_caches() { clear_stream_caches(); image::clear_cache(); }
+pub fn clear_stream_caches() {
     crate::media_prefetch::clear();
     crate::media_referer::clear();
-    image::clear_cache();
+    crate::media_cenc::clear_cache();
     hls::clear_cache();
     segment::clear_cache();
     crate::media_range::clear_range_cache();
@@ -75,12 +76,13 @@ pub(crate) fn proxy_err_status(err: &str) -> u16 {
 ///
 /// `origin` 是本平台自定义协议的完整基址，见 [`LOCAL_ORIGIN`]；用于改写 m3u8 里的
 /// 分片与 key 地址。正常情况下调用方直接传 [`LOCAL_ORIGIN`]。
-pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<Vec<u8>> {
-    handle_body(path, query, origin, range).await.map(MediaBody::into_vec)
+pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<std::borrow::Cow<'static, [u8]>> {
+    let (parts, body) = handle_body(path, query, origin, range).await.into_parts();
+    Response::from_parts(parts, body.into_cow_async().await)
 }
 
 pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<MediaBody> {
-    let (mut raw_u, mut preheat) = (None, false);
+    let (mut raw_u, mut preheat, mut skip_init, mut stop_prefetch) = (None, false, false, false);
     for kv in query.split('&') {
         if raw_u.is_none() {
             if let Some(u) = kv.strip_prefix("u=") {
@@ -88,8 +90,11 @@ pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Op
                 continue;
             }
         }
-        if kv == "preheat=1" {
-            preheat = true;
+        match kv {
+            "preheat=1" => preheat = true,
+            "skip_init=1" => skip_init = true,
+            "stop_prefetch=1" => stop_prefetch = true,
+            _ => {}
         }
     }
     let target = raw_u.map(dec).unwrap_or_default();
@@ -105,22 +110,33 @@ pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Op
         "/img" => if crate::media_referer::is_inline_media_url(&target) {
             respond_body(404, "text/plain", MediaBody::Static(b"not found"), "no-store")
         } else {
-            match load_image(&target).await {
+            match load_image(&target, crate::media_referer::extract_query_sid(query)).await {
                 Ok((kind, bytes)) => serve_cached_body(&kind, bytes, range, PROXIED_IMAGE_CACHE_CONTROL),
                 Err(e) => respond_error(proxy_err_status(&e), e),
             }
         },
-        "/hls" => match load_playlist(&target, origin, preheat).await {
-            Ok(text) => respond_body(200, "application/vnd.apple.mpegurl", MediaBody::SharedStr(text), "no-store"),
-            Err(e) => respond_error(proxy_err_status(&e), e),
+        "/hls" => if stop_prefetch {
+            crate::media_prefetch::pause_playlist(&target);
+            respond_body(204, "text/plain", MediaBody::Static(b""), "no-store")
+        } else {
+            match load_playlist(&target, origin, preheat, skip_init).await {
+                Ok(text) => respond_body(200, "application/vnd.apple.mpegurl", MediaBody::SharedStr(text), "no-store"),
+                Err(e) => respond_error(proxy_err_status(&e), e),
+            }
         },
         "/seg" => serve_segment(&target, range, origin, preheat).await,
         _ => respond_body(404, "text/plain", MediaBody::Static(b"not found"), "no-store"),
     };
     if let Some(started) = started.filter(|_| crate::playback_log::enabled()) {
+        let diagnostic = response.extensions().get::<MediaProxyDiagnostic>().copied().unwrap_or_default();
         crate::playback_log::record(
             "proxy.end",
-            serde_json::json!({"route": route, "resource": crate::playback_log::resource_id(&target), "status": response.status().as_u16(), "bytes": response.body().len(), "content_type": response.headers().get("Content-Type").and_then(|v| v.to_str().ok()), "content_range": response.headers().get("Content-Range").and_then(|v| v.to_str().ok()), "elapsed_ms": started.elapsed().as_millis() as u64}),
+            serde_json::json!({
+                "route": route, "resource": crate::playback_log::resource_id(&target), "status": response.status().as_u16(), "bytes": response.body().len(),
+                "content_type": response.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+                "content_range": response.headers().get("Content-Range").and_then(|v| v.to_str().ok()),
+                "elapsed_ms": started.elapsed().as_millis() as u64, "transport": "buffered", "cache": diagnostic.cache, "media_error_code": diagnostic.error_code,
+            }),
         );
     }
     response

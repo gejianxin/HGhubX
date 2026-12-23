@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   hostOf,
@@ -11,9 +11,34 @@ import { classifyApiError, formatSourceImportError } from "../shared/api/errorFo
 import { tr, trDynamic } from "../shared/i18n";
 import { buildDemoOfflinePackageJson, isDemoOfflineSource } from "../shared/lib/demoSource";
 import { notifySourceChanged } from "../shared/lib/sourceEvents";
+import {
+  EMPTY_ORGANIZATION,
+  normalizeSourceAlias,
+  organizationEntry,
+  readSourceOrganization,
+  sortSourcesWithPinned,
+  SOURCE_ALIAS_LIMIT,
+  sourceDisplayName,
+  type SourceOrganization,
+  updateOrganizationEntry,
+  updateSourceOrganization,
+} from "../shared/model/sourceOrganization";
 import { pickLine, setAutoLine } from "../shared/network/autoLine";
-import { focusElement, useRemoteScope } from "./remote";
+import { STORAGE_KEYS } from "../shared/storage/storage";
+import { focusElement, useRemoteScope, type RemoteKey } from "./remote";
+import { TV_COOKIES_UPDATED_DOM_EVENT } from "./siteAccessError";
 import { TvModal } from "./ui";
+
+const ALIAS_KEYS = [
+  "A", "B", "C", "D", "E", "F", "G", "H", "I",
+  "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+  "S", "T", "U", "V", "W", "X", "Y", "Z", "0",
+  "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "-", "_", " ", "del", "clear",
+] as const;
+
+const isDigitKey = (key: RemoteKey): key is "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" =>
+  key.length === 1 && key >= "0" && key <= "9";
 
 export type SourceCardStatus = { text: string; isError?: boolean };
 
@@ -62,8 +87,56 @@ export default function SettingsSourcesPanel({
   const [selectedSourceIds, setSelectedSourceIds] = useState<Set<string>>(() => new Set());
   const [batchRemoveConfirm, setBatchRemoveConfirm] = useState(false);
   const [pendingRemoveSource, setPendingRemoveSource] = useState<InstalledSourceSummary | null>(null);
+  const [editingAliasSource, setEditingAliasSource] = useState<InstalledSourceSummary | null>(null);
+  const [aliasDraft, setAliasDraft] = useState("");
   const [sourceStatuses, setSourceStatuses] = useState<Record<string, SourceCardStatus>>({});
+  const [cookieCounts, setCookieCounts] = useState<Record<string, number>>({});
+  const [organization, setOrganization] = useState<SourceOrganization>(() => {
+    try { return readSourceOrganization(); } catch { return EMPTY_ORGANIZATION; }
+  });
   const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const refreshOrg = () => {
+      try { setOrganization(readSourceOrganization()); } catch { /* 保留当前内存排序，绝不覆写损坏存储 */ }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEYS.sourceOrganization || event.key === null) refreshOrg();
+    };
+    refreshOrg();
+    window.addEventListener("hg:source-org-changed", refreshOrg);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("hg:source-org-changed", refreshOrg);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    let alive = true;
+    const refreshCookies = () => {
+      void api
+        .sourceCookieListAll()
+        .then((items) => {
+          if (!alive) return;
+          const next: Record<string, number> = {};
+          for (const item of items) {
+            next[item.sourceId] = item.status.cookieCount;
+          }
+          setCookieCounts(next);
+        })
+        .catch(() => {});
+    };
+    refreshCookies();
+    window.addEventListener(TV_COOKIES_UPDATED_DOM_EVENT, refreshCookies);
+    window.addEventListener("hg:source-changed", refreshCookies);
+    return () => {
+      alive = false;
+      window.removeEventListener(TV_COOKIES_UPDATED_DOM_EVENT, refreshCookies);
+      window.removeEventListener("hg:source-changed", refreshCookies);
+    };
+  }, [active, sources]);
 
   const resetBatchState = () => {
     setManagingSources(false);
@@ -75,6 +148,7 @@ export default function SettingsSourcesPanel({
     if (!active) {
       resetBatchState();
       setPendingRemoveSource(null);
+      setEditingAliasSource(null);
     }
   }, [active]);
 
@@ -85,6 +159,7 @@ export default function SettingsSourcesPanel({
       if (!isSettingsVisible()) {
         resetBatchState();
         setPendingRemoveSource(null);
+        setEditingAliasSource(null);
       }
     };
     checkHidden();
@@ -111,6 +186,7 @@ export default function SettingsSourcesPanel({
         !managingSources ||
         batchRemoveConfirm ||
         pendingRemoveSource ||
+        editingAliasSource ||
         !isSettingsVisible()
       ) {
         return false;
@@ -142,11 +218,111 @@ export default function SettingsSourcesPanel({
   };
 
   const installedSources = sources?.sources || [];
-  const validSelectedIds = installedSources.filter((s) => selectedSourceIds.has(s.id)).map((s) => s.id);
+  const orderedSources = useMemo(
+    () => sortSourcesWithPinned(installedSources, organization),
+    [installedSources, organization],
+  );
+  const validSelectedIds = orderedSources.filter((s) => selectedSourceIds.has(s.id)).map((s) => s.id);
   const selectedCount = validSelectedIds.length;
   const availableLines = [...new Map([...(lines?.fixed || []), ...mirrors].map((line) => [line.url, line])).values()];
 
+  const togglePin = (src: InstalledSourceSummary) => {
+    if (busy) return;
+    const wasPinned = organizationEntry(organization, src.id).pinned;
+    try {
+      const next = updateSourceOrganization((prev) =>
+        updateOrganizationEntry(prev, src.id, { pinned: !wasPinned }),
+      );
+      setOrganization(next);
+      const focusId = `src-pin-${src.id}`;
+      requestAnimationFrame(() => {
+        const root = panelRef.current;
+        if (!root) return;
+        const buttons = root.querySelectorAll<HTMLElement>("[data-tv-focus]");
+        for (let i = 0; i < buttons.length; i++) {
+          if (buttons[i].dataset.tvFocus === focusId) {
+            focusElement(buttons[i]);
+            return;
+          }
+        }
+      });
+    } catch {
+      showError(tr("source.couldNotSaveVideoSourcePreferences"));
+    }
+  };
+  const toggleArchive = (src: InstalledSourceSummary) => {
+    if (busy) return;
+    const wasArchived = organizationEntry(organization, src.id).archived;
+    try {
+      const next = updateSourceOrganization((prev) =>
+        updateOrganizationEntry(prev, src.id, { archived: !wasArchived }),
+      );
+      setOrganization(next);
+      showInfo(wasArchived ? tr("source.unarchivedSource") : tr("source.archivedSource"));
+    } catch {
+      showError(tr("source.couldNotSaveVideoSourcePreferences"));
+    }
+  };
+
+  useRemoteScope({
+    id: "settings-source-alias",
+    priority: 120,
+    onKey: (key) => {
+      if (!active || !editingAliasSource || busy || !isDigitKey(key)) return false;
+      setAliasDraft((prev) => (prev.length < SOURCE_ALIAS_LIMIT ? prev + key : prev));
+      return true;
+    },
+  });
+
+  const handleAliasKey = (token: (typeof ALIAS_KEYS)[number]) => {
+    if (token === "clear") {
+      setAliasDraft("");
+      return;
+    }
+    if (token === "del") {
+      setAliasDraft((prev) => Array.from(prev).slice(0, -1).join(""));
+      return;
+    }
+    setAliasDraft((prev) => (prev.length < SOURCE_ALIAS_LIMIT ? prev + token : prev));
+  };
+
+  const openAliasEditor = (src: InstalledSourceSummary) => {
+    if (busy) return;
+    setAliasDraft(organizationEntry(organization, src.id).alias);
+    setEditingAliasSource(src);
+  };
+
+  const saveAlias = (rawAlias: string) => {
+    const target = editingAliasSource;
+    if (!target || busy) return;
+    try {
+      const next = updateSourceOrganization((prev) =>
+        updateOrganizationEntry(prev, target.id, { alias: normalizeSourceAlias(rawAlias) }),
+      );
+      setOrganization(next);
+      setEditingAliasSource(null);
+      const focusId = `src-alias-${target.id}`;
+      requestAnimationFrame(() => {
+        const root = panelRef.current;
+        if (!root) return;
+        const buttons = root.querySelectorAll<HTMLElement>("[data-tv-focus]");
+        for (let i = 0; i < buttons.length; i++) {
+          if (buttons[i].dataset.tvFocus === focusId) {
+            focusElement(buttons[i]);
+            return;
+          }
+        }
+      });
+    } catch {
+      showError(tr("source.couldNotSaveVideoSourcePreferences"));
+    }
+  };
+
   if (!active) return null;
+
+  const activeInstalledSource = sources?.activeSourceId
+    ? installedSources.find((s) => s.id === sources.activeSourceId)
+    : undefined;
 
   return (
     <div ref={panelRef}>
@@ -154,9 +330,9 @@ export default function SettingsSourcesPanel({
         {tr(
           "tv.sourcesInstalledActive",
           installedSources.length,
-          sources?.activeSourceId
-            ? (installedSources.find((s) => s.id === sources.activeSourceId)?.name || sources.activeSourceId)
-            : tr("common.notSet"),
+          activeInstalledSource
+            ? sourceDisplayName(activeInstalledSource, organization)
+            : (sources?.activeSourceId || tr("common.notSet")),
         )}
       </p>
       <div className="tv-options" data-tv-region={managingSources ? "source-batch-actions" : "source-actions"}>
@@ -240,33 +416,53 @@ export default function SettingsSourcesPanel({
         data-tv-region={managingSources ? "source-batch-list" : undefined}
         data-tv-columns={managingSources ? "1" : undefined}
       >
-        {installedSources.map((src) => managingSources ? (
-          <button
-            key={src.id}
-            className="tv-source-pick"
-            role="checkbox"
-            aria-checked={selectedSourceIds.has(src.id)}
-            data-tv-focus={`src-pick-${src.id}`}
-            disabled={busy}
-            onClick={() => setSelectedSourceIds((prev) => {
-              const next = new Set(prev);
-              if (next.has(src.id)) next.delete(src.id);
-              else next.add(src.id);
-              return next;
-            })}
-          >
-            <span className="tv-source-name">{src.name}</span>
-            <span className="tv-source-meta">v{src.version}{src.active ? ` · ${tr("common.active")}` : ""}</span>
-          </button>
-        ) : (() => {
+        {orderedSources.map((src) => {
+          const entry = organizationEntry(organization, src.id);
+          const pinned = entry.pinned;
+          const displayName = sourceDisplayName(src, organization);
+          if (managingSources) {
+            const metaParts = [`v${src.version}`];
+            if (entry.alias && entry.alias !== src.name) metaParts.unshift(src.name);
+            if (pinned) metaParts.push(tr("source.pinned"));
+            if (src.active) metaParts.push(tr("common.active"));
+            return (
+              <button
+                key={src.id}
+                className="tv-source-pick"
+                role="checkbox"
+                aria-checked={selectedSourceIds.has(src.id)}
+                data-tv-focus={`src-pick-${src.id}`}
+                disabled={busy}
+                onClick={() => setSelectedSourceIds((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(src.id)) next.delete(src.id);
+                  else next.add(src.id);
+                  return next;
+                })}
+              >
+                <span className="tv-source-name">{displayName}</span>
+                <span className="tv-source-meta">{metaParts.join(" · ")}</span>
+              </button>
+            );
+          }
           const cardStatus = sourceStatuses[src.id];
+          const isDemo = isDemoOfflineSource(src);
+          const cookieCount = cookieCounts[src.id] ?? 0;
           return (
-            <div key={src.id} className={`tv-source-card${src.active ? " is-active" : ""}`}>
+            <div key={src.id} className={`tv-source-card${src.active ? " is-active" : ""}${pinned ? " is-pinned" : ""}`}>
               <div className="tv-source-head">
-                <span className="tv-source-name">{src.name}</span>
+                <span className="tv-source-name">{displayName}</span>
+                {entry.alias && entry.alias !== src.name && (
+                  <span className="tv-source-ver">{src.name}</span>
+                )}
                 <span className="tv-source-ver">v{src.version}</span>
-                {isDemoOfflineSource(src) && <span className="tv-badge">{tr("common.demo")}</span>}
+                {pinned && <span className="tv-badge tv-badge-pin">{tr("source.pinned")}</span>}
+                {organizationEntry(organization, src.id).archived && <span className="tv-badge">{tr("source.archived")}</span>}
+                {isDemo && <span className="tv-badge">{tr("common.demo")}</span>}
                 {src.active && <span className="tv-badge">{tr("common.active")}</span>}
+                {!isDemo && cookieCount > 0 && (
+                  <span className="tv-badge tv-badge-cookie">{tr("tv.cookieCountBadge", cookieCount)}</span>
+                )}
               </div>
               <div className="tv-source-actions-row" data-tv-region={`source-row-${src.id}`}>
                 {src.active ? (
@@ -289,11 +485,34 @@ export default function SettingsSourcesPanel({
                       const next = await api.sourceActivate(src.id);
                       setSources(next);
                       notifySourceChanged(next);
-                    }, tr("tv.enabled", src.name))}
+                    }, tr("tv.enabled", displayName))}
                   >
                     {tr("common.enable")}
                   </button>
                 )}
+                <button
+                  data-tv-focus={`src-pin-${src.id}`}
+                  aria-pressed={pinned}
+                  disabled={busy}
+                  onClick={() => togglePin(src)}
+                >
+                  {pinned ? tr("source.unpin") : tr("source.pin")}
+                </button>
+                <button
+                  data-tv-focus={`src-archive-${src.id}`}
+                  aria-pressed={organizationEntry(organization, src.id).archived}
+                  disabled={busy}
+                  onClick={() => toggleArchive(src)}
+                >
+                  {organizationEntry(organization, src.id).archived ? tr("source.unarchive") : tr("source.archive")}
+                </button>
+                <button
+                  data-tv-focus={`src-alias-${src.id}`}
+                  disabled={busy}
+                  onClick={() => openAliasEditor(src)}
+                >
+                  {tr("settings.sourceAlias")}
+                </button>
                 <button
                   data-tv-focus={`src-test-${src.id}`}
                   disabled={busy}
@@ -360,6 +579,28 @@ export default function SettingsSourcesPanel({
                     {tr("source.rollback")}
                   </button>
                 )}
+                {!isDemo && (
+                  <button
+                    data-tv-focus={`src-cookie-lan-${src.id}`}
+                    disabled={busy}
+                    onClick={onGoSync}
+                  >
+                    {tr("tv.receiveCookiesViaLan")}
+                  </button>
+                )}
+                {!isDemo && cookieCount > 0 && (
+                  <button
+                    data-tv-focus={`src-cookie-clear-${src.id}`}
+                    disabled={busy}
+                    onClick={() => void run(async () => {
+                      await api.sourceClearCookies(src.id);
+                      setCookieCounts((prev) => ({ ...prev, [src.id]: 0 }));
+                      setCardStatus(src.id, { text: tr("source.siteAccessCleared"), isError: false });
+                    }, tr("source.siteAccessCleared"))}
+                  >
+                    {tr("source.siteAccessClearCookies")}
+                  </button>
+                )}
                 <button
                   className="tv-danger-btn"
                   data-tv-focus={`src-rm-${src.id}`}
@@ -379,7 +620,7 @@ export default function SettingsSourcesPanel({
               )}
             </div>
           );
-        })())}
+        })}
       </div>
 
       {allowLines && (
@@ -443,10 +684,74 @@ export default function SettingsSourcesPanel({
         </>
       )}
 
+      {editingAliasSource && (
+        <TvModal
+          id="tv-edit-source-alias"
+          title={tr("settings.sourceAlias")}
+          onClose={() => { if (!busy) setEditingAliasSource(null); }}
+          footer={
+            <div className="tv-options" data-tv-region="edit-source-alias-actions">
+              <button
+                type="button"
+                data-tv-focus="alias-cancel"
+                disabled={busy}
+                onClick={() => setEditingAliasSource(null)}
+              >
+                {tr("common.cancel")}
+              </button>
+              {(aliasDraft.trim() || organizationEntry(organization, editingAliasSource.id).alias) && (
+                <button
+                  type="button"
+                  data-tv-focus="alias-clear"
+                  disabled={busy}
+                  onClick={() => saveAlias("")}
+                >
+                  {tr("settings.sourceAliasClear")}
+                </button>
+              )}
+              <button
+                type="button"
+                className="tv-primary"
+                data-tv-initial=""
+                data-tv-focus="alias-save"
+                disabled={busy}
+                onClick={() => saveAlias(aliasDraft)}
+              >
+                {tr("common.save")}
+              </button>
+            </div>
+          }
+        >
+          <p>{tr("settings.sourceAliasHint")}</p>
+          <div className="tv-lan-name-preview" role="status">
+            {aliasDraft || "—"}
+          </div>
+          <div className="tv-lan-name-keypad" data-tv-region="source-alias-keypad" data-tv-columns="9">
+            {ALIAS_KEYS.map((token) => (
+              <button
+                key={token === " " ? "space" : token}
+                type="button"
+                data-tv-focus={`alias-key-${token === " " ? "space" : token}`}
+                disabled={busy}
+                onClick={() => handleAliasKey(token)}
+              >
+                {token === "del"
+                  ? tr("common.delete")
+                  : token === "clear"
+                    ? tr("common.clearShort")
+                    : token === " "
+                      ? "␣"
+                      : token}
+              </button>
+            ))}
+          </div>
+        </TvModal>
+      )}
+
       {pendingRemoveSource && (
         <TvModal
           id="tv-remove-source-confirm"
-          title={tr("tv.confirmRemoveSourceTitle", pendingRemoveSource.name)}
+          title={tr("tv.confirmRemoveSourceTitle", sourceDisplayName(pendingRemoveSource, organization))}
           hideClose
           compact
           onClose={() => { if (!busy) setPendingRemoveSource(null); }}

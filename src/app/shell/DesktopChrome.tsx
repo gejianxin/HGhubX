@@ -1,17 +1,22 @@
 import { Button } from "../../shared/ui/ios/controls";
-import { memo, useId, useState } from "react";
-import { useAccount, useNavigation, useNavigationActions, usePlaybackChrome, usePreferences, useSourceState, type Tab } from "../../shared/model/store";
-import { APP_VERSION, platform } from "../../shared/api/api";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useAccount, useNavigation, useNavigationActions, usePlaybackChrome, usePreferences, useSourceState, useToast, type Tab } from "../../shared/model/store";
+import { api, APP_VERSION, platform } from "../../shared/api/api";
+import { notifySourceChanged } from "../../shared/lib/sourceEvents";
+import { organizationEntry, sourceDisplayName } from "../../shared/model/sourceOrganization";
+import { useSourceOrganization } from "../../shared/model/useSourceOrganization";
+import { readRecentSourceIds, RECENT_SOURCES_CHANGED_EVENT, STORAGE_KEYS } from "../../shared/storage/storage";
 import { Avatar } from "../../shared/ui/ui";
 import { ActiveSourcePill } from "../../shared/ui/ActiveSourcePill";
 import AppUpdateDot from "../../shared/ui/AppUpdateDot";
 import {
-  IDownload, IGrid, IGridF, IHome, IHomeF, IMoon, ISearch, ISettings, ISidebar,
+  IDownload, IGrid, IGridF, IHome, IHomeF, IMoon, IPortraitDock, IPortraitDockExit, ISearch, ISettings, ISidebar,
   ISun, ITrophy, IUser, IUserF,
 } from "../../shared/ui/icons";
 import DownloadSheet from "../../shared/ui/DownloadSheet";
 import { useDownloads } from "../../downloads";
 import { tr } from "../../shared/i18n";
+import { isDesktopPortraitDockSupported, togglePortraitDock, usePortraitDock } from "../../shared/model/portraitDock";
 import { useLongPress } from "../../shared/ui/hooks/useLongPress";
 import { DesktopWindowBar, ResizeHandles } from "./DesktopWindowBar";
 import "./desktop-chrome.css";
@@ -35,23 +40,16 @@ export const DesktopTitleBar = memo(function DesktopTitleBar({ collapsed, onTogg
   const { theater, setTheater } = usePlaybackChrome();
   const { capabilities } = useSourceState();
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const portraitDock = usePortraitDock();
+  const docked = portraitDock.active;
+  const showPortraitBtn = isDesktopPortraitDockSupported() && (portraitDock.isPortrait || docked);
+  const portraitLabel = docked ? tr("app.exitPortraitDock") : tr("app.portraitDock");
   return (
     <>
     <DesktopWindowBar
       platform={platform}
       leftTools={
-        <Button
-          className="win-caption-tool"
-          aria-label={collapsed || theater ? tr("app.expandSidebar") : tr("app.collapseSidebar")}
-          aria-expanded={!collapsed && !theater}
-          title={tr("common.toggleSidebar")}
-          onClick={() => { if (theater) { setTheater(false); if (collapsed) onToggle(); } else onToggle(); }}
-        >
-          <ISidebar size={17} strokeWidth={1.7} />
-        </Button>
-      }
-      rightTools={
-        <>
+        !docked ? (
           <Button
             className="win-caption-tool"
             aria-label="下载管理"
@@ -70,20 +68,58 @@ export const DesktopTitleBar = memo(function DesktopTitleBar({ collapsed, onTogg
           </Button>
           <Button
             className="win-caption-tool"
-            aria-label={tr("app.switchAppearance")}
-            title={tr("app.switchAppearance")}
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            aria-label={collapsed || theater ? tr("app.expandSidebar") : tr("app.collapseSidebar")}
+            aria-expanded={!collapsed && !theater}
+            title={tr("common.toggleSidebar")}
+            onClick={() => { if (theater) { setTheater(false); if (collapsed) onToggle(); } else onToggle(); }}
           >
-            {theme === "dark" ? <ISun size={17} strokeWidth={1.7} /> : <IMoon size={17} strokeWidth={1.7} />}
+            <ISidebar size={17} strokeWidth={1.7} />
           </Button>
-          {capabilities.search && theater && (
+        ) : undefined
+      }
+      rightTools={
+        <>
+          {!docked && (
+            <>
+              <Button
+                className="win-caption-tool"
+                aria-label={tr("common.keyboardShortcuts")}
+                title={`${tr("common.keyboardShortcuts")} (?)`}
+                onClick={() => window.dispatchEvent(new Event("hg:open-shortcuts"))}
+              >
+                <IHelpCircle size={17} strokeWidth={1.7} />
+              </Button>
+              <Button
+                className="win-caption-tool"
+                aria-label={tr("app.switchAppearance")}
+                title={tr("app.switchAppearance")}
+                onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              >
+                {theme === "dark" ? <ISun size={17} strokeWidth={1.7} /> : <IMoon size={17} strokeWidth={1.7} />}
+              </Button>
+              {capabilities.search && theater && (
+                <Button
+                  className="win-caption-tool"
+                  aria-label={tr("common.search")}
+                  title={`${tr("common.search")} (/)`}
+                  onClick={() => setTab("search")}
+                >
+                  <ISearch size={17} strokeWidth={1.7} />
+                </Button>
+              )}
+            </>
+          )}
+          {showPortraitBtn && (
             <Button
-              className="win-caption-tool"
-              aria-label={tr("common.search")}
-              title={`${tr("common.search")} (/)`}
-              onClick={() => setTab("search")}
+              className="win-caption-tool win-portrait-btn"
+              aria-label={portraitLabel}
+              aria-pressed={docked}
+              aria-keyshortcuts="Shift+F"
+              title={`${portraitLabel} (Shift+F)`}
+              disabled={portraitDock.busy}
+              onClick={() => { void togglePortraitDock(); }}
             >
-              <ISearch size={17} strokeWidth={1.7} />
+              {docked ? <IPortraitDockExit size={16} strokeWidth={1.7} /> : <IPortraitDock size={16} strokeWidth={1.7} />}
             </Button>
           )}
         </>
@@ -91,6 +127,83 @@ export const DesktopTitleBar = memo(function DesktopTitleBar({ collapsed, onTogg
     />
     <DownloadSheet open={downloadOpen} onClose={() => setDownloadOpen(false)} />
     </>
+  );
+});
+
+export const DesktopPinnedSources = memo(function DesktopPinnedSources() {
+  const { sourceState } = useSourceState();
+  const toast = useToast();
+  const organization = useSourceOrganization();
+  const [recentIds, setRecentIds] = useState<string[]>(() => readRecentSourceIds());
+  const [busyId, setBusyId] = useState("");
+  const busyRef = useRef(false);
+  useEffect(() => {
+    const refresh = () => setRecentIds(readRecentSourceIds());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEYS.recentSources || event.key === null) refresh();
+    };
+    window.addEventListener(RECENT_SOURCES_CHANGED_EVENT, refresh);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(RECENT_SOURCES_CHANGED_EVENT, refresh);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  const installed = sourceState && sourceState !== "unsupported" ? sourceState.sources : [];
+  const items = useMemo(() => {
+    if (installed.length <= 1) return [];
+    const pinned = installed.filter((src) => organizationEntry(organization, src.id).pinned && (src.active || !organizationEntry(organization, src.id).archived));
+    if (pinned.length > 0) return pinned.slice(0, 5);
+    if (installed.length > 2 && recentIds.length >= 2) {
+      const byId = new Map(installed.map((src) => [src.id, src]));
+      const out: typeof installed = [];
+      for (const id of recentIds) {
+        const src = byId.get(id);
+        if (!src || (!src.active && organizationEntry(organization, src.id).archived)) continue;
+        out.push(src);
+        if (out.length >= 4) break;
+      }
+      if (out.length >= 2) return out;
+    }
+    return [];
+  }, [installed, organization, recentIds]);
+  if (!items.length) return null;
+  const activate = (id: string, name: string, active: boolean) => {
+    if (busyRef.current || active) return;
+    busyRef.current = true;
+    setBusyId(id);
+    void api.sourceActivate(id)
+      .then((next) => {
+        notifySourceChanged(next);
+        toast(tr("settings.enabled", name), "ok");
+      })
+      .catch((error) => {
+        toast(error instanceof Error ? error.message : tr("network.switchFailed"), "info");
+      })
+      .finally(() => {
+        busyRef.current = false;
+        setBusyId("");
+      });
+  };
+  return (
+    <div className="win-quick-sources" role="group" aria-label={tr("source.quickSwitch")}>
+      {items.map((src) => {
+        const name = sourceDisplayName(src, organization);
+        return (
+          <Button
+            key={src.id}
+            type="button"
+            disabled={!!busyId}
+            aria-pressed={src.active}
+            title={name}
+            onClick={() => activate(src.id, name, src.active)}
+            className={`win-quick-source-btn pressable ${src.active ? "is-active" : ""}`}
+          >
+            <span className="truncate">{name}</span>
+          </Button>
+        );
+      })}
+    </div>
   );
 });
 
@@ -129,6 +242,7 @@ export const DesktopRail = memo(function DesktopRail({ collapsed, onOpenSourceSw
     <nav className={`win-sidebar ${collapsed ? "is-compact" : ""}`} aria-label={tr("app.mainNavigation")}>
       <div className="win-sidebar-inner">
         <ActiveSourcePill variant="sidebar" collapsed={collapsed} onClick={onOpenSourceSwitcher} />
+        {!collapsed && <DesktopPinnedSources />}
         {capabilities.search && (
           <Button
             data-tab="search"

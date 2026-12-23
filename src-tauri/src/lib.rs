@@ -3,6 +3,8 @@ mod app_context;
 mod apple_proxy;
 mod authors;
 mod cache;
+mod categories;
+mod danmaku;
 mod download;
 mod env;
 mod i18n_err;
@@ -10,7 +12,10 @@ mod i18n_packs;
 mod lines;
 mod logging;
 mod media;
+mod media_cenc;
+mod media_decrypt;
 mod media_dns;
+mod media_fetch;
 mod media_prefetch;
 mod media_range;
 mod media_referer;
@@ -26,6 +31,10 @@ mod remux;
 mod session;
 mod source;
 mod updater;
+
+pub(crate) fn runtime_handle() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current().ok()
+}
 
 use api::Api;
 use app_context::{default_data_dir, default_download_dir, init_tls, AppContext};
@@ -257,6 +266,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "slug", "slug")?,
                 arg(&body, "page", "page")?,
                 arg(&body, "size", "size")?,
+                opt_arg(&body, "sort", "sort")?,
             )
             .await
         }
@@ -320,7 +330,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             .await
         }
         "api_post" => api::feed::api_post(api, arg(&body, "id", "id")?).await,
-        "api_post_playback" => api::feed::api_post_playback(api, arg(&body, "id", "id")?).await,
+        "api_post_playback" => api::feed::api_post_playback(api, arg(&body, "id", "id")?, opt_arg(&body, "interactive", "interactive")?).await,
         "api_post_like" => {
             api::interact::api_post_like(
                 api,
@@ -373,6 +383,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "id", "id")?,
                 arg(&body, "page", "page")?,
                 arg(&body, "size", "size")?,
+                opt_arg(&body, "sort", "sort")?,
             )
             .await
         }
@@ -381,11 +392,14 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 api,
                 arg(&body, "page", "page")?,
                 arg(&body, "size", "size")?,
+                opt_arg(&body, "sort", "sort")?,
             )
             .await
         }
+        "api_categories" => categories::api_categories(api).await,
         "api_video" => api::video::api_video(api, arg(&body, "id", "id")?).await,
-        "api_play" => api::video::api_play(api, arg(&body, "id", "id")?, arg(&body, "ep", "ep")?).await,
+        "api_play" => api::video::api_play(api, arg(&body, "id", "id")?, arg(&body, "ep", "ep")?, opt_arg(&body, "interactive", "interactive")?).await,
+        "hls_ad_filter_set" => to_json(api::platform::hls_ad_filter_set(arg(&body, "enabled", "enabled")?)),
         "api_comments" => {
             api::video::api_comments(
                 api,
@@ -627,9 +641,101 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
                 arg(&body, "sourceIds", "source_ids")?,
                 opt_arg(&body, "overwriteConflicts", "overwrite_conflicts")?,
                 opt_arg(&body, "activateFirstIfNone", "activate_first_if_none")?,
+                opt_arg(&body, "includeCookies", "include_cookies")?,
             )
             .await,
         ),
+        "lan_push_source_cookies" => to_json(
+            source::lan::lan_push_source_cookies(
+                ctx.as_ref(),
+                arg(&body, "sessionId", "session_id")?,
+                arg(&body, "sourceId", "source_id")?,
+            )
+            .await,
+        ),
+        "danmaku_test_server" => to_json(
+            danmaku::danmaku_test_server(
+                arg(&body, "serverUrl", "server_url")?,
+                opt_arg(&body, "token", "token")?,
+                opt_arg(&body, "allowLocalHttp", "allow_local_http")?,
+            )
+            .await,
+        ),
+        "danmaku_search" => to_json(
+            danmaku::danmaku_search(
+                arg(&body, "serverUrl", "server_url")?,
+                opt_arg(&body, "token", "token")?,
+                opt_arg(&body, "allowLocalHttp", "allow_local_http")?,
+                arg(&body, "keyword", "keyword")?,
+            )
+            .await,
+        ),
+        "danmaku_bangumi" => to_json(
+            danmaku::danmaku_bangumi(
+                arg(&body, "serverUrl", "server_url")?,
+                opt_arg(&body, "token", "token")?,
+                opt_arg(&body, "allowLocalHttp", "allow_local_http")?,
+                arg(&body, "animeId", "anime_id")?,
+            )
+            .await,
+        ),
+        "danmaku_match" => to_json(
+            danmaku::danmaku_match(
+                arg(&body, "serverUrl", "server_url")?,
+                opt_arg(&body, "token", "token")?,
+                opt_arg(&body, "allowLocalHttp", "allow_local_http")?,
+                arg(&body, "title", "title")?,
+                opt_arg(&body, "episode", "episode")?,
+                opt_arg(&body, "episodeTitle", "episode_title")?,
+                opt_arg(&body, "totalEpisodes", "total_episodes")?,
+            )
+            .await,
+        ),
+        "danmaku_fetch_comments" => to_json(
+            danmaku::danmaku_fetch_comments(
+                arg(&body, "serverUrl", "server_url")?,
+                opt_arg(&body, "token", "token")?,
+                opt_arg(&body, "allowLocalHttp", "allow_local_http")?,
+                arg(&body, "episodeId", "episode_id")?,
+                opt_arg(&body, "chConvert", "ch_convert")?,
+            )
+            .await,
+        ),
+        "danmaku_fetch_url" => to_json(
+            danmaku::danmaku_fetch_url(
+                arg(&body, "url", "url")?,
+                opt_arg(&body, "headers", "headers")?,
+                opt_arg(&body, "allowLocalHttp", "allow_local_http")?,
+            )
+            .await,
+        ),
+        "danmaku_source_fetch" => to_json(
+            danmaku::danmaku_source_fetch(
+                arg(&body, "id", "id")?,
+                arg(&body, "ep", "ep")?,
+            )
+            .await,
+        ),
+        "source_preview_import" => to_json(
+            source::commands::source_preview_import(
+                ctx.as_ref(),
+                arg(&body, "input", "input")?,
+            )
+            .await,
+        ),
+        "source_commit_preview" => to_json(
+            source::commands::source_commit_preview(
+                ctx.as_ref(),
+                arg(&body, "previewId", "preview_id")?,
+                opt_arg(&body, "selectedIds", "selected_ids")?,
+                opt_arg(&body, "activate", "activate")?,
+            )
+            .await,
+        ),
+        "source_discard_preview" => {
+            source::commands::source_discard_preview(arg(&body, "previewId", "preview_id")?);
+            Ok(Value::Null)
+        }
         "lan_pull_sources" => to_json(
             source::lan::lan_pull_sources(
                 (*ctx).clone(),

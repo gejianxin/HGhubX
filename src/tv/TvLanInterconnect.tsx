@@ -119,6 +119,7 @@ export default function TvLanInterconnect({
   const [sessionStatus, setSessionStatus] = useState("");
   const [sessionError, setSessionError] = useState("");
   const [overwriteConflicts, setOverwriteConflicts] = useState(false);
+  const [includeCookies, setIncludeCookies] = useState(false);
   const [offlinePeer, setOfflinePeer] = useState<LanDiscoveredPeer | null>(null);
   const [pendingUnpair, setPendingUnpair] = useState<{ pairId: string; name: string } | null>(null);
   const [unpairBusy, setUnpairBusy] = useState(false);
@@ -185,7 +186,7 @@ export default function TvLanInterconnect({
       history,
       contentPreferences: {
         blockedTags: prefsRef.current.blockedTags,
-        pinnedTags: prefsRef.current.pinnedTags,
+        pinnedTags: prefsRef.current.pinnedTags.map(tag => tag.name),
         paused: prefsRef.current.paused,
         hideUntagged: prefsRef.current.hideUntagged,
       },
@@ -230,6 +231,14 @@ export default function TvLanInterconnect({
         const full = fromName ? `${trDynamic(fromName)} · ${summary}` : summary;
         tvRef.current.notifySyncNotice(full);
         onMessageRef.current?.(full);
+      }
+    },
+    onCookiesReceived: (ev) => {
+      const label = ev.sourceName?.trim() || ev.sourceId?.trim() || "";
+      if (label && ev.cookieCount > 0) {
+        const msg = tr("lan.cookiesReceivedToast", label, ev.cookieCount);
+        setSessionStatus(msg);
+        onMessageRef.current?.(msg);
       }
     },
     legacy: {
@@ -327,6 +336,7 @@ export default function TvLanInterconnect({
       setSessionStatus("");
       setSessionError("");
       setOverwriteConflicts(false);
+      setIncludeCookies(false);
     }
   }, [lan.activeSession?.sessionId]);
 
@@ -600,13 +610,28 @@ export default function TvLanInterconnect({
     setSessionError("");
     setSessionStatus("");
     try {
-      const report = await lan.pushSources(ids, { activateFirstIfNone: true });
+      const report = await lan.pushSources(ids, { activateFirstIfNone: true, includeCookies });
       const sentCount = report.imported.length;
       if (report.failed.length > 0 && sentCount === 0) {
         setSessionError(formatLanError(report.failed[0].error));
         return;
       }
       const msg = tr("lan.sourcesSent", sentCount > 0 ? sentCount : ids.length);
+      setSessionStatus(msg);
+      onMessageRef.current?.(msg);
+    } catch (e) {
+      setSessionError(formatLanError(e));
+    }
+  };
+
+  const handlePushActiveCookies = async () => {
+    if (!activeSendableSourceId || lan.busy) return;
+    setSessionError("");
+    setSessionStatus("");
+    try {
+      const report = await lan.pushSourceCookies(activeSendableSourceId);
+      const peerName = lan.activeSession?.peer.name ? trDynamic(lan.activeSession.peer.name) : "";
+      const msg = tr("lan.cookiesPushed", peerName, report.cookieCount);
       setSessionStatus(msg);
       onMessageRef.current?.(msg);
     } catch (e) {
@@ -640,7 +665,7 @@ export default function TvLanInterconnect({
       await lan.syncSelected({
         libraries: true,
         contentPrefs: true,
-        sourceOrg: false,
+        sourceOrg: true,
         playbackPrefs: true,
       });
       const msg = tr("lan.syncComplete");
@@ -975,6 +1000,18 @@ export default function TvLanInterconnect({
               >
                 {tr("lan.sendAllSources", localSendableIds.length)}
               </button>
+              {localSendableIds.length > 0 && (
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={includeCookies}
+                  data-tv-focus="lan-act-include-cookies"
+                  disabled={lan.busy}
+                  onClick={() => setIncludeCookies((v) => !v)}
+                >
+                  {tr("lan.includeSiteCookies")}
+                </button>
+              )}
               <i className="tv-lan-action-rule" aria-hidden="true" />
               <button
                 type="button"
@@ -1015,6 +1052,16 @@ export default function TvLanInterconnect({
               >
                 {tr("lan.pullSources")}
               </button>
+              {activeSendableSourceId && (
+                <button
+                  type="button"
+                  data-tv-focus="lan-act-push-cookies"
+                  disabled={lan.busy}
+                  onClick={() => void handlePushActiveCookies()}
+                >
+                  {tr("lan.pushSiteCookies")}
+                </button>
+              )}
               <button
                 type="button"
                 data-tv-focus="lan-act-disconnect"

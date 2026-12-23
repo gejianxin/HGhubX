@@ -1,6 +1,6 @@
 import { Button, SegmentedControl, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent } from "react";
 import { createPortal } from "react-dom";
 import { api, APP_VERSION, fmt, fmtTime, isMobile, platform } from "../../shared/api/api";
 import type { Detail, Post } from "../../shared/api/types";
@@ -14,9 +14,24 @@ import {
   flushFavoriteSnapshot,
   readFavoriteSnapshot,
   saveFavoriteSnapshot,
+  upsertFavoriteSnapshotEntry,
   type DetailLoadedPayload,
   type FavoriteSnapshotScope,
 } from "../../shared/model/favoriteDetailCache";
+import {
+  buildMergedFavoriteEntries,
+  makeFallbackPost,
+  makeFallbackVideoDetail,
+  makeFavoriteKey,
+  parseFavoriteKey,
+  type BoundFavoriteEntry,
+  type MergedSourceBucket,
+} from "../../shared/model/mergedFavorites";
+import { sourceDisplayName, sortSourcesWithPinned } from "../../shared/model/sourceOrganization";
+import { useSourceOrganization } from "../../shared/model/useSourceOrganization";
+import { readFavoriteOrderMap } from "../../shared/storage/storage";
+import type { SourceSessionSummary } from "../../shared/api/api";
+import { SourceSelect } from "../../shared/ui/SourceSelect";
 import { useAccount, useAccountScope, useHistory, useNavigationActions, useSourceState, useToast, type WatchProgress } from "../../shared/model/store";
 import { Avatar, ConfirmDialog, Empty, Img, Modal, PosterGridSkeleton, Sheet } from "../../shared/ui/ui";
 import { ActiveSourcePill } from "../../shared/ui/ActiveSourcePill";
@@ -27,7 +42,8 @@ import { MediaCard, VirtualMediaGrid } from "../../shared/ui/cards";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { CollectionLink, CollectionLinks } from "../../shared/ui/CollectionLink";
 import { ICheck, IChevR, IClock, IHeart, ILogout, IPlayF, IRefresh, IScan, ISearch, ISettingsF, IStar, IUser, IFilter } from "../../shared/ui/icons";
-import { tr } from "../../shared/i18n";
+import { formatI18nList, tr } from "../../shared/i18n";
+import { notifySourceChanged } from "../../shared/lib/sourceEvents";
 import { triggerHaptic } from "../../shared/lib/haptics";
 import { getFullscreenElement } from "../../shared/lib/fullscreen";
 import { useTabSwipe } from "../../shared/ui/hooks/useTabSwipe";
@@ -39,6 +55,9 @@ const FAVORITE_REFRESH_TOAST_TAG = "favorite-refresh";
 const SNAPSHOT_COALESCE_MS = 1000;
 const HYDRATE_UI_BATCH_SIZE = 24;
 const HYDRATE_UI_FLUSH_MS = 250;
+const TAIL_HYDRATE_UI_BATCH_SIZE = 48;
+const TAIL_HYDRATE_UI_FLUSH_MS = 1000;
+const TAIL_HYDRATE_IDLE_DELAY_MS = 180;
 const FILTER_MENU_GAP = 8;
 const FILTER_MENU_MARGIN = 12;
 const PULL_REFRESHING_HEIGHT = 40;
@@ -46,6 +65,9 @@ const PULL_TRIGGER_HEIGHT = 50;
 const PULL_MAX_HEIGHT = 88;
 const PULL_DAMPING_DISTANCE = 100;
 const PULL_SETTLE_MS = 220;
+
+const getMediaItemKey = (item: { id: number }) => item.id;
+const getBoundEntryKey = (item: BoundFavoriteEntry) => item.key;
 
 type FilterMenuPlacement = {
   top: number;
@@ -69,10 +91,11 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     user, setLoginOpen, logout, favs, favSet, postFavs, favEpCounts,
     seedFavoriteEpisodes, ackFavoriteEpisodes, setCollected,
     clearHistory, removeHistory, accountSync, syncAccount, accountGeneration,
-    accountScope,
+    accountScope, sourceLibraryRevision, readSourceLibrarySnapshot, removeOtherSourceFavorite,
   } = useAccount();
-  const { push, setTab: setAppTab } = useNavigationActions();
-  const { lineEpoch, capabilities, accountFeatures, activeSource, sourceStateStatus } = useSourceState();
+  const { push, setTab: setAppTab, activateSourceAndPush } = useNavigationActions();
+  const { lineEpoch, capabilities, accountFeatures, activeSource, sourceState, sourceStateStatus } = useSourceState();
+  const sourceOrganization = useSourceOrganization();
   const toast = useToast();
   const history = useHistory(active);
   const snapshotSourceId = activeSource?.id ?? null;
@@ -82,8 +105,19 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   const [tab, setTab] = useState<"fav" | "history">("fav");
   const [scanOpen, setScanOpen] = useState(false);
   const [favKind, setFavKind] = useState<"video" | "post">("video");
+  const [favSourceFilter, setFavSourceFilter] = useState<string>("all");
   const [favFilter, setFavFilter] = useState<FavoriteWatchFilter>("all");
   const [favSeriesFilter, setFavSeriesFilter] = useState<FavoriteSeriesFilter>("all");
+  const [sourceSessions, setSourceSessions] = useState<Record<string, SourceSessionSummary>>({});
+  const [otherVideoCache, setOtherVideoCache] = useState<Record<string, Detail>>({});
+  const [otherPostCache, setOtherPostCache] = useState<Record<string, Post>>({});
+  const otherVideoCacheRef = useRef(otherVideoCache);
+  otherVideoCacheRef.current = otherVideoCache;
+  const otherPostCacheRef = useRef(otherPostCache);
+  otherPostCacheRef.current = otherPostCache;
+  const otherHydrateAttemptedRef = useRef(new Set<string>());
+  const [otherReloadTick, setOtherReloadTick] = useState(0);
+  const switchingFavoriteRef = useRef(false);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [filterMenuPlacement, setFilterMenuPlacement] = useState<FilterMenuPlacement>({
     top: 0,
@@ -93,6 +127,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     ready: false,
   });
   const [scrolled, setScrolled] = useState(false);
+  const scrolledRef = useRef(false);
   const filterWrapRef = useRef<HTMLDivElement>(null);
   const filterMenuRef = useRef<HTMLDivElement>(null);
   const filterButtonRef = useRef<HTMLButtonElement>(null);
@@ -172,7 +207,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     videoIds: [...favsRef.current, ...historyRef.current.map(row => row.id)],
     postIds: postFavsRef.current,
   });
-  const flushCoalescedSnapshot = useCallback((flushDisk = true) => {
+  const flushCoalescedSnapshot = useCallback((flushDisk = true, deferWrite = false) => {
     if (snapshotWriteTimerRef.current !== undefined) {
       window.clearTimeout(snapshotWriteTimerRef.current);
       snapshotWriteTimerRef.current = undefined;
@@ -189,6 +224,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             ...(Object.keys(pending.posts).length > 0 ? { posts: pending.posts } : {}),
           },
           keepSnapshot(),
+          deferWrite ? { defer: true } : undefined,
         );
       }
     }
@@ -197,7 +233,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountGeneration]);
-  const queueSnapshotPatch = useCallback((patch: { videos?: Record<number, Detail>; posts?: Record<number, Post> }) => {
+  const queueSnapshotPatch = useCallback((patch: { videos?: Record<number, Detail>; posts?: Record<number, Post> }, deferWrite = false) => {
     if (!sourceReadyRef.current || !snapshotScopeRef.current.sourceId) return;
     if (accountGeneration() !== mountGenerationRef.current) return;
     const pending = pendingSnapshotRef.current;
@@ -219,8 +255,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     if (snapshotWriteTimerRef.current === undefined) {
       snapshotWriteTimerRef.current = window.setTimeout(() => {
         snapshotWriteTimerRef.current = undefined;
-        flushCoalescedSnapshot(false);
-      }, SNAPSHOT_COALESCE_MS);
+        flushCoalescedSnapshot(false, deferWrite);
+      }, deferWrite ? SNAPSHOT_COALESCE_MS * 2 : SNAPSHOT_COALESCE_MS);
     }
   }, [accountGeneration, flushCoalescedSnapshot]);
   useEffect(() => {
@@ -277,6 +313,9 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   const [failedIds, setFailedIds] = useState<number[]>([]);
   const [reload, setReload] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [tailHydrating, setTailHydrating] = useState(false);
+  const urgentHydrateRef = useRef(false);
+  const wakeTailRef = useRef<(() => void) | null>(null);
   const [pullStage, setPullStage] = useState<"idle" | "pulling" | "ready">("idle");
   const pullDistanceRef = useRef(0);
   const [pullRefreshing, setPullRefreshing] = useState(false);
@@ -286,6 +325,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   const [logoutError, setLogoutError] = useState("");
   const logoutPending = useRef(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [selectedFavKeys, setSelectedFavKeys] = useState<string[]>([]);
   const [managing, setManaging] = useState(false);
   const [localQuery, setLocalQuery] = useState("");
   const localSearchRef = useRef<HTMLInputElement>(null);
@@ -308,11 +348,13 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       setTab(next);
       setManaging(false);
       setSelectedIds([]);
+      setSelectedFavKeys([]);
       setLocalQuery("");
     },
   });
   const [blockedPrompt, setBlockedPrompt] = useState<{
     id: number; kind: "video" | "post"; reason: string; removableFav: boolean;
+    sourceId?: string; sourceName?: string; switchableCloud?: boolean;
   } | null>(null);
   const [removingBlocked, setRemovingBlocked] = useState(false);
   const mounted = useRef(true);
@@ -338,6 +380,35 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     };
   }, []);
 
+  const installedSources = useMemo(() => {
+    if (!sourceState || sourceState === "unsupported") return [];
+    const activeItem = activeSource
+      ? sourceState.sources.find((s) => s.id === activeSource.id) ?? activeSource
+      : sourceState.sources.find((s) => s.active) ?? null;
+    const inactive = sortSourcesWithPinned(
+      sourceState.sources.filter((s) => s.id !== activeItem?.id),
+      sourceOrganization,
+    );
+    return activeItem ? [activeItem, ...inactive] : inactive;
+  }, [sourceState, activeSource, sourceOrganization]);
+  const isMultiSource = installedSources.length > 1;
+  const sourceListSig = useMemo(() => installedSources.map((s) => s.id).join("\n"), [installedSources]);
+  useEffect(() => {
+    if (!sourceReady || !isMultiSource) return;
+    let alive = true;
+    void api.sourceSessions().then((map) => {
+      if (alive && map && typeof map === "object") setSourceSessions(map);
+    });
+    return () => { alive = false; };
+  }, [sourceReady, isMultiSource, sourceListSig, user?.id]);
+  useEffect(() => {
+    if (favSourceFilter === "all") return;
+    if (!installedSources.some((s) => s.id === favSourceFilter)) {
+      setFavSourceFilter("all");
+      setSelectedFavKeys([]);
+    }
+  }, [favSourceFilter, installedSources]);
+
   const favsRef = useRef(favs);
   favsRef.current = favs;
   const favSetRef = useRef(favSet);
@@ -347,7 +418,6 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   const userRef = useRef(user);
   userRef.current = user;
   const showingPostsRef = useRef(false);
-  showingPostsRef.current = capabilities.posts && tab === "fav" && favKind === "post";
   const continueWatchingIdRef = useRef<number | null>(null);
 
   const refreshFavoritesForUpdates = async () => {
@@ -358,6 +428,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     pullRefreshingRef.current = true;
     setPullRefreshing(true);
     setFailedIds([]);
+    otherHydrateAttemptedRef.current.clear();
+    setOtherReloadTick((n) => n + 1);
     continueHydrateFailedRef.current.clear();
     continueCoverRefreshTriedRef.current.clear();
     setContinueCoverFailedKey("");
@@ -629,13 +701,147 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     setFilterMenuOpen(false);
   }, [tab, favKind, active]);
 
-  useEffect(() => {
-    if (!capabilities.posts && favKind === "post") setFavKind("video");
-  }, [capabilities.posts, favKind]);
+  const historyById = useMemo(() => {
+    const map = new Map<number, WatchProgress>();
+    for (const row of history) {
+      if (!map.has(row.id)) map.set(row.id, row);
+    }
+    return map;
+  }, [history]);
 
-  const showingPosts = capabilities.posts && tab === "fav" && favKind === "post";
+  const mergedSourceBuckets = useMemo<MergedSourceBucket[]>(() => {
+    if (!sourceReady || !installedSources.length) return [];
+    const out: MergedSourceBucket[] = [];
+    for (const src of installedSources) {
+      const isCurrent = src.id === activeSource?.id;
+      const displayName = sourceDisplayName(src, sourceOrganization);
+      if (isCurrent) {
+        out.push({
+          sourceId: src.id,
+          sourceName: src.name,
+          displayName,
+          active: true,
+          isAccountBucket: Boolean(user),
+          isCloudAccount: Boolean(user && accountFeatures.favorites),
+          favoritesSupported: accountFeatures.favorites,
+          postsSupported: capabilities.posts,
+          userId: user?.id ?? null,
+          favs,
+          postFavs,
+          historyById,
+          favEpCounts,
+          videoCache: viewVideoCache,
+          postCache: viewPostCache,
+        });
+      } else {
+        const session = sourceSessions[src.id] ?? null;
+        const snap = readSourceLibrarySnapshot(src.id, session, src.origins);
+        const favSnap = readFavoriteSnapshot({ sourceId: src.id, userId: snap.userId });
+        const otherHistoryById = new Map<number, WatchProgress>();
+        for (const row of snap.history) {
+          if (!otherHistoryById.has(row.id)) otherHistoryById.set(row.id, row);
+        }
+        const videoMap: Record<number, Detail> = { ...favSnap.videos };
+        for (const id of snap.favs) {
+          const cached = otherVideoCache[makeFavoriteKey(src.id, id)];
+          if (cached) videoMap[id] = cached;
+        }
+        const postMap: Record<number, Post> = { ...favSnap.posts };
+        for (const id of snap.postFavs) {
+          const cached = otherPostCache[makeFavoriteKey(src.id, id)];
+          if (cached) postMap[id] = cached;
+        }
+        const srcFavFeature = src.account?.features?.favorites !== false;
+        out.push({
+          sourceId: src.id,
+          sourceName: src.name,
+          displayName,
+          active: false,
+          isAccountBucket: snap.isAccountBucket,
+          isCloudAccount: Boolean(snap.isAccountBucket && src.capabilities.account && srcFavFeature),
+          favoritesSupported: srcFavFeature,
+          postsSupported: Boolean(src.capabilities.posts),
+          userId: snap.userId,
+          favs: snap.favs,
+          postFavs: snap.postFavs,
+          historyById: otherHistoryById,
+          favEpCounts: snap.favEpCounts,
+          videoCache: videoMap,
+          postCache: postMap,
+        });
+      }
+    }
+    return out;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    sourceReady, installedSources, activeSource?.id, sourceOrganization, user, accountFeatures.favorites,
+    capabilities.posts, favs, postFavs, historyById, favEpCounts, viewVideoCache, viewPostCache,
+    sourceSessions, readSourceLibrarySnapshot, sourceLibraryRevision, snapshotClearTick, otherVideoCache, otherPostCache,
+  ]);
+  const mergedBucketsById = useMemo(
+    () => new Map(mergedSourceBuckets.map((bucket) => [bucket.sourceId, bucket])),
+    [mergedSourceBuckets],
+  );
+  const anyPostsSupported = useMemo(
+    () => capabilities.posts || (isMultiSource && mergedSourceBuckets.some((b) => b.postFavs.length > 0)),
+    [capabilities.posts, isMultiSource, mergedSourceBuckets],
+  );
+
+  useEffect(() => {
+    if (!anyPostsSupported && favKind === "post") setFavKind("video");
+  }, [anyPostsSupported, favKind]);
+
+  const showingPosts = anyPostsSupported && tab === "fav" && favKind === "post";
+  showingPostsRef.current = showingPosts;
   const refreshFavorites = tab === "fav" && !showingPosts;
-  const selectionMode = managing || selectedIds.length > 0;
+  const selectionMode = managing || (tab === "fav" ? selectedFavKeys.length > 0 : selectedIds.length > 0);
+  const effectiveSourceFilter = isMultiSource ? favSourceFilter : (activeSource?.id ?? "all");
+  const favoriteOrderMap = useMemo(
+    () => readFavoriteOrderMap(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [favs, postFavs, sourceLibraryRevision, otherReloadTick, activeSource?.id],
+  );
+  const scopedVideoEntries = useMemo(
+    () => (isMultiSource ? buildMergedFavoriteEntries(mergedSourceBuckets, "video", effectiveSourceFilter, favoriteOrderMap) : []),
+    [isMultiSource, mergedSourceBuckets, effectiveSourceFilter, favoriteOrderMap],
+  );
+  const scopedPostEntries = useMemo(
+    () => (isMultiSource ? buildMergedFavoriteEntries(mergedSourceBuckets, "post", effectiveSourceFilter, favoriteOrderMap) : []),
+    [isMultiSource, mergedSourceBuckets, effectiveSourceFilter, favoriteOrderMap],
+  );
+  const allOtherVideoCount = useMemo(
+    () => mergedSourceBuckets.reduce((sum, b) => sum + (b.active ? 0 : b.favs.length), 0),
+    [mergedSourceBuckets],
+  );
+  const allOtherPostCount = useMemo(
+    () => mergedSourceBuckets.reduce((sum, b) => sum + (b.active ? 0 : b.postFavs.length), 0),
+    [mergedSourceBuckets],
+  );
+  const allVideoFavoritesTotal = useMemo(
+    () => (isMultiSource ? mergedSourceBuckets.reduce((sum, b) => sum + b.favs.length, 0) : favs.length),
+    [isMultiSource, mergedSourceBuckets, favs.length],
+  );
+  const allPostFavoritesTotal = useMemo(
+    () => (isMultiSource ? mergedSourceBuckets.reduce((sum, b) => sum + b.postFavs.length, 0) : postFavs.length),
+    [isMultiSource, mergedSourceBuckets, postFavs.length],
+  );
+  const favSourceOptions = useMemo(() => {
+    if (!isMultiSource) return [];
+    const options = [{
+      value: "all",
+      label: tr("account.allSourcesWithCount", showingPosts ? allPostFavoritesTotal : allVideoFavoritesTotal),
+    }];
+    for (const bucket of mergedSourceBuckets) {
+      const count = showingPosts ? bucket.postFavs.length : bucket.favs.length;
+      if (bucket.active || count > 0 || bucket.sourceId === favSourceFilter) {
+        options.push({
+          value: bucket.sourceId,
+          label: `${bucket.displayName} (${count})`,
+        });
+      }
+    }
+    return options;
+  }, [isMultiSource, mergedSourceBuckets, showingPosts, allPostFavoritesTotal, allVideoFavoritesTotal, favSourceFilter]);
 
   const applyPullVisual = useCallback((height: number, animate: boolean) => {
     window.clearTimeout(pullSettleTimerRef.current);
@@ -960,26 +1166,55 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     };
   }, [active, selectionMode, applyPullVisual]);
   const limitKey = tab === "history" ? "history" : showingPosts ? "favPost" : "favVideo";
-  const historyById = useMemo(() => {
-    const map = new Map<number, WatchProgress>();
-    for (const row of history) {
-      if (!map.has(row.id)) map.set(row.id, row);
-    }
-    return map;
-  }, [history]);
-  const favoriteUnwatchedCount = (id: number, detail: Detail) =>
-    unwatchedEpisodeCount(detail, historyById.get(id));
   const favoriteWatchStateOf = (id: number, detail: Detail) =>
     favoriteWatchState(detail, historyById.get(id));
+  const detailOfEntry = useCallback((entry: BoundFavoriteEntry): Detail | undefined => {
+    return entry.active ? viewVideoCache[entry.id] : mergedBucketsById.get(entry.sourceId)?.videoCache[entry.id];
+  }, [mergedBucketsById, viewVideoCache]);
+  const postOfEntry = useCallback((entry: BoundFavoriteEntry): Post | undefined => {
+    return entry.active ? viewPostCache[entry.id] : mergedBucketsById.get(entry.sourceId)?.postCache[entry.id];
+  }, [mergedBucketsById, viewPostCache]);
+  const watchStateOfEntry = useCallback((entry: BoundFavoriteEntry, detail: Detail) => {
+    const bucket = mergedBucketsById.get(entry.sourceId);
+    return favoriteWatchState(detail, bucket?.historyById.get(entry.id));
+  }, [mergedBucketsById]);
   const filteredFavIds = useMemo(
-    () => (refreshFavorites
+    () => (refreshFavorites && !isMultiSource
       ? filterFavoriteVideoIds(favs, viewVideoCache, favFilter, favSeriesFilter, favoriteWatchStateOf)
       : favs),
-    [refreshFavorites, favs, viewVideoCache, favFilter, favSeriesFilter, historyById, favEpCounts],
+    [refreshFavorites, isMultiSource, favs, viewVideoCache, favFilter, favSeriesFilter, historyById, favEpCounts],
   );
+  const filteredFavVideoEntries = useMemo(() => {
+    if (!isMultiSource) return [];
+    if (favFilter === "all" && favSeriesFilter === "all") return scopedVideoEntries;
+    return scopedVideoEntries.filter((entry) => {
+      const detail = detailOfEntry(entry);
+      if (!detail) return false;
+      const watch = watchStateOfEntry(entry, detail);
+      const series: "ongoing" | "finished" = detail.is_finished ? "finished" : "ongoing";
+      return (favFilter === "all" || watch === favFilter) && (favSeriesFilter === "all" || series === favSeriesFilter);
+    });
+  }, [isMultiSource, scopedVideoEntries, favFilter, favSeriesFilter, detailOfEntry, watchStateOfEntry]);
   const favoriteFilterData = useMemo(() => {
     const watchCounts = { all: 0, watching: 0, watched: 0 };
     const seriesCounts = { all: 0, ongoing: 0, finished: 0 };
+    if (isMultiSource) {
+      for (const entry of scopedVideoEntries) {
+        const detail = detailOfEntry(entry);
+        if (!detail) continue;
+        const watch = watchStateOfEntry(entry, detail);
+        const series: "ongoing" | "finished" = detail.is_finished ? "finished" : "ongoing";
+        if (favSeriesFilter === "all" || series === favSeriesFilter) {
+          watchCounts.all++;
+          if (watch) watchCounts[watch]++;
+        }
+        if (favFilter === "all" || watch === favFilter) {
+          seriesCounts.all++;
+          seriesCounts[series]++;
+        }
+      }
+      return { watchCounts, seriesCounts };
+    }
     for (const id of favs) {
       const detail = viewVideoCache[id];
       if (!detail) continue;
@@ -995,7 +1230,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       }
     }
     return { watchCounts, seriesCounts };
-  }, [favs, viewVideoCache, historyById, favEpCounts, favFilter, favSeriesFilter]);
+  }, [isMultiSource, scopedVideoEntries, detailOfEntry, watchStateOfEntry, favs, viewVideoCache, historyById, favEpCounts, favFilter, favSeriesFilter]);
   const activeFavoriteFilterLabel = favFilter === "watching" ? tr("account.unwatched")
     : favFilter === "watched" ? tr("account.caughtUp") : "";
   const activeFavoriteFilterCount = favFilter === "watching" ? favoriteFilterData.watchCounts.watching
@@ -1013,7 +1248,25 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     () => (tab === "history" ? history.map((h) => h.id) : showingPosts ? postFavs : filteredFavIds),
     [tab, history, showingPosts, postFavs, filteredFavIds],
   );
-  const baseVisibleIds = baseIds.slice(0, limits[limitKey]);
+  const baseFavEntries = useMemo<BoundFavoriteEntry[]>(() => {
+    if (tab !== "fav") return [];
+    if (isMultiSource) return showingPosts ? scopedPostEntries : filteredFavVideoEntries;
+    const sid = activeSource?.id || "__active__";
+    const displayName = activeSource ? sourceDisplayName(activeSource, sourceOrganization) : "";
+    const list = showingPosts ? postFavs : filteredFavIds;
+    return list.map((id, sourceRank) => ({
+      key: makeFavoriteKey(sid, id),
+      sourceId: sid,
+      sourceName: displayName,
+      active: true,
+      kind: showingPosts ? "post" : "video",
+      id,
+      addedAt: 0,
+      bucketOrder: 0,
+      sourceRank,
+    }));
+  }, [tab, isMultiSource, showingPosts, scopedPostEntries, filteredFavVideoEntries, activeSource, sourceOrganization, postFavs, filteredFavIds]);
+  const baseVisibleIds = useMemo(() => baseIds.slice(0, limits[limitKey]), [baseIds, limits, limitKey]);
   const deferredLocalQuery = useDeferredValue(localQuery);
   const normalizedLocalQuery = deferredLocalQuery.trim().toLowerCase();
   const localQueryTokens = useMemo(
@@ -1036,41 +1289,85 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       return localQueryTokens.every((token) => haystack.includes(token));
     });
   }, [hasLocalQuery, baseIds, showingPosts, viewPostCache, viewVideoCache, localQueryTokens]);
+  const favEntries = useMemo(() => {
+    if (tab !== "fav" || !hasLocalQuery) return baseFavEntries;
+    return baseFavEntries.filter((entry) => {
+      if (entry.kind === "post") {
+        const post = postOfEntry(entry);
+        const haystack = [post?.title, post?.author?.name, entry.sourceName, ...(post?.tags ?? [])].filter(Boolean).join("\n").toLowerCase();
+        return localQueryTokens.every((token) => haystack.includes(token));
+      }
+      const detail = detailOfEntry(entry);
+      const haystack = [detail?.title, detail?.author?.name, entry.sourceName, ...(detail?.tags ?? [])].filter(Boolean).join("\n").toLowerCase();
+      return localQueryTokens.every((token) => haystack.includes(token));
+    });
+  }, [tab, hasLocalQuery, baseFavEntries, postOfEntry, detailOfEntry, localQueryTokens]);
   const unhydratedCount = useMemo(
-    () => baseIds.reduce((count, id) => count + ((showingPosts ? viewPostCache[id] : viewVideoCache[id]) ? 0 : 1), 0),
-    [baseIds, showingPosts, viewPostCache, viewVideoCache],
+    () => (tab === "fav"
+      ? baseFavEntries.reduce((count, entry) => count + ((entry.kind === "post" ? postOfEntry(entry) : detailOfEntry(entry)) ? 0 : 1), 0)
+      : baseIds.reduce((count, id) => count + (viewVideoCache[id] ? 0 : 1), 0)),
+    [tab, baseFavEntries, postOfEntry, detailOfEntry, baseIds, viewVideoCache],
   );
   const visibleIds = useMemo(() => (hasLocalQuery ? ids : ids.slice(0, limits[limitKey])), [hasLocalQuery, ids, limits, limitKey]);
+  const visibleFavEntries = useMemo(
+    () => (hasLocalQuery ? favEntries : favEntries.slice(0, limits[limitKey])),
+    [hasLocalQuery, favEntries, limits, limitKey],
+  );
   const visibleSet = useMemo(() => new Set(visibleIds), [visibleIds]);
   const failedSet = useMemo(() => new Set(failedIds), [failedIds]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const hasMore = !hasLocalQuery && visibleIds.length < ids.length;
-  const videoCards = !showingPosts ? visibleIds.map(id => viewVideoCache[id]).filter((card): card is Detail => !!card) : [];
-  const postCards = showingPosts ? visibleIds.map(id => viewPostCache[id]).filter((card): card is Post => !!card) : [];
-  const cardsCount = showingPosts ? postCards.length : videoCards.length;
-  const failed = useMemo(() => failedIds.filter(id => visibleSet.has(id)), [failedIds, visibleSet]);
-  // Filter pills show live category counts, so every favorite detail is needed
-  // even before the user selects a filter. Local text filtering never triggers
-  // additional network hydration beyond baseVisibleIds/favs.
-  const filterNeedsAllDetails = refreshFavorites;
+  const selectedFavKeySet = useMemo(() => new Set(selectedFavKeys), [selectedFavKeys]);
+  const hasMore = !hasLocalQuery && (tab === "fav" ? visibleFavEntries.length < favEntries.length : visibleIds.length < ids.length);
+  const videoCards = useMemo(
+    () => (tab === "history" ? visibleIds.map(id => viewVideoCache[id]).filter((card): card is Detail => !!card) : []),
+    [tab, visibleIds, viewVideoCache],
+  );
+  const displayFavEntries = useMemo(() => {
+    if (tab !== "fav") return [];
+    if (isMultiSource) return visibleFavEntries;
+    // Keep single-source rendering identical: only show hydrated cards while initial load settles.
+    return visibleFavEntries.filter((entry) => (entry.kind === "post" ? Boolean(postOfEntry(entry)) : Boolean(detailOfEntry(entry))));
+  }, [tab, isMultiSource, visibleFavEntries, postOfEntry, detailOfEntry]);
+  const cardsCount = tab === "fav" ? displayFavEntries.length : videoCards.length;
+  const failed = useMemo(
+    () => (tab === "fav" && isMultiSource && favSourceFilter === "all" && allOtherVideoCount + allOtherPostCount > 0
+      ? []
+      : failedIds.filter(id => visibleSet.has(id))),
+    [tab, isMultiSource, favSourceFilter, allOtherVideoCount, allOtherPostCount, failedIds, visibleSet],
+  );
+  // Hydrate visible cards + continueWatching first; pace remaining full-library
+  // favorites in background batches unless a filter/menu requires immediate counts.
+  const filterNeedsAllDetails = refreshFavorites && (!isMultiSource || favSourceFilter === "all" || favSourceFilter === activeSource?.id);
+  const filterUrgent = favFilter !== "all" || favSeriesFilter !== "all" || filterMenuOpen;
+  urgentHydrateRef.current = filterUrgent;
   const hydrateIds = filterNeedsAllDetails ? favs : baseVisibleIds;
   const hydrateKey = hydrateIds.join(",");
-  const filteringHydrating = filterNeedsAllDetails && loading
+  const filteringHydrating = filterNeedsAllDetails
+    && (loading || (tailHydrating && filterUrgent))
     && favs.some(id => !viewVideoCache[id] && !failedSet.has(id));
   const filterFailedIds = useMemo(
     () => (filterNeedsAllDetails ? failedIds.filter(id => favSet.has(id)) : []),
     [filterNeedsAllDetails, failedIds, favSet],
   );
-  const filterEmpty = filterNeedsAllDetails && (favFilter !== "all" || favSeriesFilter !== "all")
-    && favs.length > 0 && !loading && !filterFailedIds.length && filteredFavIds.length === 0;
-  const favoriteStateUnknown = tab === "fav" && !!user && accountFeatures.favorites && !accountSync.favoritesKnown && favs.length === 0 && postFavs.length === 0;
-  const favoritesStillUnknown = tab === "fav" && !!user && accountFeatures.favorites && !accountSync.favoritesKnown;
+  const activeFavTotalInScope = isMultiSource ? (showingPosts ? scopedPostEntries.length : scopedVideoEntries.length) : favs.length;
+  const filterEmpty = tab === "fav" && !showingPosts && (favFilter !== "all" || favSeriesFilter !== "all")
+    && activeFavTotalInScope > 0 && !loading && !tailHydrating && !filterFailedIds.length
+    && (isMultiSource ? filteredFavVideoEntries.length === 0 : filteredFavIds.length === 0);
+  const otherFavoritesPresentForCurrentView = isMultiSource && favSourceFilter === "all"
+    && (showingPosts ? allOtherPostCount > 0 : allOtherVideoCount > 0);
+  const activeSourceUnknownRaw = tab === "fav" && !!user && accountFeatures.favorites && !accountSync.favoritesKnown;
+  const activeSourceFocused = !isMultiSource || favSourceFilter === "all" || favSourceFilter === activeSource?.id;
+  const favoriteStateUnknown = activeSourceUnknownRaw && activeSourceFocused
+    && favs.length === 0 && postFavs.length === 0
+    && (favSourceFilter === activeSource?.id || !otherFavoritesPresentForCurrentView);
+  const favoritesUnknownBanner = activeSourceUnknownRaw && activeSourceFocused && !favoriteStateUnknown && otherFavoritesPresentForCurrentView;
+  const favoritesStillUnknown = activeSourceUnknownRaw && activeSourceFocused;
   const favoriteSyncFailed = favoriteStateUnknown && !accountSync.busy;
   const syncingFavorites = favoriteStateUnknown && !favoriteSyncFailed;
-  const localFilterEmpty = hasLocalQuery && baseIds.length > 0 && ids.length === 0;
-  const hasActiveFavItems = showingPosts ? postFavs.length > 0 : favs.length > 0;
-  /** 观看记录里这条的进度（我的收藏与观看历史共享） */
-  const progressOf = (id: number) => historyById.get(id);
+  const localFilterEmpty = hasLocalQuery && (tab === "fav" ? baseFavEntries.length > 0 && favEntries.length === 0 : baseIds.length > 0 && ids.length === 0);
+  const hasActiveFavItems = isMultiSource
+    ? (showingPosts ? allPostFavoritesTotal > 0 : allVideoFavoritesTotal > 0)
+    : (showingPosts ? postFavs.length > 0 : favs.length > 0);
   /* 最近一条未看完的观看记录：先读本地快照/内存缓存秒显，再对未覆盖在当前列表里的单条记录后台重验封面与标题。 */
   const continueWatching = useMemo(() => {
     if (!history.length) return null;
@@ -1151,8 +1448,13 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   }, [active, sourceReady, continueWatchingId, showingPosts, hydrateKey, reload]);
 
   useEffect(() => {
-    if (!favs.length || loading || pullRefreshing) return;
+    wakeTailRef.current?.();
+  }, [limits, limitKey, filterUrgent]);
+
+  useEffect(() => {
+    if (!favs.length || loading || tailHydrating || pullRefreshing) return;
     const toSeed: Record<number, number> = {};
+    let seedCount = 0;
     for (const id of favs) {
       if (favEpCounts[id] !== undefined) continue;
       const detail = videoCache[id];
@@ -1161,15 +1463,41 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       if (latest <= 0) continue;
       const unwatched = unwatchedNewEpisodes(detail, historyById.get(id), undefined);
       toSeed[id] = Math.max(1, latest - unwatched);
+      seedCount += 1;
     }
-    if (Object.keys(toSeed).length > 0) seedFavoriteEpisodes(toSeed);
-  }, [favs, videoCache, historyById, favEpCounts, seedFavoriteEpisodes, loading, pullRefreshing]);
+    if (seedCount > 0) seedFavoriteEpisodes(toSeed);
+  }, [favs, videoCache, historyById, favEpCounts, seedFavoriteEpisodes, loading, tailHydrating, pullRefreshing]);
 
   useEffect(() => {
     // Keep validated favorite ids across tab switches; returning to Profile must
     // not revalidate every favorite. Pull-to-refresh clears this set explicitly.
     if (!active || !sourceReady) return;
     let alive = true;
+    let cancelIdleWait: (() => void) | null = null;
+    const waitIdleStep = () => new Promise<void>((resolve) => {
+      if (!alive) { resolve(); return; }
+      let done = false;
+      let timerId: number | undefined;
+      let idleId: number | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timerId !== undefined) window.clearTimeout(timerId);
+        if (idleId !== undefined && typeof window.cancelIdleCallback === "function") {
+          window.cancelIdleCallback(idleId);
+        }
+        if (wakeTailRef.current === finish) wakeTailRef.current = null;
+        if (cancelIdleWait === finish) cancelIdleWait = null;
+        resolve();
+      };
+      wakeTailRef.current = finish;
+      cancelIdleWait = finish;
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(finish, { timeout: TAIL_HYDRATE_IDLE_DELAY_MS });
+      } else {
+        timerId = window.setTimeout(finish, TAIL_HYDRATE_IDLE_DELAY_MS);
+      }
+    });
     const targetIds = filterNeedsAllDetails ? favs : baseVisibleIds;
     const missing = showingPosts
       ? targetIds.filter(id => !postCacheRef.current[id])
@@ -1177,10 +1505,17 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     const generation = accountGeneration();
     const netRev = networkRevision.current;
     const canCommit = () => mounted.current && accountGeneration() === generation && networkRevision.current === netRev;
-    const visibleSlice = new Set(targetIds.slice(0, limitsRef.current[limitKey]));
+    const initialLimit = limitsRef.current[limitKey];
+    const visibleSlice = new Set(targetIds.slice(0, initialLimit));
+    const continueId = continueWatchingIdRef.current;
     setFailedIds([]);
-    if (!missing.length) { setLoading(false); return; }
+    if (!missing.length) {
+      setLoading(false);
+      setTailHydrating(false);
+      return;
+    }
     setLoading(true);
+    setTailHydrating(false);
     if (showingPosts) {
       void (async () => {
         const failedList: number[] = [];
@@ -1243,21 +1578,38 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           if (urgent) apply();
           else startTransition(apply);
         };
-        // Keep existing cards visible while revalidating. Coalesce offscreen/revalidation
-        // batches into low-priority transitions and debounced snapshot writes to avoid stutter.
-        for (let offset = 0; offset < missing.length; offset += 6) {
-          const batch = missing.slice(offset, offset + 6);
+        // Prioritize currently visible cards (+ continueWatching) immediately; pace any offscreen
+        // full-library tail gently when no filter is active to avoid main-thread storms.
+        const priorityMissing: number[] = [];
+        const tailMissing: number[] = [];
+        const targetIndexById = new Map<number, number>();
+        for (let i = 0; i < targetIds.length; i += 1) {
+          targetIndexById.set(targetIds[i], i);
+        }
+        for (const id of missing) {
+          if (visibleSlice.has(id) || (continueId !== null && id === continueId)) {
+            priorityMissing.push(id);
+          } else {
+            tailMissing.push(id);
+          }
+        }
+        const runVideoBatch = async (batch: number[], isBackgroundTail: boolean) => {
           const results = await Promise.allSettled(batch.map(id => fetchVideoDetail(id)));
           if (!alive) {
             if (canCommit()) flushUiVideos(false);
-            return;
+            return false;
           }
           const loaded: Record<number, Detail> = {};
           let hasUncachedVisible = false;
+          const currentLimit = limitsRef.current[limitKey];
           results.forEach((result, index) => {
             const id = batch[index];
             if (result.status === "fulfilled" && result.value) {
-              if (!viewVideoCacheRef.current[id] && visibleSlice.has(id)) hasUncachedVisible = true;
+              const idx = targetIndexById.get(id);
+              const inCurrentWindow = idx !== undefined && idx < currentLimit;
+              if (!viewVideoCacheRef.current[id] && (visibleSlice.has(id) || inCurrentWindow)) {
+                hasUncachedVisible = true;
+              }
               loaded[id] = result.value;
               bufferedVideos[id] = result.value;
               bufferedCount += 1;
@@ -1266,21 +1618,130 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             } else if (!viewVideoCacheRef.current[id]) failedList.push(id);
           });
           if (Object.keys(loaded).length > 0) {
-            queueSnapshotPatch({ videos: loaded });
+            const urgentNow = !isBackgroundTail || urgentHydrateRef.current;
+            queueSnapshotPatch({ videos: loaded }, !urgentNow);
             const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            const batchCap = urgentNow ? HYDRATE_UI_BATCH_SIZE : TAIL_HYDRATE_UI_BATCH_SIZE;
+            const flushInterval = urgentNow ? HYDRATE_UI_FLUSH_MS : TAIL_HYDRATE_UI_FLUSH_MS;
             if (hasUncachedVisible) flushUiVideos(true);
-            else if (bufferedCount >= HYDRATE_UI_BATCH_SIZE || now - lastUiFlushAt >= HYDRATE_UI_FLUSH_MS) flushUiVideos(false);
+            else if (bufferedCount >= batchCap || now - lastUiFlushAt >= flushInterval) flushUiVideos(false);
           }
+          return true;
+        };
+        for (let offset = 0; offset < priorityMissing.length; offset += 6) {
+          const ok = await runVideoBatch(priorityMissing.slice(offset, offset + 6), false);
+          if (!ok) return;
+        }
+        if (tailMissing.length === 0) {
+          flushUiVideos(true);
+          flushCoalescedSnapshot(true);
+          setFailedIds(failedList);
+          setLoading(false);
+          setTailHydrating(false);
+          return;
+        }
+        flushUiVideos(true);
+        if (!urgentHydrateRef.current) {
+          flushCoalescedSnapshot(false, true);
+          setLoading(false);
+          setTailHydrating(true);
+        }
+        for (let offset = 0; offset < tailMissing.length; offset += 6) {
+          const batch = tailMissing.slice(offset, offset + 6);
+          const currentLimit = limitsRef.current[limitKey];
+          const batchVisibleNow = batch.some(id => {
+            const idx = targetIndexById.get(id);
+            return idx !== undefined && idx < currentLimit;
+          });
+          if (!urgentHydrateRef.current && !batchVisibleNow) {
+            await waitIdleStep();
+            if (!alive) {
+              if (canCommit()) flushUiVideos(false);
+              return;
+            }
+          }
+          const ok = await runVideoBatch(batch, true);
+          if (!ok) return;
         }
         flushUiVideos(true);
         flushCoalescedSnapshot(true);
         setFailedIds(failedList);
         setLoading(false);
+        setTailHydrating(false);
       })();
     }
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      cancelIdleWait?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, sourceReady, hydrateKey, tab, showingPosts, refreshFavorites, filterNeedsAllDetails, reload]);
+
+  // Non-active installed sources: lazily hydrate ONLY visible favorite cards missing from snapshot/memory cache.
+  const otherVisibleMissingKey = useMemo(() => {
+    if (!active || !sourceReady || !isMultiSource || tab !== "fav") return "";
+    return visibleFavEntries
+      .filter((entry) => !entry.active && !(entry.kind === "post" ? postOfEntry(entry) : detailOfEntry(entry)))
+      .map((entry) => `${entry.kind}:${entry.key}`)
+      .join(",");
+  }, [active, sourceReady, isMultiSource, tab, visibleFavEntries, postOfEntry, detailOfEntry]);
+
+  useEffect(() => {
+    if (!active || !sourceReady || !isMultiSource || tab !== "fav" || !otherVisibleMissingKey) return;
+    let alive = true;
+    const targets = visibleFavEntries.filter((entry) => {
+      if (entry.active) return false;
+      const bucket = mergedBucketsById.get(entry.sourceId);
+      if (!bucket) return false;
+      const cached = entry.kind === "post" ? bucket.postCache[entry.id] : bucket.videoCache[entry.id];
+      if (cached) return false;
+      return !otherHydrateAttemptedRef.current.has(`${entry.kind}:${entry.key}`);
+    });
+    if (!targets.length) return;
+    for (const entry of targets) {
+      otherHydrateAttemptedRef.current.add(`${entry.kind}:${entry.key}`);
+    }
+    void (async () => {
+      for (let offset = 0; offset < targets.length; offset += 3) {
+        const batch = targets.slice(offset, offset + 3);
+        const results = await Promise.allSettled(
+          batch.map((entry) => (
+            entry.kind === "post"
+              ? api.sourcePostDetail(entry.sourceId, entry.id)
+              : api.sourceVideoDetail(entry.sourceId, entry.id)
+          )),
+        );
+        if (!alive || !mounted.current) return;
+        const nextVideos: Record<string, Detail> = {};
+        const nextPosts: Record<string, Post> = {};
+        results.forEach((result, index) => {
+          if (result.status !== "fulfilled" || !result.value) return;
+          const entry = batch[index];
+          const bucket = mergedBucketsById.get(entry.sourceId);
+          if (!bucket) return;
+          if (entry.kind === "post") {
+            const post = result.value as Post;
+            if (!post.title?.trim()) return;
+            nextPosts[entry.key] = post;
+            upsertFavoriteSnapshotEntry({ sourceId: entry.sourceId, userId: bucket.userId }, { post });
+          } else {
+            const detail = result.value as Detail;
+            if (!detail.title?.trim()) return;
+            nextVideos[entry.key] = detail;
+            upsertFavoriteSnapshotEntry({ sourceId: entry.sourceId, userId: bucket.userId }, { video: detail });
+          }
+        });
+        if (Object.keys(nextVideos).length > 0) {
+          startTransition(() => setOtherVideoCache((prev) => ({ ...prev, ...nextVideos })));
+        }
+        if (Object.keys(nextPosts).length > 0) {
+          startTransition(() => setOtherPostCache((prev) => ({ ...prev, ...nextPosts })));
+        }
+      }
+    })();
+    return () => { alive = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, sourceReady, isMultiSource, tab, otherVisibleMissingKey, otherReloadTick]);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -1293,7 +1754,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     }, { root: scroller, rootMargin: "300px 0px" });
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [active, cardsCount, hasMore, initialBatch, limitKey, loading, visibleIds.length]);
+  }, [active, cardsCount, hasMore, initialBatch, limitKey, loading, visibleIds.length, visibleFavEntries.length]);
 
   const confirmLogout = async () => {
     if (logoutPending.current) return;
@@ -1317,17 +1778,28 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   const beginSelection = useCallback((id: number) => {
     setSelectedIds(current => current.includes(id) ? current : [...current, id]);
   }, []);
+  const toggleFavSelectionKey = useCallback((key: string) => {
+    setSelectedFavKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
+  }, []);
+  const beginFavSelectionKey = useCallback((key: string) => {
+    setSelectedFavKeys(current => current.includes(key) ? current : [...current, key]);
+  }, []);
   const cardActionsRef = useRef({
     selectionMode,
     blockReason,
     viewPostCache,
     viewVideoCache,
     ids,
+    favEntries,
+    mergedBucketsById,
+    activeSourceId: activeSource?.id,
     tab,
     favEpCounts,
     historyById,
     ackFavoriteEpisodes,
     push,
+    activateSourceAndPush,
+    toast,
   });
   cardActionsRef.current = {
     selectionMode,
@@ -1335,11 +1807,16 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     viewPostCache,
     viewVideoCache,
     ids,
+    favEntries,
+    mergedBucketsById,
+    activeSourceId: activeSource?.id,
     tab,
     favEpCounts,
     historyById,
     ackFavoriteEpisodes,
     push,
+    activateSourceAndPush,
+    toast,
   };
   const handleOpenPostCard = useCallback((id: number) => {
     const state = cardActionsRef.current;
@@ -1380,9 +1857,186 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       startTime: resume.startTime,
     });
   }, [toggleSelection]);
+  const handleOpenFavoriteEntryKey = useCallback((key: string) => {
+    const state = cardActionsRef.current;
+    if (state.selectionMode) { toggleFavSelectionKey(key); return; }
+    const parsed = parseFavoriteKey(key);
+    if (!parsed) return;
+    const bucket = state.mergedBucketsById.get(parsed.sourceId);
+    const activeFallbackId = state.activeSourceId || "__active__";
+    const isActiveBucket = bucket ? bucket.active : parsed.sourceId === activeFallbackId;
+    if (!bucket && !isActiveBucket) return;
+    const id = parsed.id;
+    const isPost = state.tab === "fav" && state.favEntries.some((item) => item.key === key && item.kind === "post");
+    if (isActiveBucket) {
+      const targetSourceId = bucket?.sourceId ?? parsed.sourceId;
+      const targetDisplayName = bucket?.displayName ?? "";
+      const activeVideoCache = bucket?.videoCache ?? state.viewVideoCache;
+      const activePostCache = bucket?.postCache ?? state.viewPostCache;
+      const activeHistoryById = bucket?.historyById ?? state.historyById;
+      const activeFavEpCounts = bucket?.favEpCounts ?? state.favEpCounts;
+      if (isPost) {
+        const post = activePostCache[id];
+        const reason = post ? state.blockReason(post.tags) : null;
+        if (reason) setBlockedPrompt({ id, kind: "post", reason, removableFav: true, sourceId: targetSourceId, sourceName: targetDisplayName });
+        else state.push({ kind: "post", id });
+        return;
+      }
+      const card = activeVideoCache[id];
+      if (card) {
+        const reason = state.blockReason(card.tags);
+        if (reason) {
+          setBlockedPrompt({ id, kind: "video", reason, removableFav: true, sourceId: targetSourceId, sourceName: targetDisplayName });
+          return;
+        }
+      }
+      const progress = activeHistoryById.get(id);
+      if (card) {
+        const latestCount = detailEpisodeCount(card);
+        const unwatchedNew = unwatchedNewEpisodes(card, progress, activeFavEpCounts[id]);
+        if (unwatchedNew > 0 && latestCount > 0 && (progress?.ep ?? 0) < (activeFavEpCounts[id] ?? latestCount)) {
+          state.ackFavoriteEpisodes(id, latestCount);
+        }
+      }
+      const playableIds = state.favEntries
+        .filter((item) => item.kind === "video" && item.sourceId === targetSourceId)
+        .map((item) => item.id)
+        .filter((itemId) => {
+          const cached = activeVideoCache[itemId];
+          return !cached || !state.blockReason(cached.tags);
+        });
+      const list = playableIds.includes(id) ? playableIds : [id, ...playableIds];
+      const resume = card ? resolveResumeTarget(card, progress) : { startEp: progress?.ep, startTime: progress && progress.t > 1 ? progress.t : undefined };
+      state.push({
+        kind: "feed",
+        videoIds: list,
+        index: Math.max(0, list.indexOf(id)),
+        title: tr("account.favorites"),
+        startEp: resume.startEp,
+        startTime: resume.startTime,
+      });
+      return;
+    }
+    if (!bucket) return;
+    if (isPost) {
+      const post = bucket.postCache[id];
+      const reason = post ? state.blockReason(post.tags) : null;
+      if (reason) {
+        setBlockedPrompt({
+          id, kind: "post", reason, removableFav: !bucket.isCloudAccount,
+          sourceId: bucket.sourceId, sourceName: bucket.displayName, switchableCloud: bucket.isCloudAccount,
+        });
+        return;
+      }
+      if (switchingFavoriteRef.current) return;
+      switchingFavoriteRef.current = true;
+      void state.activateSourceAndPush(bucket.sourceId, { kind: "post", id })
+        .then(() => state.toast(tr("account.switchedSourceForPlayback", bucket.displayName), "info"))
+        .catch((error) => state.toast(error instanceof Error ? error.message : tr("account.failedToSwitchSourceForFavorite"), "info"))
+        .finally(() => { switchingFavoriteRef.current = false; });
+      return;
+    }
+    const card = bucket.videoCache[id];
+    if (card) {
+      const reason = state.blockReason(card.tags);
+      if (reason) {
+        setBlockedPrompt({
+          id, kind: "video", reason, removableFav: !bucket.isCloudAccount,
+          sourceId: bucket.sourceId, sourceName: bucket.displayName, switchableCloud: bucket.isCloudAccount,
+        });
+        return;
+      }
+    }
+    if (switchingFavoriteRef.current) return;
+    switchingFavoriteRef.current = true;
+    const sourceFilteredIds = state.favEntries
+      .filter((item) => item.kind === "video" && item.sourceId === bucket.sourceId)
+      .map((item) => item.id)
+      .filter((itemId) => {
+        const cached = bucket.videoCache[itemId];
+        return !cached || !state.blockReason(cached.tags);
+      });
+    const list = sourceFilteredIds.includes(id) ? sourceFilteredIds : [id, ...sourceFilteredIds];
+    const progress = bucket.historyById.get(id);
+    const resume = card ? resolveResumeTarget(card, progress) : { startEp: progress?.ep, startTime: progress && progress.t > 1 ? progress.t : undefined };
+    void state.activateSourceAndPush(bucket.sourceId, {
+      kind: "feed",
+      videoIds: list,
+      index: Math.max(0, list.indexOf(id)),
+      title: bucket.displayName,
+      startEp: resume.startEp,
+      startTime: resume.startTime,
+    })
+      .then(() => state.toast(tr("account.switchedSourceForPlayback", bucket.displayName), "info"))
+      .catch((error) => state.toast(error instanceof Error ? error.message : tr("account.failedToSwitchSourceForFavorite"), "info"))
+      .finally(() => { switchingFavoriteRef.current = false; });
+  }, [toggleFavSelectionKey]);
+
+  const renderFavoriteEntry = useCallback((entry: BoundFavoriteEntry) => {
+    const bucket = mergedBucketsById.get(entry.sourceId);
+    const sourceTag = isMultiSource && favSourceFilter === "all" ? entry.sourceName : undefined;
+    if (entry.kind === "post") {
+      const cachedPost = entry.active ? viewPostCache[entry.id] : bucket?.postCache[entry.id];
+      const p = cachedPost ?? makeFallbackPost(entry);
+      const reason = cachedPost ? blockReason(p.tags) : null;
+      return <MediaCard itemKey={entry.key} coverSourceId={entry.sourceId} sourceTag={sourceTag}
+        blockedReason={reason} title={p.title} cover={p.cover} coverFallbacks={p.cover_fallbacks} coverRole="post"
+        subtitle={p.tags?.slice(0, 2).join(" · ") || (p.hot > 0 ? tr("common.views", fmt(p.hot)) : undefined)}
+        selectionMode={selectionMode} selected={selectedFavKeySet.has(entry.key)}
+        onLongPressKey={beginFavSelectionKey} onOpenKey={handleOpenFavoriteEntryKey} />;
+    }
+    const cached = entry.active ? viewVideoCache[entry.id] : bucket?.videoCache[entry.id];
+    const c = cached ?? makeFallbackVideoDetail(entry);
+    const progress = entry.active ? historyById.get(entry.id) : bucket?.historyById.get(entry.id);
+    const reason = cached ? blockReason(c.tags) : null;
+    const latestCount = detailEpisodeCount(c);
+    const unwatchedLeft = cached ? unwatchedEpisodeCount(c, progress) : 0;
+    const tagLine = cached ? c.tags?.slice(0, 2).join(" · ") : undefined;
+    const episodeTotal = latestCount || c.episode_count;
+    const cardBadge = !cached
+      ? undefined
+      : favFilter === "watching"
+        ? tr("account.unwatchedEps", unwatchedLeft)
+        : c.is_finished ? tr("account.allEps", episodeTotal) : tr("account.updatedToEp", episodeTotal);
+    return <MediaCard itemKey={entry.key} coverSourceId={entry.sourceId} sourceTag={sourceTag}
+      blockedReason={reason} title={c.title} cover={c.cover} coverFallbacks={c.cover_fallbacks} score={c.score}
+      badge={cardBadge} badgeTone={favFilter === "watching" ? "update" : "default"}
+      subtitle={tagLine}
+      progress={formatWatchProgress(progress, latestCount, c.is_finished)}
+      selectionMode={selectionMode} selected={selectedFavKeySet.has(entry.key)}
+      onLongPressKey={beginFavSelectionKey} onOpenKey={handleOpenFavoriteEntryKey} />;
+  }, [mergedBucketsById, viewPostCache, viewVideoCache, historyById, isMultiSource, favSourceFilter, blockReason, favFilter, selectionMode, selectedFavKeySet, beginFavSelectionKey, handleOpenFavoriteEntryKey]);
+
+  const renderVideoCard = useCallback((c: Detail) => {
+    const progress = historyById.get(c.id);
+    const reason = blockReason(c.tags);
+    const latestCount = detailEpisodeCount(c);
+    const unwatchedLeft = tab === "fav" ? unwatchedEpisodeCount(c, progress) : 0;
+    const tagLine = c.tags?.slice(0, 2).join(" · ");
+    const episodeTotal = latestCount || c.episode_count;
+    const cardBadge = tab === "fav" && favFilter === "watching"
+      ? tr("account.unwatchedEps", unwatchedLeft)
+      : c.is_finished ? tr("account.allEps", episodeTotal) : tr("account.updatedToEp", episodeTotal);
+    return <MediaCard itemId={c.id} blockedReason={reason} title={c.title} cover={c.cover} coverFallbacks={c.cover_fallbacks} score={c.score}
+      badge={cardBadge} badgeTone={tab === "fav" && favFilter === "watching" ? "update" : "default"}
+      subtitle={tagLine}
+      progress={formatWatchProgress(progress, latestCount, c.is_finished)}
+      selectionMode={selectionMode} selected={selectedSet.has(c.id)} onLongPressId={beginSelection}
+      onOpenId={handleOpenVideoCard} />;
+  }, [historyById, blockReason, tab, favFilter, selectionMode, selectedSet, beginSelection, handleOpenVideoCard]);
+
+  const handleProfileScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
+    const next = e.currentTarget.scrollTop > 4;
+    if (scrolledRef.current !== next) {
+      scrolledRef.current = next;
+      setScrolled(next);
+    }
+  }, []);
+
   const exitSelectionMode = () => {
     setManaging(false);
     setSelectedIds([]);
+    setSelectedFavKeys([]);
     setRemoveError("");
   };
   const toggleManaging = () => {
@@ -1398,11 +2052,13 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     const reset = () => {
       setTab("fav");
       setFavKind("video");
+      setFavSourceFilter("all");
       setFavFilter("all");
       setFavSeriesFilter("all");
       setFilterMenuOpen(false);
       setManaging(false);
       setSelectedIds([]);
+      setSelectedFavKeys([]);
       setLocalQuery("");
       setRemoveOpen(false);
       setRemoveError("");
@@ -1414,46 +2070,81 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     window.addEventListener("hg:profile-reset", reset);
     return () => window.removeEventListener("hg:profile-reset", reset);
   }, []);
-  const allSelected = ids.length > 0 && ids.every((id) => selectedSet.has(id));
-  const selectAll = () => setSelectedIds([...ids]);
+  const selectedCount = tab === "fav" ? selectedFavKeys.length : selectedIds.length;
+  const allSelected = tab === "fav"
+    ? (favEntries.length > 0 && favEntries.every((entry) => selectedFavKeySet.has(entry.key)))
+    : (ids.length > 0 && ids.every((id) => selectedSet.has(id)));
+  const selectAll = () => {
+    if (tab === "fav") setSelectedFavKeys(favEntries.map((entry) => entry.key));
+    else setSelectedIds([...ids]);
+  };
   const confirmRemoveSelected = async () => {
-    if (removalPending.current || !selectedIds.length) return;
+    if (removalPending.current || !selectedCount) return;
     const generation = accountGeneration();
     const revision = actionRevision.current;
     const current = () => mounted.current && accountGeneration() === generation && actionRevision.current === revision;
     removalPending.current = true;
     setRemoving(true); setRemoveError("");
-    const targets = [...selectedIds];
-    const targetSet = new Set(targets);
     try {
       if (!current()) return;
       if (tab === "history") {
+        const targets = [...selectedIds];
+        const targetSet = new Set(targets);
         if (history.length > 0 && history.every((h) => targetSet.has(h.id))) await clearHistory();
         else await removeHistory(targets);
         if (!current()) return;
-      } else {
-        const failed: number[] = [];
-        for (const id of targets) {
-          if (!current()) return;
-          try {
-            await setCollected(showingPosts ? "post" : "video", id, false);
-            if (!current()) return;
-          } catch {
-            if (!current()) return;
-            failed.push(id);
-          }
-        }
-        if (failed.length) {
-          if (!current()) return;
-          setSelectedIds(failed);
-          throw new Error(failed.length === targets.length ? tr("account.removeFailedPleaseRetry") : tr("account.removedItemsFailedPleaseRetry", targets.length - failed.length, failed.length));
-        }
-      }
-      if (current()) {
         setManaging(false);
         setSelectedIds([]);
         setRemoveOpen(false);
-        toast(tab === "history" ? tr("account.deletedWatchHistoryItems", targets.length) : tr("account.removedItemsFromFavorites", targets.length), "info");
+        toast(tr("account.deletedWatchHistoryItems", targets.length), "info");
+        return;
+      }
+      const targetKeys = [...selectedFavKeys];
+      const remainingKeys: string[] = [];
+      const cloudSkippedSources = new Set<string>();
+      let removedCount = 0;
+      for (const key of targetKeys) {
+        if (!current()) return;
+        const parsed = parseFavoriteKey(key);
+        if (!parsed) continue;
+        const bucket = mergedBucketsById.get(parsed.sourceId);
+        const kind: "video" | "post" = showingPosts ? "post" : "video";
+        if (bucket ? bucket.active : parsed.sourceId === "__active__") {
+          try {
+            await setCollected(kind, parsed.id, false);
+            if (!current()) return;
+            removedCount++;
+          } catch {
+            if (!current()) return;
+            remainingKeys.push(key);
+          }
+        } else if (!bucket) {
+          continue;
+        } else if (bucket.isCloudAccount) {
+          cloudSkippedSources.add(bucket.displayName);
+          remainingKeys.push(key);
+        } else {
+          const srcMeta = installedSources.find((s) => s.id === bucket.sourceId);
+          if (removeOtherSourceFavorite(bucket.sourceId, kind, parsed.id, sourceSessions[bucket.sourceId] ?? null, srcMeta?.origins)) {
+            removedCount++;
+          } else {
+            remainingKeys.push(key);
+          }
+        }
+      }
+      if (remainingKeys.length > 0) {
+        if (!current()) return;
+        setSelectedFavKeys(remainingKeys);
+        if (cloudSkippedSources.size > 0) {
+          throw new Error(tr("account.switchSourceToUnfavoriteCloudItems", formatI18nList([...cloudSkippedSources])));
+        }
+        throw new Error(remainingKeys.length === targetKeys.length ? tr("account.removeFailedPleaseRetry") : tr("account.removedItemsFailedPleaseRetry", removedCount, remainingKeys.length));
+      }
+      if (current()) {
+        setManaging(false);
+        setSelectedFavKeys([]);
+        setRemoveOpen(false);
+        toast(tr("account.removedItemsFromFavorites", removedCount), "info");
       }
     } catch (error) {
       if (current()) setRemoveError(error instanceof Error ? error.message : tr("account.removeFailedPleaseRetry"));
@@ -1488,7 +2179,17 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
   };
 
   const compactDesktop = wide && !isMobile;
-  const showFavKindBar = favs.length > 0 || (capabilities.posts && (postFavs.length > 0 || favKind === "post"));
+  const showFavKindBar = allVideoFavoritesTotal > 0 || (anyPostsSupported && (allPostFavoritesTotal > 0 || favKind === "post"));
+  const favSourceSelect = isMultiSource && tab === "fav" && !favoriteStateUnknown && favSourceOptions.length > 1 ? (
+    <SourceSelect
+      inline
+      label={tr("account.filterBySource")}
+      value={favSourceFilter}
+      groups={[{ options: favSourceOptions }]}
+      onChange={(next) => { setFavSourceFilter(next); setSelectedFavKeys([]); setFailedIds([]); }}
+      className={compactDesktop ? "shrink-0 max-w-[180px]" : "shrink-0"}
+    />
+  ) : null;
   const filterPortalHost = !isMobile && filterMenuOpen
     ? (filterButtonRef.current?.closest<HTMLElement>(".ios-overlay") ?? getFullscreenElement() ?? document.body)
     : null;
@@ -1511,27 +2212,27 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       activeIndex={tabIndex}
     >
       {([["fav", tr("account.favorites")], ["history", tr("account.watchHistory")]] as const).map(([k, l]) => (
-        <Button aria-pressed={tab === k} key={k} onClick={() => { setTab(k); setManaging(false); setSelectedIds([]); setLocalQuery(""); }}>{l}</Button>
+        <Button aria-pressed={tab === k} key={k} onClick={() => { setTab(k); setManaging(false); setSelectedIds([]); setSelectedFavKeys([]); setLocalQuery(""); }}>{l}</Button>
       ))}
     </SegmentedControl>
   );
 
   const favKindPills = (
     <div className={`flex ${compactDesktop ? "items-center shrink-0" : "flex-wrap items-center min-w-0"} gap-2`} role="group" aria-label={tr("account.favoriteContentType")}>
-      <Button aria-pressed={favKind === "video"} onClick={() => { setFavKind("video"); setManaging(false); setSelectedIds([]); setLocalQuery(""); }} className="ios-filter-pill gap-1.5">
+      <Button aria-pressed={favKind === "video"} onClick={() => { setFavKind("video"); setManaging(false); setSelectedIds([]); setSelectedFavKeys([]); setLocalQuery(""); }} className="ios-filter-pill gap-1.5">
         <span>{tr("common.video")}</span>
-        <span data-favorite-short-total className="text-[12px] opacity-80 tabular-nums">{favoriteFilterData.seriesCounts.all}</span>
+        <span data-favorite-short-total className="text-[12px] opacity-80 tabular-nums">{isMultiSource ? scopedVideoEntries.length : favoriteFilterData.seriesCounts.all}</span>
       </Button>
-      {capabilities.posts && (
-        <Button aria-pressed={favKind === "post"} onClick={() => { setFavKind("post"); setFavFilter("all"); setFavSeriesFilter("all"); setManaging(false); setSelectedIds([]); setLocalQuery(""); }} className="ios-filter-pill gap-1.5">
+      {anyPostsSupported && (
+        <Button aria-pressed={favKind === "post"} onClick={() => { setFavKind("post"); setFavFilter("all"); setFavSeriesFilter("all"); setManaging(false); setSelectedIds([]); setSelectedFavKeys([]); setLocalQuery(""); }} className="ios-filter-pill gap-1.5">
           <span>{tr("common.posts")}</span>
-          {postFavs.length > 0 && <span className="text-[12px] opacity-80 tabular-nums">{postFavs.length}</span>}
+          {(isMultiSource ? scopedPostEntries.length : postFavs.length) > 0 && <span className="text-[12px] opacity-80 tabular-nums">{isMultiSource ? scopedPostEntries.length : postFavs.length}</span>}
         </Button>
       )}
     </div>
   );
 
-  const filterControl = favKind === "video" && favs.length > 0 ? (
+  const filterControl = favKind === "video" && (isMultiSource ? allVideoFavoritesTotal > 0 : favs.length > 0) ? (
     <div ref={filterWrapRef} className="relative" role="group" aria-label={tr("account.favoriteFilters")}>
       <Button ref={filterButtonRef} data-favorite-filter-trigger
         aria-label={activeFilterCount ? `${tr("account.favoriteFilters")}: ${activeFilterSummary}` : tr("account.favoriteFilters")}
@@ -1696,7 +2397,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       </div>
 
       <div ref={scrollRef} {...tabSwipe} style={{ touchAction: "pan-y" }}
-        onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 4)}
+        onScroll={handleProfileScroll}
         className={`ios-page-body flex-1 scroll-y pt-2 ${isMobile ? "pb-24" : "pb-8"}`}>
         <div className="relative min-h-full flex flex-col">
         {isMobile && (
@@ -1945,6 +2646,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           <div className={`${user || continueWatching ? "mt-3" : "mt-1"} shrink-0 flex flex-wrap items-center gap-2.5`}>
             {segmentedTabs}
             {tab === "fav" && !favoriteStateUnknown && showFavKindBar && favKindPills}
+            {favSourceSelect}
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {((tab === "fav" && !favoriteStateUnknown && hasActiveFavItems) || (tab === "history" && history.length > 0)) && (
                 <LocalSearchInput
@@ -1978,26 +2680,30 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             {segmentedTabs}
 
             {tab === "fav" && !favoriteStateUnknown && (showFavKindBar || !isMobile) && (
-              <div className="mt-2.5 shrink-0 flex flex-wrap items-center gap-x-2 gap-y-2">
-                {showFavKindBar && favKindPills}
-                <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 min-w-0">
+              <div className="mt-2.5 shrink-0 flex items-center justify-between gap-2">
+                {showFavKindBar ? favKindPills : <div />}
+                <div className="flex items-center justify-end gap-1.5 shrink-0">
                   {showFavKindBar && filterControl}
                   {desktopRefreshButton}
                   {showFavKindBar && hasActiveFavItems && manageButton}
                 </div>
               </div>
             )}
-            {tab === "fav" && !favoriteStateUnknown && hasActiveFavItems && (
-              <div className="mt-2.5 shrink-0">
-                <LocalSearchInput
-                  ref={localSearchRef}
-                  value={localQuery}
-                  onChange={setLocalQuery}
-                  placeholder={tr("account.filterLoadedItemsPending")}
-                  ariaLabel={tr("account.filterLoadedItems")}
-                  clearLabel={tr("common.clearFilter")}
-                  data-library-search=""
-                />
+            {tab === "fav" && !favoriteStateUnknown && (hasActiveFavItems || favSourceSelect) && (
+              <div className="mt-2.5 shrink-0 flex items-center gap-2">
+                {favSourceSelect}
+                {hasActiveFavItems && (
+                  <LocalSearchInput
+                    ref={localSearchRef}
+                    value={localQuery}
+                    onChange={setLocalQuery}
+                    placeholder={tr("account.filterLoadedItemsPending")}
+                    ariaLabel={tr("account.filterLoadedItems")}
+                    clearLabel={tr("common.clearFilter")}
+                    className={favSourceSelect ? "flex-1 min-w-0" : undefined}
+                    data-library-search=""
+                  />
+                )}
               </div>
             )}
             {tab === "history" && history.length > 0 && (
@@ -2032,13 +2738,35 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         )}
 
         {selectionMode && <div role="region" aria-label={tr("common.batchManage")} className="sticky top-0 z-20 -mx-[var(--ios-page-inset)] mt-2 shrink-0 flex flex-wrap items-center gap-x-2 gap-y-2 border-b border-[var(--ios-edge)] bg-bg px-[var(--ios-page-inset)] py-2 text-[13px]">
-          <span className="font-semibold text-on tabular-nums min-w-0">{tr("account.selected", selectedIds.length)}</span>
+          <span className="font-semibold text-on tabular-nums min-w-0">{tr("account.selected", selectedCount)}</span>
           <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 min-w-0">
-            <Button disabled={allSelected || !ids.length} className="min-h-11 px-2 text-primary disabled:opacity-40" onClick={selectAll}>{tr("common.selectAll")}</Button>
+            <Button disabled={allSelected || (tab === "fav" ? !favEntries.length : !ids.length)} className="min-h-11 px-2 text-primary disabled:opacity-40" onClick={selectAll}>{tr("common.selectAll")}</Button>
             <Button className="min-h-11 px-2 text-primary" onClick={exitSelectionMode}>{tr("common.cancel")}</Button>
-            <Button variant="danger" disabled={!selectedIds.length} className="min-h-11 rounded-(--r-ctl) px-3.5" onClick={() => { setRemoveError(""); setRemoveOpen(true); }}>{tr("common.remove")}</Button>
+            <Button variant="danger" disabled={!selectedCount} className="min-h-11 rounded-(--r-ctl) px-3.5" onClick={() => { setRemoveError(""); setRemoveOpen(true); }}>{tr("common.remove")}</Button>
           </div>
         </div>}
+
+        {favoritesUnknownBanner && (
+          <div role="status" className="mt-2.5 shrink-0 rounded-(--r-sm) bg-s2 border border-[var(--ios-edge)] px-3 py-2 text-[12.5px] flex flex-wrap items-center justify-between gap-2">
+            <span className="text-mut flex-1 min-w-[180px]">
+              {accountSync.busy
+                ? tr("account.activeSourceFavoritesSyncing")
+                : tr("account.activeSourceFavoritesUnknownNotice")}
+            </span>
+            {!accountSync.busy && (
+              <div className="flex items-center gap-2 shrink-0">
+                {accountSync.authError && (
+                  <Button onClick={() => setLoginOpen(true)} className="min-h-9 px-3 rounded-full bg-primary text-on-primary text-[12px] font-semibold">
+                    {tr("account.signInAgain")}
+                  </Button>
+                )}
+                <Button onClick={() => { void syncAccount({ manual: true }).catch(() => {}); }} className="min-h-9 px-2 text-primary font-semibold">
+                  {tr("common.retry")}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
 
         <div data-favorite-refresh-region className="mt-3 flex-1" aria-busy={loading || syncingFavorites}>
           {favoriteSyncFailed ? (
@@ -2050,43 +2778,21 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             <FavoriteSyncState wide={wide} />
           ) : loading && !cardsCount && !localFilterEmpty ? (
             <PosterGridSkeleton count={isMobile ? 6 : 10} wide={wide} />
-          ) : showingPosts && postCards.length ? (
+          ) : tab === "fav" && displayFavEntries.length ? (
             <VirtualMediaGrid
-              items={postCards}
+              items={displayFavEntries}
               wide={wide}
-              scopeKey={`profile-posts:${tab}:${localQuery}`}
-              getKey={(p) => p.id}
-              renderItem={(p) => {
-                const reason = blockReason(p.tags);
-                return <MediaCard itemId={p.id} blockedReason={reason} title={p.title} cover={p.cover} coverFallbacks={p.cover_fallbacks} coverRole="post"
-                  subtitle={p.tags?.slice(0, 2).join(" · ") || tr("common.views", fmt(p.hot))}
-                  selectionMode={selectionMode} selected={selectedSet.has(p.id)} onLongPressId={beginSelection}
-                  onOpenId={handleOpenPostCard} />;
-              }}
+              scopeKey={`profile-fav:${favKind}:${favSourceFilter}:${favFilter}:${favSeriesFilter}:${deferredLocalQuery}`}
+              getKey={getBoundEntryKey}
+              renderItem={renderFavoriteEntry}
             />
-          ) : !showingPosts && videoCards.length ? (
+          ) : tab === "history" && videoCards.length ? (
             <VirtualMediaGrid
               items={videoCards}
               wide={wide}
-              scopeKey={`profile-videos:${tab}:${favFilter}:${favSeriesFilter}:${localQuery}`}
-              getKey={(c) => c.id}
-              renderItem={(c) => {
-                const progress = progressOf(c.id);
-                const reason = blockReason(c.tags);
-                const latestCount = detailEpisodeCount(c);
-                const unwatchedLeft = tab === "fav" ? favoriteUnwatchedCount(c.id, c) : 0;
-                const tagLine = c.tags?.slice(0, 2).join(" · ");
-                const episodeTotal = latestCount || c.episode_count;
-                const cardBadge = tab === "fav" && favFilter === "watching"
-                  ? tr("account.unwatchedEps", unwatchedLeft)
-                  : c.is_finished ? tr("account.allEps", episodeTotal) : tr("account.updatedToEp", episodeTotal);
-                return <MediaCard itemId={c.id} blockedReason={reason} title={c.title} cover={c.cover} coverFallbacks={c.cover_fallbacks} score={c.score}
-                  badge={cardBadge} badgeTone={tab === "fav" && favFilter === "watching" ? "update" : "default"}
-                  subtitle={tagLine}
-                  progress={formatWatchProgress(progress, latestCount, c.is_finished)}
-                  selectionMode={selectionMode} selected={selectedSet.has(c.id)} onLongPressId={beginSelection}
-                  onOpenId={handleOpenVideoCard} />;
-              }}
+              scopeKey={`profile-videos:${tab}:${favFilter}:${favSeriesFilter}:${deferredLocalQuery}`}
+              getKey={getMediaItemKey}
+              renderItem={renderVideoCard}
             />
           ) : localFilterEmpty ? (
             <Empty
@@ -2138,7 +2844,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             <Button disabled={loading} onClick={() => setReload(n => n + 1)} className="px-3 text-primary">{tr("account.retryFailedItems")}</Button>
           </div>}
           {cardsCount > 0 && loading && <div className="flex justify-center py-3"><Loader label={tr("account.loadMoreContent")} /></div>}
-          {ids.length > 0 && <p role="status" className="mt-3 text-[12px] text-mut">{tr("account.showing", cardsCount, ids.length, user ? tr("account.accountRecords") : tr("account.localRecords"))}</p>}
+          {(tab === "fav" ? favEntries.length > 0 : ids.length > 0) && <p role="status" className="mt-3 text-[12px] text-mut">{tr("account.showing", cardsCount, tab === "fav" ? favEntries.length : ids.length, tab === "fav" && isMultiSource ? (favSourceFilter === "all" ? tr("account.allSources") : (mergedBucketsById.get(favSourceFilter)?.displayName ?? tr("account.allSources"))) : user ? tr("account.accountRecords") : tr("account.localRecords"))}</p>}
           {hasMore && <div ref={sentinelRef} className="h-4" aria-hidden="true" />}
         </div>
 
@@ -2148,7 +2854,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       </div>
       <ScrollEdgeButtons target={scrollRef} inset="tab" active={active && !filterMenuOpen && !removeOpen && !clearHistoryOpen && !logoutOpen && !scanOpen && !blockedPrompt} />
       {isMobile && (
-        <Sheet open={filterMenuOpen && tab === "fav" && !favoriteStateUnknown && favKind === "video" && favs.length > 0} onClose={() => setFilterMenuOpen(false)} label={tr("account.favoriteFilters")}>
+        <Sheet open={filterMenuOpen && tab === "fav" && !favoriteStateUnknown && favKind === "video" && (isMultiSource ? allVideoFavoritesTotal > 0 : favs.length > 0)} onClose={() => setFilterMenuOpen(false)} label={tr("account.favoriteFilters")}>
           <div className="px-4 pt-2 pb-5" role="menu" aria-label={tr("account.favoriteFilters")} onKeyDownCapture={event => {
             const entries = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
             const index = entries.indexOf(document.activeElement as HTMLButtonElement);
@@ -2246,8 +2952,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         body={
           <p className="text-[14px] text-mut">
             {tab === "history"
-              ? tr("account.deleteSelectedWatchHistoryItems", selectedIds.length)
-              : tr("account.removeSelectedItemsFromFavoritesWatch", selectedIds.length)}
+              ? tr("account.deleteSelectedWatchHistoryItems", selectedCount)
+              : tr("account.removeSelectedItemsFromFavoritesWatch", selectedCount)}
             {user && (tab === "history" ? accountFeatures.history : accountFeatures.favorites) ? tr("account.bothCloudDataAndLocalCache") : tr("account.thisActionOnlyModifiesLocalRecords")}
           </p>
         }
@@ -2260,11 +2966,46 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         {blockedPrompt && (
           <div className="p-5">
             <h2 className="text-[18px] font-bold">{tr("account.contentMatchedBlockingRule")}</h2>
-            <p className="mt-2 text-[14px] text-mut break-words">{tr("account.youCanAdjustBlockedTagsIn", blockedPrompt.reason, blockedPrompt.removableFav ? tr("account.orRemoveThisItemFromFavorites") : "")}</p>
+            <p className="mt-2 text-[14px] text-mut break-words">
+              {tr("account.youCanAdjustBlockedTagsIn", blockedPrompt.reason, blockedPrompt.removableFav ? tr("account.orRemoveThisItemFromFavorites") : "")}
+              {blockedPrompt.switchableCloud && blockedPrompt.sourceName && ` ${tr("account.unfavoriteBlockedCloudHint", blockedPrompt.sourceName)}`}
+            </p>
             <div className="mt-4 flex flex-wrap gap-2.5">
               <Button variant="secondary" disabled={removingBlocked} onClick={() => setBlockedPrompt(null)} className="flex-1">{tr("common.close")}</Button>
+              {blockedPrompt.switchableCloud && blockedPrompt.sourceId && blockedPrompt.sourceName && (
+                <Button variant="secondary" disabled={removingBlocked} onClick={() => {
+                  const sid = blockedPrompt.sourceId!;
+                  const sname = blockedPrompt.sourceName!;
+                  setRemovingBlocked(true);
+                  void api.sourceActivate(sid)
+                    .then((next) => {
+                      if (mounted.current) {
+                        setBlockedPrompt(null);
+                        toast(tr("settings.enabled", sname), "ok");
+                      }
+                      notifySourceChanged(next);
+                    })
+                    .catch((e) => {
+                      if (mounted.current) toast(e instanceof Error ? e.message : tr("account.failedToSwitchSourceForFavorite"), "info");
+                    })
+                    .finally(() => { if (mounted.current) setRemovingBlocked(false); });
+                }} className="flex-1 rounded-(--r-ctl) px-3">
+                  {tr("account.switchToSource", blockedPrompt.sourceName)}
+                </Button>
+              )}
               {blockedPrompt.removableFav && (
                 <Button variant="danger" disabled={removingBlocked} onClick={() => {
+                  const targetSourceId = blockedPrompt.sourceId;
+                  const targetBucket = targetSourceId ? mergedBucketsById.get(targetSourceId) : undefined;
+                  if (targetBucket && !targetBucket.active) {
+                    const srcMeta = installedSources.find((s) => s.id === targetBucket.sourceId);
+                    const ok = removeOtherSourceFavorite(targetBucket.sourceId, blockedPrompt.kind, blockedPrompt.id, sourceSessions[targetBucket.sourceId] ?? null, srcMeta?.origins);
+                    if (mounted.current) {
+                      setBlockedPrompt(null);
+                      toast(ok ? tr("common.removedFromFavorites") : tr("account.actionFailed"), "info");
+                    }
+                    return;
+                  }
                   setRemovingBlocked(true);
                   void setCollected(blockedPrompt.kind, blockedPrompt.id, false)
                     .then(() => { if (mounted.current) { setBlockedPrompt(null); toast(tr("common.removedFromFavorites"), "info"); } })

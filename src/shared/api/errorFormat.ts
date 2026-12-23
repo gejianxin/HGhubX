@@ -11,6 +11,7 @@ export type ApiErrorCode =
   | "NET_REDIRECT"
   | "SEC_POLICY"
   | "SRC_CANCELLED"
+  | "SRC_SITE_ACCESS"
   | "SRC_TIMEOUT"
   | "SRC_UNSUPPORTED"
   | "SRC_PARSE"
@@ -24,12 +25,14 @@ export type ClassifiedApiError = {
   networkish: boolean;
   status: string | null;
   logSummary: string;
+  needsSiteAccess?: boolean;
 };
 
 export type ApiCallError = Error & {
   code?: ApiErrorCode;
   reasonCode?: string;
   networkish?: boolean;
+  needsSiteAccess?: boolean;
 };
 
 const I18N_ENVELOPE_PREFIX = "@@i18n:";
@@ -44,8 +47,10 @@ const WRAPPED_SRC_PREFIX_RE = /^(?:(?:视频源执行失败：|SRC_RUNTIME:)\s*)
 
 const HTTP_STATUS_RE = /^(?:(?:视频源执行失败：|SRC_RUNTIME:)\s*)?(?:Error:\s*)?HTTP\s+(\d{3})\b/i;
 
-// Structured Category-2 codes emitted by Rust (evaluated BEFORE legacy Chinese regexes).
+// Structured Category-2 codes emitted by Rust / source plugins (evaluated BEFORE legacy regexes).
 const STRUCTURED_SRC_CANCELLED_RE = /\bSRC_CANCELLED\b/;
+const STRUCTURED_SRC_SITE_ACCESS_RE =
+  /^(?:(?:视频源执行失败：|SRC_RUNTIME:|APP_ERROR:)\s*)?(?:Error:\s*)?(SRC_COOKIE_REQUIRED|SRC_SITE_VERIFY)(?:\s*[:：]\s*([\s\S]*))?$/i;
 const STRUCTURED_SRC_TIMEOUT_RE = /\bSRC_TIMEOUT\b/;
 const STRUCTURED_CROSS_ORIGIN_REDIRECT_RE = /\bNET_REDIRECT_CROSS_ORIGIN(?::|\b)/;
 const STRUCTURED_SEC_POLICY_RE =
@@ -62,7 +67,7 @@ const STRUCTURED_UPDATE_STALE_RE = /^UPDATE_STALE_RELEASE$/;
 const STRUCTURED_DOWNLOAD_CANCELED_RE = /^DOWNLOAD_CANCELED$/;
 
 // Legacy regex fallbacks (kept for third-party JS source plugins and regression tests).
-const PROXY_FAIL_RE = /\b(?:proxy|tunnel|socks5?h?|InvalidContentType|corrupt message)\b/i;
+const PROXY_FAIL_RE = /\b(?:proxy|tunnel|socks5?h?|InvalidContentType|corrupt message|credentials not accepted|user\/pass authentication|authentication incorrectly)\b/i;
 const TIMEOUT_FAIL_RE = /\b(?:timed?\s*out|timeout|deadline has elapsed)\b|请求超时|连接超时/i;
 const DNS_FAIL_RE = /\b(?:dns error|failed to lookup|name or service not known|nodename nor servname|no such host|temporary failure in name resolution)\b|没有可用的\s*DNS|备用\s*DNS|DNS\s*解析/i;
 const TLS_FAIL_RE = /\b(?:tls|ssl|handshake|certificate|webpki|unknown issuer|unexpected eof while reading)\b|证书/i;
@@ -78,6 +83,29 @@ const SRC_TIMEOUT_RE = /视频源脚本执行超时/i;
 const SRC_UNSUPPORTED_RE = /当前视频源未实现该方法/i;
 const SRC_PARSE_RE = /视频源返回\s*JSON\s*无效|JSON\.parse|Unexpected token|响应体超出上限|HTML\s*文本超出解析上限/i;
 const SRC_RUNTIME_RE = /视频源执行失败|加载视频源脚本失败|初始化\s*QuickJS|视频源沙箱线程异常|视频源未导出有效对象|eval_script|\b(?:TypeError|ReferenceError|SyntaxError|RangeError):/i;
+const SITE_ACCESS_REASON_KEYS = new Set([
+  "error.sourceSiteVerifyIncomplete",
+  "error.sourceBrowserFetchInteractiveUnsupportedTv",
+  "error.sourceBrowserFetchNeedsVerification",
+  "error.sourceCookieRequired",
+  "error.sourceSiteVerifyRequired",
+]);
+const SITE_ACCESS_HINT_RE =
+  /\b(?:cookie|cookies|cf_clearance|cloudflare|turnstile|captcha|anti-?bot|bot\s+check|interactive\s+verification|site\s+verif(?:y|ication)|sign\s+in|log\s+in|http[\s_]*403)\b|站点验证|站點驗證|人机验证|人機驗證|人工完成验证|人工完成驗證|安全验证|安全驗證|请先登录|請先登入|需要登录|需要登入/i;
+
+const MAX_RECENT_SITE_ACCESS_MESSAGES = 64;
+const recentSiteAccessMessages = new Set<string>();
+
+function rememberSiteAccessMessage(message: string): void {
+  const key = message.trim();
+  if (key.length < 2) return;
+  if (recentSiteAccessMessages.has(key)) return;
+  recentSiteAccessMessages.add(key);
+  if (recentSiteAccessMessages.size > MAX_RECENT_SITE_ACCESS_MESSAGES) {
+    const oldest = recentSiteAccessMessages.values().next().value;
+    if (oldest !== undefined) recentSiteAccessMessages.delete(oldest);
+  }
+}
 
 function isSemanticKeyToken(value: string): boolean {
   return value.length <= 96 && (isMessageKey(value) || KNOWN_WIRE_NS_RE.test(value));
@@ -165,6 +193,9 @@ export function formatApiErrorReason(reasonCode: string): string | null {
   if (reasonCode === "HTTP_403") {
     return tr("error.httpForbiddenAccess");
   }
+  if (reasonCode === "HTTP_407") {
+    return formatErrorWithCode(tr("error.proxyAuthFailedCheckProxy"), "NET_PROXY");
+  }
   if (reasonCode === "HTTP_404") {
     return tr("error.httpNotFound");
   }
@@ -215,6 +246,11 @@ export function formatApiErrorReason(reasonCode: string): string | null {
       return formatErrorWithCode(tr("error.networkConnectionFailedCheckYour"), "NET_CONN");
     case "SRC_CANCELLED":
       return tr("error.sourceSwitchedRequestCanceled");
+    case "SRC_SITE_ACCESS":
+    case "SRC_COOKIE_REQUIRED":
+      return tr("error.sourceCookieRequired");
+    case "SRC_SITE_VERIFY":
+      return tr("error.sourceSiteVerifyRequired");
     case "SRC_TIMEOUT":
       return formatErrorWithCode(tr("error.videoSourceScriptTimedOutPlease"), "SRC_TIMEOUT");
     case "SRC_UNSUPPORTED":
@@ -254,6 +290,24 @@ function classifyStructuredCode(sanitized: string, logSummary: string): Classifi
       networkish: false,
       status: null,
       logSummary,
+    };
+  }
+  const siteAccessMatch = STRUCTURED_SRC_SITE_ACCESS_RE.exec(sanitized);
+  if (siteAccessMatch) {
+    const signal = siteAccessMatch[1].toUpperCase();
+    const detail = (siteAccessMatch[2] ?? "").trim();
+    const message = detail
+      ? trDynamic(detail)
+      : formatApiErrorReason(signal) ?? tr("error.sourceCookieRequired");
+    rememberSiteAccessMessage(message);
+    return {
+      code: "SRC_SITE_ACCESS",
+      reasonCode: signal,
+      message,
+      networkish: false,
+      status: null,
+      logSummary,
+      needsSiteAccess: true,
     };
   }
   if (STRUCTURED_SRC_TIMEOUT_RE.test(sanitized)) {
@@ -429,11 +483,31 @@ export function classifyApiError(rawError: unknown): ClassifiedApiError {
     if (status === "401") {
       return { code: "AUTH_401", reasonCode: "AUTH_401", message: "401", networkish: false, status: "401", logSummary: "HTTP 401" };
     }
+    if (status === "407") {
+      return {
+        code: "NET_PROXY",
+        reasonCode: "HTTP_407",
+        message: formatApiErrorReason("HTTP_407")!,
+        networkish: true,
+        status,
+        logSummary,
+      };
+    }
     const reasonCode = `HTTP_${Number(status)}`;
     const code = reasonCode as ApiErrorCode;
     const message = formatApiErrorReason(reasonCode)
       ?? tr("error.serverRequestFailedHttpRetryLater", status);
-    return { code, reasonCode, message, networkish: false, status, logSummary };
+    const needsSiteAccess = status === "403";
+    if (needsSiteAccess) rememberSiteAccessMessage(message);
+    return {
+      code,
+      reasonCode,
+      message,
+      networkish: false,
+      status,
+      logSummary,
+      ...(needsSiteAccess ? { needsSiteAccess: true } : {}),
+    };
   }
 
   const structured = classifyStructuredCode(sanitized, logSummary);
@@ -456,13 +530,17 @@ export function classifyApiError(rawError: unknown): ClassifiedApiError {
       : wireCandidate.startsWith(I18N_JOIN_PREFIX)
         ? "APP_ERROR"
         : wireCandidate;
+    const message = trDynamic(wireCandidate);
+    const needsSiteAccess = SITE_ACCESS_REASON_KEYS.has(reasonCode) || SITE_ACCESS_HINT_RE.test(message);
+    if (needsSiteAccess) rememberSiteAccessMessage(message);
     return {
       code: "APP_ERROR",
       reasonCode,
-      message: trDynamic(wireCandidate),
+      message,
       networkish: false,
       status: null,
       logSummary,
+      ...(needsSiteAccess ? { needsSiteAccess: true } : {}),
     };
   }
 
@@ -609,14 +687,57 @@ export function classifyApiError(rawError: unknown): ClassifiedApiError {
 
   // Pass through explicit business messages intact while translating any known base strings.
   const clean = logSummary || tr("error.requestFailedPleaseCheckYourNetwork");
+  const message = trDynamic(clean);
+  const needsSiteAccess = SITE_ACCESS_HINT_RE.test(sanitized) || SITE_ACCESS_HINT_RE.test(message);
+  if (needsSiteAccess) rememberSiteAccessMessage(message);
   return {
     code: "APP_ERROR",
     reasonCode: "APP_ERROR",
-    message: trDynamic(clean),
+    message,
     networkish: false,
     status: null,
     logSummary: clean,
+    ...(needsSiteAccess ? { needsSiteAccess: true } : {}),
   };
+}
+
+/** A host/plugin verification signal, not a plain 403, a login failure or a translated hint. */
+export function isSiteVerificationRequired(err: unknown): boolean {
+  if (!err) return false;
+  const reason = (typeof err === "object" && (err as ApiCallError).reasonCode)
+    || classifyApiError(err instanceof Error ? err.message : err).reasonCode;
+  return reason === "SRC_SITE_VERIFY" || reason === "error.sourceBrowserFetchNeedsVerification"
+    || reason === "error.sourceSiteVerifyRequired";
+}
+
+/** Determine whether an error (Error object or display string) indicates missing site verification or cookies. */
+export function isSiteAccessError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === "object") {
+    const meta = err as Partial<ApiCallError>;
+    if (meta.needsSiteAccess === true || meta.code === "SRC_SITE_ACCESS" || meta.code === "HTTP_403") {
+      return true;
+    }
+    if (
+      meta.reasonCode === "SRC_COOKIE_REQUIRED"
+      || meta.reasonCode === "SRC_SITE_VERIFY"
+      || meta.reasonCode === "HTTP_403"
+      || (typeof meta.reasonCode === "string" && SITE_ACCESS_REASON_KEYS.has(meta.reasonCode))
+    ) {
+      return true;
+    }
+  }
+  const raw = (
+    typeof err === "string"
+      ? err
+      : err instanceof Error
+        ? err.message
+        : ""
+  ).trim();
+  if (!raw) return false;
+  if (recentSiteAccessMessages.has(raw)) return true;
+  if (SITE_ACCESS_HINT_RE.test(raw)) return true;
+  return Boolean(classifyApiError(raw).needsSiteAccess);
 }
 
 /** Extract a user-facing localized error message from any Tauri plain-string or Error rejection. */

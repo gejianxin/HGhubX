@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { isAndroid, isHarmony } from "../api/api";
+import { isAndroid, isHarmony, isIos } from "../api/api";
 import { readStorage, STORAGE_KEYS } from "../storage/storage";
 import { applyDynamicColor } from "./dynamicColor";
 
@@ -10,6 +10,12 @@ type AndroidSystemBarBridge = {
   setSystemBarTheme?: (dark: boolean) => void;
 };
 
+type NativeCaptureLabels = {
+  saveLabel?: string;
+  reloadLabel?: string;
+  cancelLabel?: string;
+};
+
 let nativeSystemTheme: ResolvedTheme | null = null;
 let nativeInitialized = false;
 let ownerCount = 0;
@@ -17,6 +23,8 @@ let baseBarTheme: ResolvedTheme | null = null;
 let lastSyncedBarTheme: ResolvedTheme | null = null;
 let lastSyncedAppTheme: ResolvedTheme | null = null;
 let lastSyncedVerifyTitle: string | null = null;
+let lastSyncedCaptureLabelsKey: string | null = null;
+let lastSyncedCaptureLabels: NativeCaptureLabels | null = null;
 let lastSyncedAndroidBridge: AndroidSystemBarBridge | undefined;
 const darkSystemBarTokens = new Set<symbol>();
 const listeners = new Set<() => void>();
@@ -57,14 +65,14 @@ export function resolveSystemTheme(): ResolvedTheme {
 }
 
 /**
- * 同步原生状态栏/导航栏图标颜色（HarmonyOS 经 `set_system_bar_theme` IPC，Android 经 `__HG_ANDROID__.setSystemBarTheme`）。
+ * 同步原生状态栏/导航栏图标颜色（iOS 与 HarmonyOS 经 `set_system_bar_theme` IPC，Android 经 `__HG_ANDROID__.setSystemBarTheme`）。
  * 启动遮罩（`data-hg-launching`）覆盖期间保持 `#071218` + 白色系统栏图标，
  * 退场后再同步到实际生效主题；当存在全黑媒体/取景表面持有 `retainDarkSystemBarSurface()` 令牌时，
  * 浅色模式下仍临时保持白色系统栏图标并在释放后恢复；连续相同值去重，切回前台时重置去重并复核。
  */
 export function syncNativeSystemBarTheme(theme: ResolvedTheme): void {
   baseBarTheme = theme;
-  if ((!isHarmony && !isAndroid) || typeof document === "undefined") return;
+  if ((!isHarmony && !isAndroid && !isIos) || typeof document === "undefined") return;
   const root = document.documentElement;
   if (root.dataset.appEdition === "tv" || root.hasAttribute("data-hg-launching")) return;
   const effective: ResolvedTheme = darkSystemBarTokens.size > 0 ? "dark" : theme;
@@ -100,24 +108,45 @@ export function syncNativeAppTheme(theme: ResolvedTheme): void {
     void invoke("sync_app_theme", {
       dark: theme === "dark",
       verifyTitle: lastSyncedVerifyTitle ?? undefined,
+      saveLabel: lastSyncedCaptureLabels?.saveLabel ?? undefined,
+      reloadLabel: lastSyncedCaptureLabels?.reloadLabel ?? undefined,
+      cancelLabel: lastSyncedCaptureLabels?.cancelLabel ?? undefined,
     }).catch(() => {});
   } catch { /* ignore */ }
 }
 
 /**
- * 将当前界面语言的「安全验证」标题同步给原生验证窗与卡片顶栏。
+ * 将当前界面语言的「安全验证」标题与移动端交互按钮文案同步给原生验证窗与卡片顶栏。
  */
-export function syncNativeVerifyTitle(title: string): void {
+export function syncNativeVerifyTitle(title: string, labels?: NativeCaptureLabels): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   if (root.dataset.appEdition === "tv") return;
   const clean = title.trim();
-  if (!clean || lastSyncedVerifyTitle === clean) return;
+  const cleanLabels: NativeCaptureLabels | null = labels
+    ? {
+        saveLabel: labels.saveLabel?.trim() || undefined,
+        reloadLabel: labels.reloadLabel?.trim() || undefined,
+        cancelLabel: labels.cancelLabel?.trim() || undefined,
+      }
+    : lastSyncedCaptureLabels;
+  const labelsKey = cleanLabels
+    ? `${cleanLabels.saveLabel ?? ""}\0${cleanLabels.reloadLabel ?? ""}\0${cleanLabels.cancelLabel ?? ""}`
+    : "";
+  if (!clean || (lastSyncedVerifyTitle === clean && lastSyncedCaptureLabelsKey === labelsKey)) return;
   lastSyncedVerifyTitle = clean;
+  lastSyncedCaptureLabels = cleanLabels;
+  lastSyncedCaptureLabelsKey = labelsKey;
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
   const dark = resolveDocumentTheme() === "dark";
   try {
-    void invoke("sync_app_theme", { dark, verifyTitle: clean }).catch(() => {});
+    void invoke("sync_app_theme", {
+      dark,
+      verifyTitle: clean,
+      saveLabel: cleanLabels?.saveLabel ?? undefined,
+      reloadLabel: cleanLabels?.reloadLabel ?? undefined,
+      cancelLabel: cleanLabels?.cancelLabel ?? undefined,
+    }).catch(() => {});
   } catch { /* ignore */ }
 }
 
@@ -181,10 +210,10 @@ export function refreshNativeSystemTheme(): Promise<boolean> {
 /**
  * 在应用入口初始化原生系统主题与系统栏图标色同步：
  * HarmonyOS 拉取冷启动系统深浅色并订阅运行期 `hg:system-theme` 事件；
- * Android 与 HarmonyOS 均在切回前台时复核原生系统栏图标色。
+ * iOS、Android 与 HarmonyOS 均在切回前台时复核原生系统栏图标色。
  */
 export function initSystemTheme(): void {
-  if ((!isHarmony && !isAndroid) || nativeInitialized) return;
+  if ((!isHarmony && !isAndroid && !isIos) || nativeInitialized) return;
   nativeInitialized = true;
   if (isHarmony) {
     void refreshNativeSystemTheme();

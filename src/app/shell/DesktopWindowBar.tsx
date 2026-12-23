@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { platform as envPlatform } from "../../shared/api/api";
 import { tr, useLocale } from "../../shared/i18n";
+import { exitPortraitDock, getPortraitDockSnapshot } from "../../shared/model/portraitDock";
+import { BrandMarkSvg } from "../../shared/ui/brandMark";
 import ResizeHandles from "./ResizeHandles";
 
 export { ResizeHandles };
@@ -24,25 +26,7 @@ export function isDesktopAlwaysOnTopPlatform(platform: DesktopWindowPlatform): b
 const appWindow = () => getCurrentWindow();
 
 function WindowLogo({ size = 24 }: { size?: number }) {
-  const gradId = `logo-x-win-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
-  return (
-    <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden>
-      <defs>
-        <linearGradient id={gradId} x1="4" y1="0" x2="60" y2="64" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#06465b" />
-          <stop offset="1" stopColor="#002837" />
-        </linearGradient>
-      </defs>
-      <rect width="64" height="64" rx="17.455" fill={`url(#${gradId})`} />
-      <rect x=".65" y=".65" width="62.7" height="62.7" rx="16.8" fill="none" stroke="#60cdff" strokeOpacity=".14" strokeWidth=".8" />
-      <g transform="translate(-2.909091 -2.909091) scale(1.4545455)">
-        <path d="M14 13v22M14 24h10M24 13v22" stroke="#60cdff" strokeWidth="4.4" strokeLinecap="round" fill="none" />
-        <path d="M31 17.5c3.2 0 5.5 2.6 5.5 6.5S34.2 30.5 31 30.5" stroke="#60cdff" strokeWidth="4" strokeLinecap="round" fill="none" />
-      </g>
-      <path d="M40 27.2 46.3 31.9 40 36.6Z" fill="#b1f5dc" />
-      <path d="M46.7 11.3 52.5 17.1M52.5 11.3 46.7 17.1" stroke="#b1f5dc" strokeWidth="2.9" strokeLinecap="round" />
-    </svg>
-  );
+  return <BrandMarkSvg size={size} idPrefix="logo-x-win" />;
 }
 
 function CaptionIcon({ size, strokeWidth = 1.5, children }: { size: number; strokeWidth?: number; children: ReactNode }) {
@@ -157,6 +141,20 @@ export function DesktopWindowBar({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [canAlwaysOnTop, toggleAlwaysOnTop]);
 
+  const handleToggleMaximize = useCallback(async () => {
+    const win = appWindow();
+    const dock = getPortraitDockSnapshot();
+    if (dock.active || dock.busy) {
+      await exitPortraitDock({ restoreMaximized: false });
+      const alreadyMaxed = await win.isMaximized().catch(() => false);
+      if (!alreadyMaxed) {
+        await win.toggleMaximize().catch(() => {});
+      }
+      return;
+    }
+    await win.toggleMaximize().catch(() => {});
+  }, []);
+
   const maxLabel = maxed ? tr("app.restore") : tr("app.maximize");
   const pinShortcutLabel = platform === "macos" ? "⌘+Shift+P" : "Ctrl+Shift+P";
   const pinKeyShortcut = platform === "macos" ? "Meta+Shift+P" : "Control+Shift+P";
@@ -165,7 +163,7 @@ export function DesktopWindowBar({
     <header
       className={`win-titlebar shrink-0 w-full ${nativeFs ? "is-native-fs" : ""} ${className}`.trim()}
       data-tauri-drag-region
-      onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest("button")) appWindow().toggleMaximize().catch(() => {}); }}
+      onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest("button")) void handleToggleMaximize(); }}
     >
       <div className="win-wordmark" data-tauri-drag-region>
         <WindowLogo size={24} />
@@ -203,7 +201,7 @@ export function DesktopWindowBar({
             <CaptionIcon size={15}><path d="M5 12h14" /></CaptionIcon>
           </button>
           <button type="button" data-ui="button" data-variant="ghost" className="ios-button ios-button-ghost"
-            aria-label={maxLabel} title={maxLabel} onClick={() => appWindow().toggleMaximize().catch(() => {})}>
+            aria-label={maxLabel} title={maxLabel} onClick={() => { void handleToggleMaximize(); }}>
             {maxed ? (
               <CaptionIcon size={14}><rect x="4" y="8" width="12" height="12" rx="1.5" /><path d="M8 5V4h12v12h-1" /></CaptionIcon>
             ) : (

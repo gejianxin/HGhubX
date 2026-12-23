@@ -1,22 +1,36 @@
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, fmt } from "../../shared/api/api";
+import { api, catalogSortDefaultKey, fmt } from "../../shared/api/api";
+import { cardIdentityKey } from "../../shared/api/cardKind";
 import type { Paged, UserProfile, VideoCard } from "../../shared/api/types";
+import { buildCardOpenPage } from "../../shared/model/cardOpen";
 import { useAccount, useAccountScope, useNavigationActions, useSourceState, useToast } from "../../shared/model/store";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { usePaginatedList } from "../../shared/lib/usePaginatedList";
 import { useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
 import { Masonry } from "../../shared/ui/cards";
-import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
-import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
+import { VideoSortMenu, type ServerSortOption } from "../../shared/ui/VideoSortMenu";
+import { resolveCatalogSortTab, sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
 import { WorkStatusMenu, type WorkStatus } from "./WorkStatusMenu";
 import { InplaceSearch, useInplaceSearchShortcut } from "../search/InplaceSearch";
 import { Avatar, Empty, PosterGridSkeleton } from "../../shared/ui/ui";
+import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { HorizontalShelf } from "../../shared/ui/HorizontalShelf";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { IBack, IChevronDown, IGrid, IHeart, ISearch, IUser } from "../../shared/ui/icons";
-import { formatI18nList, tr } from "../../shared/i18n";
+import { formatI18nList, tr, useLocale } from "../../shared/i18n";
+import {
+  CREATOR_FETCH_CONCURRENCY,
+  buildUserCacheScope,
+  fetchCachedFollowingPage1,
+  fetchCachedUserProfile,
+  fetchCachedUserStats,
+  fetchCachedUserVideosPage1,
+  invalidateUserStatsCache,
+  peekCachedUserProfile,
+  peekCachedUserStats,
+} from "./userCache";
 
 /** Keep pagination local to the scrolling page and reject responses from an old account/author. */
 function useUserVideos(enabled: boolean, resetKey: string | number, request: (page: number) => Promise<Paged<VideoCard>>) {
@@ -28,7 +42,7 @@ function useUserVideos(enabled: boolean, resetKey: string | number, request: (pa
     isVisible: (item) => !blockReason(item.tags),
     resetKey,
     rootMargin: "200px",
-    getId: (item) => item.id,
+    getId: (item) => cardIdentityKey(item),
     request,
   });
 }
@@ -50,43 +64,79 @@ function PaginationFeedback({ state }: { state: VideoState }) {
 const countLabel = ({ items, total }: VideoState) => tr("account.loadedTitles", items.length, total === null ? "" : ` / ${total}`);
 const USER_METRIC_PAGE_SIZE = 100;
 const USER_METRIC_MAX_PAGES = 30;
+const sourceRevision = (activeSource: ReturnType<typeof useSourceState>["activeSource"]): string =>
+  activeSource ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}` : "";
 
 export function FollowingPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { accountScope } = useAccountScope();
-  const { lineEpoch } = useSourceState();
-  return <FollowingContent key={`${accountScope}:${lineEpoch}`} onBack={onBack} wide={wide} />;
+  const { lineEpoch, activeSource } = useSourceState();
+  return <FollowingContent key={`${sourceRevision(activeSource)}:${accountScope}:${lineEpoch}`} onBack={onBack} wide={wide} />;
 }
 
 function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { push, setTab } = useNavigationActions();
   const { user, follows, setLoginOpen, accountScope } = useAccount();
-  const { capabilities } = useSourceState();
-  const [searching, setSearching] = useState(false);
-  const [creators, setCreators] = useState<Record<number, UserProfile>>({});
-  const creatorsRef = useRef(creators);
-  creatorsRef.current = creators;
-  // Identity belongs in the dependency list: switching accounts discards the previous feed.
-  const request = useCallback((page: number) => api.following(page, 20), []);
-  const state = useUserVideos(!!user, accountScope, request);
+  const { capabilities, lineEpoch, activeSource } = useSourceState();
+  const cacheScope = buildUserCacheScope(sourceRevision(activeSource), accountScope, lineEpoch);
   const followSlice = follows.slice(0, 24);
   const followKey = followSlice.join(",");
+  const [searching, setSearching] = useState(false);
+  const [creators, setCreators] = useState<Record<number, UserProfile>>(() => {
+    if (!user || !followSlice.length) return {};
+    const initial: Record<number, UserProfile> = {};
+    for (const uid of followSlice) {
+      const hit = peekCachedUserProfile(cacheScope, uid);
+      if (hit) initial[uid] = hit;
+    }
+    return initial;
+  });
+  const creatorsRef = useRef(creators);
+  creatorsRef.current = creators;
+  const forceFollowingRef = useRef(false);
+  // Identity belongs in the dependency list: switching accounts discards the previous feed.
+  const request = useCallback((page: number) => {
+    if (page === 1) {
+      const force = forceFollowingRef.current;
+      forceFollowingRef.current = false;
+      return fetchCachedFollowingPage1(cacheScope, force);
+    }
+    return api.following(page, 20);
+  }, [cacheScope]);
+  const state = useUserVideos(!!user, cacheScope, request);
+  const retryFollowing = useCallback(() => {
+    forceFollowingRef.current = true;
+    void state.loadMore(true);
+  }, [state.loadMore]);
 
   useEffect(() => {
     if (!user || !followSlice.length) return;
     let alive = true;
-    const missing = followSlice.filter(uid => !creatorsRef.current[uid]);
+    const cached: Record<number, UserProfile> = {};
+    const missing: number[] = [];
+    for (const uid of followSlice) {
+      if (creatorsRef.current[uid]) continue;
+      const hit = peekCachedUserProfile(cacheScope, uid);
+      if (hit) cached[uid] = hit;
+      else missing.push(uid);
+    }
+    if (Object.keys(cached).length) setCreators(prev => ({ ...prev, ...cached }));
     if (!missing.length) return;
-    Promise.allSettled(missing.map(uid => api.user(uid))).then(results => {
-      if (!alive) return;
-      const loaded: Record<number, UserProfile> = {};
-      results.forEach((r, idx) => {
-        if (r.status === "fulfilled" && r.value) loaded[missing[idx]] = r.value;
-      });
-      if (Object.keys(loaded).length) setCreators(prev => ({ ...prev, ...loaded }));
-    });
+    void (async () => {
+      for (let start = 0; start < missing.length; start += CREATOR_FETCH_CONCURRENCY) {
+        if (!alive) return;
+        const chunk = missing.slice(start, start + CREATOR_FETCH_CONCURRENCY);
+        const results = await Promise.allSettled(chunk.map(uid => fetchCachedUserProfile(cacheScope, uid)));
+        if (!alive) return;
+        const loaded: Record<number, UserProfile> = {};
+        results.forEach((r, idx) => {
+          if (r.status === "fulfilled" && r.value) loaded[chunk[idx]] = r.value;
+        });
+        if (Object.keys(loaded).length) setCreators(prev => ({ ...prev, ...loaded }));
+      }
+    })();
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, followKey]);
+  }, [cacheScope, user?.id, followKey]);
 
   useInplaceSearchShortcut(capabilities.search && !searching, () => setSearching(true), state.scroller);
 
@@ -127,10 +177,14 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
           </Surface>
         )}
         {state.loading && !state.items.length ? <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
-          : state.err && !state.items.length ? <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadFollowingFeed")} sub={state.err} action={tr("common.retry")} onAction={() => void state.loadMore()} />
+          : state.err && !state.items.length ? (
+            <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadFollowingFeed")} sub={state.err} action={tr("common.retry")} onAction={retryFollowing}>
+              <ErrorRecoveryActions variant="surface" error={state.err} onRetry={retryFollowing} className="mt-3" />
+            </Empty>
+          )
           : state.items.length ? <>
             {followSlice.length > 0 && <h2 className="mb-2.5 text-[14px] font-bold text-on">{tr("account.latestUpdates")}</h2>}
-            <Masonry videos={state.items} scopeKey={`following:${accountScope}`} wide={wide} onOpen={(video, visible) => push({ kind: "feed", videoIds: visible.map(item => item.id), index: visible.findIndex(item => item.id === video.id), title: tr("account.following") })} />
+            <Masonry videos={state.items} scopeKey={`following:${accountScope}`} wide={wide} onOpen={(video, visible) => push(buildCardOpenPage(video, visible, tr("account.following")))} />
           </>
           : follows.length > 0 ? <Empty icon={<IGrid size={26} />} title={tr("account.followedCreatorsHaventPostedNewContent")} sub={tr("account.tapAnAvatarAboveToView")} action={tr("account.browseCategories")} onAction={() => setTab("category")} />
           : <Empty icon={<IGrid size={26} />} title={tr("account.noFollowedCreatorsYet")} sub={tr("account.discoverWorksInCategoriesAndFollow")} action={tr("account.browseCategories")} onAction={() => setTab("category")} />}
@@ -144,20 +198,22 @@ function FollowingContent({ onBack, wide }: { onBack: () => void; wide: boolean 
 
 export function UserPage({ id, name, onBack, wide }: { id: number; name?: string; onBack: () => void; wide: boolean }) {
   const { accountScope } = useAccountScope();
-  const { lineEpoch } = useSourceState();
-  return <UserContent key={`${accountScope}:${lineEpoch}:${id}`} id={id} name={name} onBack={onBack} wide={wide} />;
+  const { lineEpoch, activeSource } = useSourceState();
+  return <UserContent key={`${sourceRevision(activeSource)}:${accountScope}:${lineEpoch}:${id}`} id={id} name={name} onBack={onBack} wide={wide} />;
 }
 
 function UserContent({ id, name, onBack, wide }: { id: number; name?: string; onBack: () => void; wide: boolean }) {
+  const locale = useLocale();
   const { push } = useNavigationActions();
   const toast = useToast();
   const { followSet, setFollowing, toggleFollowLocal, actionPending, accountScope, user, setLoginOpen } = useAccount();
-  const { capabilities, accountFeatures } = useSourceState();
+  const { capabilities, accountFeatures, lineEpoch, activeSource } = useSourceState();
+  const cacheScope = buildUserCacheScope(sourceRevision(activeSource), accountScope, lineEpoch);
   const [searching, setSearching] = useState(false);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [stats, setStats] = useState<Awaited<ReturnType<typeof api.userStats>> | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(() => peekCachedUserProfile(cacheScope, id));
+  const [stats, setStats] = useState<Awaited<ReturnType<typeof api.userStats>> | null>(() => peekCachedUserStats(cacheScope, id));
   const [infoError, setInfoError] = useState("");
-  const [infoLoading, setInfoLoading] = useState(true);
+  const [infoLoading, setInfoLoading] = useState(() => !(profile && stats));
   const [infoReload, setInfoReload] = useState(0);
   const [followBusy, setFollowBusy] = useState(false);
   const [followError, setFollowError] = useState("");
@@ -166,8 +222,32 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
   context.current = { id, accountScope };
   const mounted = useRef(false);
   const followVersion = useRef(0);
-  const request = useCallback((page: number) => api.userVideos(id, page, 20), [id]);
-  const state = useUserVideos(true, `${accountScope}:${id}`, request);
+  const forceWorksRef = useRef(false);
+  // Server list sorts (catalog.sorts): when the source declares them, the
+  // profile offers them next to the local metric menu (TagPage pattern).
+  const listSorts = useMemo<ServerSortOption[]>(
+    () => (activeSource?.catalog?.sorts ?? []).map((sort) => resolveCatalogSortTab(sort, tr)).filter((tab) => tab.key),
+    [activeSource?.catalog?.sorts, locale],
+  );
+  const hasListSorts = listSorts.length > 0;
+  const defaultOrderSort = hasListSorts ? catalogSortDefaultKey(activeSource?.catalog?.sorts) : "";
+  const [orderSort, setOrderSort] = useState(defaultOrderSort);
+  // A choice from another source or a removed sort key falls back to the default.
+  const effectiveOrderSort = listSorts.some((option) => option.key === orderSort) ? orderSort : defaultOrderSort;
+  const serverSort = hasListSorts && effectiveOrderSort ? effectiveOrderSort : undefined;
+  const request = useCallback((page: number) => {
+    if (page === 1) {
+      const force = forceWorksRef.current;
+      forceWorksRef.current = false;
+      return fetchCachedUserVideosPage1(cacheScope, id, force, serverSort);
+    }
+    return api.userVideos(id, page, 20, serverSort);
+  }, [cacheScope, id, serverSort]);
+  const state = useUserVideos(true, `${cacheScope}:${id}:${serverSort ?? ""}`, request);
+  const forceReloadWorks = useCallback(() => {
+    forceWorksRef.current = true;
+    void state.loadMore(true);
+  }, [state.loadMore]);
   const [metricSort, setMetricSort] = useState<VideoSortMetric>("default");
   const [metricDirection, setMetricDirection] = useState<VideoSortDirection>("desc");
   const [workStatus, setWorkStatus] = useState<WorkStatus>("all");
@@ -180,15 +260,16 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
   const metricLoadingRef = useRef(false);
   const metricSequence = useRef(0);
 
-  const loadAllWorks = useCallback(async () => {
+  const loadAllWorks = useCallback(async (sortOverride?: string) => {
     if (metricLoaded.current || metricLoadingRef.current) return;
+    const sort = sortOverride ?? serverSort;
     metricLoadingRef.current = true;
     const token = ++metricSequence.current;
     setMetricLoading(true);
     setMetricError("");
     let all: VideoCard[] = [];
     try {
-      const first = await api.userVideos(id, 1, USER_METRIC_PAGE_SIZE);
+      const first = await api.userVideos(id, 1, USER_METRIC_PAGE_SIZE, sort);
       if (metricSequence.current !== token) return;
       const pages = Math.max(1, first?.pagination?.pages || 1);
       const requested = Math.min(pages, USER_METRIC_MAX_PAGES);
@@ -196,15 +277,18 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
       for (let start = 2; start <= requested; start += 4) {
         const batch: Promise<Awaited<ReturnType<typeof api.userVideos>>>[] = [];
         for (let page = start; page < Math.min(start + 4, requested + 1); page += 1) {
-          batch.push(api.userVideos(id, page, USER_METRIC_PAGE_SIZE));
+          batch.push(api.userVideos(id, page, USER_METRIC_PAGE_SIZE, sort));
         }
         const results = await Promise.all(batch);
         if (metricSequence.current !== token) return;
         for (const result of results) all.push(...(result?.items ?? []));
       }
       if (metricSequence.current !== token) return;
-      const seen = new Set<number>();
-      const unique = all.filter(item => !seen.has(item.id) && !!seen.add(item.id));
+      const seen = new Set<string>();
+      const unique = all.filter(item => {
+        const key = cardIdentityKey(item);
+        return !seen.has(key) && !!seen.add(key);
+      });
       setMetricItems(unique);
       metricLoaded.current = true;
     } catch (error) {
@@ -217,7 +301,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
         setMetricLoading(false);
       }
     }
-  }, [id]);
+  }, [id, serverSort]);
 
   useEffect(() => () => { metricSequence.current++; }, []);
 
@@ -227,11 +311,27 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     setFollowBusy(false); setFollowError("");
     return () => { mounted.current = false; followVersion.current++; };
   }, [id, accountScope]);
-  useEffect(() => { setProfile(null); setStats(null); }, [id]);
   useEffect(() => {
+    const force = infoReload > 0;
+    if (!force) {
+      const cachedProfile = peekCachedUserProfile(cacheScope, id);
+      const cachedStats = peekCachedUserStats(cacheScope, id);
+      if (cachedProfile && cachedStats) {
+        setProfile(cachedProfile);
+        setStats(cachedStats);
+        setInfoError("");
+        setInfoLoading(false);
+        return;
+      }
+      setProfile(cachedProfile);
+      setStats(cachedStats);
+    }
     let alive = true;
     setInfoLoading(true); setInfoError("");
-    Promise.allSettled([api.user(id), api.userStats(id)]).then(([profileResult, statsResult]) => {
+    Promise.allSettled([
+      fetchCachedUserProfile(cacheScope, id, force),
+      fetchCachedUserStats(cacheScope, id, force),
+    ]).then(([profileResult, statsResult]) => {
       if (!alive) return;
       if (profileResult.status === "fulfilled") setProfile(profileResult.value);
       if (statsResult.status === "fulfilled") setStats(statsResult.value);
@@ -240,7 +340,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
       setInfoLoading(false);
     });
     return () => { alive = false; };
-  }, [id, infoReload]);
+  }, [cacheScope, id, infoReload]);
 
   const allWorksLoaded = metricItems !== null;
   const statusCounts = useMemo(() => metricItems ? {
@@ -288,6 +388,27 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     setWorkStatus(value);
     if (value !== "all" && !metricLoaded.current) void loadAllWorks();
   };
+  const changeOrderSort = (value: string) => {
+    if (value === effectiveOrderSort) return;
+    if (state.scroller.current) state.scroller.current.scrollTop = 0;
+    setOrderSort(value);
+    setMetricVisible(20);
+    // The full-list snapshot was fetched in the old server order; drop it and
+    // fall back to the server order (the local metric menu stays available).
+    metricSequence.current++;
+    metricLoadingRef.current = false;
+    metricLoaded.current = false;
+    setMetricItems(null);
+    setMetricLoading(false);
+    setMetricError("");
+    if (metricSort !== "default") {
+      setMetricSort("default");
+      setMetricDirection("desc");
+    }
+    // The paginated list reloads from page 1 via its reset key; a status
+    // filter still needs the full list, refetched in the new server order.
+    if (workStatus !== "all") void loadAllWorks(value);
+  };
 
   const isOwnProfile = user?.id === id;
   const canFollow = !isOwnProfile && (!capabilities.account || accountFeatures.following);
@@ -305,6 +426,7 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
     const current = () => mounted.current && followVersion.current === version && context.current.id === id && context.current.accountScope === accountScope;
     try {
       await setFollowing(id, on);
+      invalidateUserStatsCache(cacheScope, id);
       if (!current()) return;
       toast(on ? tr("common.followed", profile?.nickname || name || "") : tr("account.unfollowed"), on ? "ok" : "info", "playback-hint");
     } catch (error) {
@@ -361,16 +483,24 @@ function UserContent({ id, name, onBack, wide }: { id: number; name?: string; on
       {profile?.sign && <details className="group mt-3 text-[13px] text-mut"><summary className="cursor-pointer min-h-11 flex items-center gap-2 text-on">{tr("account.creatorBio")}<IChevronDown size={16} className="group-open:rotate-180" /></summary><p className="select-text leading-relaxed whitespace-pre-wrap break-words">{profile.sign}</p></details>}
       <div className="mt-4 mb-2.5 flex items-center gap-2">
         <WorkStatusMenu total={worksTotal} status={workStatus} counts={statusCounts} onChange={changeWorkStatus} />
-        <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
+        {hasListSorts && (
+          <VideoSortMenu className="ml-auto" value="default" direction="desc" onChange={() => {}}
+            serverOptions={listSorts} serverValue={effectiveOrderSort} onServerChange={changeOrderSort} />
+        )}
+        <VideoSortMenu className={hasListSorts ? "" : "ml-auto"} value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
       </div>
       {worksLoading && !works.length ? <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
-        : worksError && !works.length ? <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadWorks")} sub={worksError} action={tr("common.retry")} onAction={() => void (needsAllWorks ? loadAllWorks() : state.loadMore(true))} />
-        : visibleWorks.length ? <Masonry videos={visibleWorks} scopeKey={`user-works:${id}:${metricSort}:${metricDirection}:${workStatus}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: profile?.nickname || name || tr("account.userWorks") })} />
+        : worksError && !works.length ? (
+          <Empty icon={<IGrid size={26} />} title={tr("account.failedToLoadWorks")} sub={worksError} action={tr("common.retry")} onAction={() => void (needsAllWorks ? loadAllWorks() : forceReloadWorks())}>
+            <ErrorRecoveryActions variant="surface" error={worksError} onRetry={() => void (needsAllWorks ? loadAllWorks() : forceReloadWorks())} className="mt-3" />
+          </Empty>
+        )
+        : visibleWorks.length ? <Masonry videos={visibleWorks} scopeKey={`user-works:${id}:${metricSort}:${metricDirection}:${workStatus}${hasListSorts ? `:${effectiveOrderSort}` : ""}`} wide={wide} onOpen={(v, visible) => push(buildCardOpenPage(v, visible, profile?.nickname || name || tr("account.userWorks")))} />
         : <Empty icon={<IGrid size={26} />} title={tr("account.noWorksYet")}
           action={workStatus !== "all" ? tr("common.clearFilter") : tr("common.refresh")}
           onAction={() => {
             if (workStatus !== "all") changeWorkStatus("all");
-            else { setInfoReload(value => value + 1); void state.loadMore(true); }
+            else { setInfoReload(value => value + 1); forceReloadWorks(); }
           }} />}
       {!allWorksLoaded && !needsAllWorks ? (
         <PaginationFeedback state={state} />

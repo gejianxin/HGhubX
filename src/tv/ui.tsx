@@ -16,6 +16,13 @@ import { focusElement, focusables, registerModalElement, useRemoteScope } from "
 /** Propagated by TvApp around each kept-alive tab so offscreen/hidden tabs release decoded cover bitmaps. */
 export const TvTabActiveContext = createContext(true);
 
+/** Callback provided by TvApp to open the remote-friendly LAN cookie sync modal over any page/player. */
+export const TvLanCookieSyncContext = createContext<(() => void) | null>(null);
+
+export function useTvLanCookieSync(): (() => void) | null {
+  return useContext(TvLanCookieSyncContext);
+}
+
 const SUPPORTS_NATIVE_LAZY = typeof HTMLImageElement !== "undefined" && "loading" in HTMLImageElement.prototype;
 
 let sharedCoverObserver: IntersectionObserver | null = null;
@@ -125,25 +132,17 @@ function TvCoverImageLoad({ urls, alt, loading, fallback, adaptive }: {
 }
 
 /** 渲染 TV 端封面，主地址加载失败时按顺序尝试源声明的备选封面。 */
-export function TvCoverImg({ src, fallbacks, alt = "", loading, fallback, adaptive = false, active = true }: {
-  src: string; fallbacks?: readonly string[]; alt?: string; loading?: "lazy" | "eager"; fallback?: ReactNode; adaptive?: boolean; active?: boolean;
+export function TvCoverImg({ src, fallbacks, sourceId, alt = "", loading, fallback, adaptive = false, active = true }: {
+  src: string; fallbacks?: readonly string[]; sourceId?: string | null; alt?: string; loading?: "lazy" | "eager"; fallback?: ReactNode; adaptive?: boolean; active?: boolean;
 }) {
   const tabActive = useContext(TvTabActiveContext);
   if (!active || !tabActive) return <span className="tv-cover-parked" aria-hidden="true" />;
-  const urls = coverCandidates(src, fallbacks);
+  const urls = coverCandidates(src, fallbacks, false, sourceId);
   if (!urls.length) return <>{fallback ?? null}</>;
   return <TvCoverImageLoad key={urls.join("\n")} urls={urls} alt={alt} loading={loading} fallback={fallback} adaptive={adaptive} />;
 }
 
-export const TvCard = memo(function TvCard({
-  content,
-  onOpen,
-  placeholder = false,
-  progress,
-  resumeText,
-  onFocusCard,
-  itemIndex,
-}: {
+type TvCardProps = {
   content: TvContent;
   onOpen: (content: TvContent) => void;
   placeholder?: boolean;
@@ -151,11 +150,20 @@ export const TvCard = memo(function TvCard({
   resumeText?: string;
   onFocusCard?: () => void;
   itemIndex?: number;
-}) {
+  /** Caller already filtered blocked tags; skip per-card contentPreferences subscription & regex work. */
+  preFiltered?: boolean;
+};
+
+const TvCardBody = memo(function TvCardBody({
+  content,
+  onOpen,
+  blocked,
+  progress,
+  resumeText,
+  onFocusCard,
+  itemIndex,
+}: Omit<TvCardProps, "placeholder" | "preFiltered"> & { blocked: boolean }) {
   useLocale();
-  const { blockReason } = useContentPreferences();
-  const blocked = blockReason(content.tags);
-  if (blocked && !placeholder) return null;
   const clamped = !blocked && typeof progress === "number" && Number.isFinite(progress) && progress > 0
     ? Math.max(0, Math.min(1, progress))
     : 0;
@@ -200,6 +208,25 @@ export const TvCard = memo(function TvCard({
       {!blocked && resumeText && <span className="tv-card-resume">{resumeText}</span>}
     </button>
   );
+});
+
+const TvFilteredCard = memo(function TvFilteredCard({
+  placeholder = false,
+  ...rest
+}: Omit<TvCardProps, "preFiltered">) {
+  const { blockReason } = useContentPreferences();
+  const blocked = Boolean(blockReason(rest.content.tags));
+  if (blocked && !placeholder) return null;
+  return <TvCardBody {...rest} blocked={blocked} />;
+});
+
+export const TvCard = memo(function TvCard({
+  preFiltered = false,
+  placeholder = false,
+  ...rest
+}: TvCardProps) {
+  if (preFiltered) return <TvCardBody {...rest} blocked={false} />;
+  return <TvFilteredCard {...rest} placeholder={placeholder} />;
 });
 
 export function TvModal({
@@ -278,24 +305,32 @@ export function TvModal({
   useEffect(() => {
     const body = bodyRef.current;
     if (!body) return;
+    let rafId = 0;
     const measure = () => {
       const hasOverflow = body.scrollHeight > body.clientHeight + 2
         && body.scrollTop + body.clientHeight < body.scrollHeight - 2;
-      setOverflowing(hasOverflow);
+      setOverflowing((prev) => (prev === hasOverflow ? prev : hasOverflow));
+    };
+    const scheduleMeasure = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
     };
     measure();
-    const frame = window.requestAnimationFrame(measure);
-    body.addEventListener("scroll", measure, { passive: true });
+    scheduleMeasure();
+    body.addEventListener("scroll", scheduleMeasure, { passive: true });
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver === "function") {
-      ro = new ResizeObserver(measure);
+      ro = new ResizeObserver(scheduleMeasure);
       ro.observe(body);
     }
-    const mo = new MutationObserver(measure);
+    const mo = new MutationObserver(scheduleMeasure);
     mo.observe(body, { childList: true, subtree: true });
     return () => {
-      window.cancelAnimationFrame(frame);
-      body.removeEventListener("scroll", measure);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      body.removeEventListener("scroll", scheduleMeasure);
       ro?.disconnect();
       mo.disconnect();
     };
@@ -328,6 +363,43 @@ export function TvModal({
   );
 }
 
-export function TvStatus({ busy, error, onRetry, empty }: { busy?: boolean; error?: string; onRetry?: () => void; empty?: string }) {
-  return <div className="tv-status" role="status">{busy ? tr("common.loadingPending") : error || empty}{!busy && error && onRetry && <button data-tv-focus="retry" onClick={onRetry}>{tr("common.retry")}</button>}</div>;
+export function TvStatus({
+  busy,
+  error,
+  needsSiteAccess = false,
+  onRetry,
+  empty,
+}: {
+  busy?: boolean;
+  error?: string;
+  needsSiteAccess?: boolean;
+  onRetry?: () => void;
+  empty?: string;
+}) {
+  const openLanCookieSync = useContext(TvLanCookieSyncContext);
+  const showSyncCookies = Boolean(!busy && error && needsSiteAccess && openLanCookieSync);
+  return (
+    <div className="tv-status" role="status">
+      <span>{busy ? tr("common.loadingPending") : error || empty}</span>
+      {!busy && error && (showSyncCookies || onRetry) && (
+        <span className="tv-status-actions" data-tv-region="tv-status-actions">
+          {showSyncCookies && (
+            <button
+              type="button"
+              className="tv-primary"
+              data-tv-focus="sync-cookies-lan"
+              onClick={openLanCookieSync!}
+            >
+              {tr("tv.syncCookiesFromPhoneOrPc")}
+            </button>
+          )}
+          {onRetry && (
+            <button type="button" data-tv-focus="retry" onClick={onRetry}>
+              {tr("common.retry")}
+            </button>
+          )}
+        </span>
+      )}
+    </div>
+  );
 }

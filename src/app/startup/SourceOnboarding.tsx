@@ -5,10 +5,13 @@ import {
 } from "../../shared/api/api";
 import { formatSourceImportError, formatUserError } from "../../shared/api/errorFormat";
 import { useToast } from "../../shared/model/store";
+import { sourceDisplayName } from "../../shared/model/sourceOrganization";
+import { useSourceOrganization } from "../../shared/model/useSourceOrganization";
 import { Button, Surface, TextArea } from "../../shared/ui/ios/controls";
 import ProjectFeedbackButton from "../../shared/ui/ProjectFeedbackButton";
 import AppUpdateDot from "../../shared/ui/AppUpdateDot";
-import { ILink, IScan, ISettings, Logo } from "../../shared/ui/icons";
+import { IClipboard, IFileText, ILink, IScan, ISettings, Logo } from "../../shared/ui/icons";
+import { LanInterconnectIcon } from "../../features/settings/lan/lanIcons";
 import { formatI18nList, formatNamedError, N_, tr } from "../../shared/i18n";
 import { pasteText } from "../../shared/lib/clipboard";
 import { buildDemoOfflinePackageJson } from "../../shared/lib/demoSource";
@@ -31,6 +34,7 @@ export default function SourceOnboarding({
   onOpenSettings: () => void;
 }) {
   const toast = useToast();
+  const sourceOrganization = useSourceOrganization();
   const updateDescription = useId();
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -199,14 +203,9 @@ export default function SourceOnboarding({
   };
 
   return (
-    <div className="absolute inset-0 bg-bg flex flex-col overflow-y-auto">
+    <div className="absolute inset-0 bg-bg flex flex-col overflow-hidden">
       <div
-        className={`hg-onboarding-topbar shrink-0 flex items-center ${isMobile ? "justify-between" : "justify-end px-4"} py-3`}
-        style={isMobile ? {
-          paddingTop: "calc(var(--sat, 0px) + 12px)",
-          paddingLeft: "calc(16px + var(--sal, 0px))",
-          paddingRight: "calc(16px + var(--sar, 0px))",
-        } : undefined}
+        className={`hg-onboarding-topbar shrink-0 flex items-center ${isMobile ? "is-mobile justify-between" : "justify-end"}`}
       >
         {isMobile && (
           <div className="flex items-center gap-2">
@@ -225,8 +224,8 @@ export default function SourceOnboarding({
         </Button>
       </div>
 
-      <div className={`hg-onboarding-body flex-1 flex ${isMobile ? "is-mobile flex-col items-center" : "justify-center"}`}>
-        <div className="hg-onboarding-inner w-full my-auto">
+      <div className={`hg-onboarding-body flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col items-center ${isMobile ? "is-mobile" : ""}`}>
+        <div className="hg-onboarding-inner w-full my-auto shrink-0">
           <div className="hg-onboarding-hero">
             <div className="hg-onboarding-hero-icon rounded-(--r-md) bg-s2 flex items-center justify-center text-primary shrink-0">
               <ILink size={22} />
@@ -250,17 +249,29 @@ export default function SourceOnboarding({
               </>
             ) : (
               <>
-                <div className="flex flex-wrap items-center justify-end gap-2">
+                <div className={`hg-onboarding-actions ${isMobile ? "is-mobile" : ""}`} data-count={isMobile ? 4 : 3}>
                   <Button
                     variant={isMobile ? "secondary" : undefined}
                     onClick={() => { setLanTarget(null); setLanOpen(true); }}
-                    className={isMobile ? "min-h-11 px-3.5 py-2 rounded-(--r-ctl) text-[12.5px] font-medium inline-flex items-center gap-1.5 pressable" : "h-8 min-h-0 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on inline-flex items-center gap-1.5 pressable"}
+                    className={isMobile ? "hg-onboarding-action rounded-(--r-ctl) text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 pressable" : "hg-onboarding-action h-8 min-h-0 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on inline-flex items-center justify-center gap-1.5 pressable"}
                   >
-                    {tr("lan.quickReceive")}
+                    <LanInterconnectIcon size={14} />
+                    <span>{tr("lan.quickReceive")}</span>
                   </Button>
-                  {isMobile && <Button variant="secondary" onClick={() => setScanOpen(true)} className="min-h-11 px-3.5 py-2 rounded-(--r-ctl) text-[12.5px] font-medium inline-flex items-center gap-1.5 pressable"><IScan size={14} /> {tr("source.scan")}</Button>}
-                  <Button variant={isMobile ? "secondary" : undefined} onClick={pasteClipboard} className={isMobile ? "min-h-11 px-3.5 py-2 rounded-(--r-ctl) text-[12.5px] font-medium pressable" : "h-8 min-h-0 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on pressable"}>{tr("source.paste")}</Button>
-                  <Button variant={isMobile ? "secondary" : undefined} disabled={busy} onClick={() => fileRef.current?.click()} className={isMobile ? "min-h-11 px-3.5 py-2 rounded-(--r-ctl) text-[12.5px] font-medium pressable" : "h-8 min-h-0 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on pressable"}>{tr("source.file")}</Button>
+                  {isMobile && (
+                    <Button variant="secondary" onClick={() => setScanOpen(true)} className="hg-onboarding-action rounded-(--r-ctl) text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 pressable">
+                      <IScan size={14} />
+                      <span>{tr("source.scan")}</span>
+                    </Button>
+                  )}
+                  <Button variant={isMobile ? "secondary" : undefined} onClick={pasteClipboard} className={isMobile ? "hg-onboarding-action rounded-(--r-ctl) text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 pressable" : "hg-onboarding-action h-8 min-h-0 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on inline-flex items-center justify-center gap-1.5 pressable"}>
+                    <IClipboard size={14} />
+                    <span>{tr("source.paste")}</span>
+                  </Button>
+                  <Button variant={isMobile ? "secondary" : undefined} disabled={busy} onClick={() => fileRef.current?.click()} className={isMobile ? "hg-onboarding-action rounded-(--r-ctl) text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 pressable" : "hg-onboarding-action h-8 min-h-0 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on inline-flex items-center justify-center gap-1.5 pressable"}>
+                    <IFileText size={14} />
+                    <span>{tr("source.file")}</span>
+                  </Button>
                   <input ref={fileRef} type="file" accept=".json,.hgsrc,.txt" className="hidden" onChange={(e) => void onFilePick(e.target.files?.[0])} />
                 </div>
                 <TextArea
@@ -324,16 +335,19 @@ export default function SourceOnboarding({
           {state.sources.length > 0 && (
             <Surface className="rounded-(--r-lg) bg-s2 p-3.5 space-y-2">
               <div className="text-[12px] font-semibold text-dim">{tr("i18n.installed")}</div>
-              {state.sources.map((src) => (
-                <div key={src.id} className="flex items-center gap-2 py-1">
-                  <div className="flex-1 min-w-0 text-[13px] font-medium text-on truncate">
-                    {src.name} <span className="text-[11px] text-mut font-mono">v{src.version}</span>
+              {state.sources.map((src) => {
+                const displayName = sourceDisplayName(src, sourceOrganization);
+                return (
+                  <div key={src.id} className="flex items-center gap-2 py-1">
+                    <div className="flex-1 min-w-0 text-[13px] font-medium text-on truncate">
+                      {displayName} <span className="text-[11px] text-mut font-mono">v{src.version}</span>
+                    </div>
+                    <Button disabled={busy} onClick={() => void activateExisting(src.id, displayName)} className={isMobile ? "min-h-11 px-3.5 py-2 rounded-(--r-ctl) bg-primary text-[12.5px] font-medium text-on-primary pressable" : "h-8 min-h-0 px-3.5 rounded-(--r-ctl) bg-primary text-[12px] font-medium text-on-primary pressable"}>
+                      {tr("common.enable")}
+                    </Button>
                   </div>
-                  <Button disabled={busy} onClick={() => void activateExisting(src.id, src.name)} className={isMobile ? "min-h-11 px-3.5 py-2 rounded-(--r-ctl) bg-primary text-[12.5px] font-medium text-on-primary pressable" : "h-8 min-h-0 px-3.5 rounded-(--r-ctl) bg-primary text-[12px] font-medium text-on-primary pressable"}>
-                    {tr("common.enable")}
-                  </Button>
-                </div>
-              ))}
+                );
+              })}
             </Surface>
           )}
         </div>

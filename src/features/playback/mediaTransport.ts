@@ -5,6 +5,7 @@ import { tr } from "../../shared/i18n";
 type PlaybackSource = { engine: "hls.js" | "native"; url: string; route: string };
 
 const DIRECT_MEDIA_EXT_RE = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
+const DIRECT_MEDIA_MIME_RE = /(?:^|[^a-z])video[_/](?:mp4|webm|quicktime|ogg|x-matroska)(?:$|[^a-z])/i;
 const HLS_PLAYLIST_EXT_RE = /\.(?:m3u8|m3u)$/i;
 
 /**
@@ -19,6 +20,8 @@ export function isDirectMediaUrl(src: string, preferDirect = false): boolean {
     }
     if (HLS_PLAYLIST_EXT_RE.test(parsed.pathname)) return false;
     if (DIRECT_MEDIA_EXT_RE.test(parsed.pathname)) return true;
+    const mimeHint = parsed.searchParams.get("mime_type") || parsed.searchParams.get("mime") || parsed.searchParams.get("content_type");
+    if (mimeHint && DIRECT_MEDIA_MIME_RE.test(mimeHint)) return true;
     return preferDirect;
   } catch {
     return false;
@@ -56,15 +59,72 @@ export function releaseMediaElement(video: HTMLVideoElement): void {
   video.load();
 }
 
-/** Native AVFoundation cannot fetch WKURLSchemeHandler's hg:// resources. */
+const FOREGROUND_POOL_EVICT_DELAY_MS = 5_000;
+let foregroundListenerBound = false;
+let hiddenSinceMs: number | null = null;
+
+/** Notify Rust once per real foreground return (>= 5s hidden) so zombie sockets are evicted. */
+export function ensureForegroundTransportListener(): void {
+  if (foregroundListenerBound || typeof document === "undefined") return;
+  foregroundListenerBound = true;
+  hiddenSinceMs = document.hidden ? Date.now() : null;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (hiddenSinceMs === null) hiddenSinceMs = Date.now();
+      return;
+    }
+    const hiddenMs = hiddenSinceMs !== null ? Math.max(0, Date.now() - hiddenSinceMs) : 0;
+    hiddenSinceMs = null;
+    if (
+      hiddenMs >= FOREGROUND_POOL_EVICT_DELAY_MS
+      && typeof window !== "undefined"
+      && "__TAURI_INTERNALS__" in window
+    ) {
+      void invoke("notify_app_foreground", { hiddenMs }).catch(() => {});
+    }
+  }, true);
+}
+
+let verifiedLoopbackOrigin: string | null = null;
+let loopbackOriginListenersBound = false;
+
+function invalidateLoopbackMediaOrigin(): void {
+  verifiedLoopbackOrigin = null;
+}
+
+function ensureLoopbackOriginInvalidation(): void {
+  if (loopbackOriginListenersBound || typeof window === "undefined") return;
+  loopbackOriginListenersBound = true;
+  window.addEventListener("hg:proxy-changed", invalidateLoopbackMediaOrigin);
+  window.addEventListener("hg:line-changed", invalidateLoopbackMediaOrigin);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) invalidateLoopbackMediaOrigin();
+    });
+  }
+}
+
+/**
+ * iOS AVFoundation cannot fetch WKURLSchemeHandler's `hg://` resources, and
+ * HarmonyOS ArkWeb/Chromium ignores `206`/`Content-Range` on non-HTTP schemes
+ * (`hg://`), truncating direct MP4 playback to the first 512 KiB chunk.
+ * Both route native `<video>` through Rust's capability-protected loopback HTTP
+ * origin (`media_http_origin`).
+ */
 export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSource, callbacks: {
   isCurrent: () => boolean;
   onReady: () => void;
   onError: (message: string) => void;
 }) {
   let disposed = false;
+  let attachedOrigin: string | null = null;
+  let detachOriginProbes: (() => void) | null = null;
   const current = () => !disposed && callbacks.isCurrent();
-  const clear = () => releaseMediaElement(video);
+  const clear = () => {
+    detachOriginProbes?.();
+    detachOriginProbes = null;
+    releaseMediaElement(video);
+  };
   clear();
   const attach = (url: string) => {
     if (!current()) return;
@@ -73,19 +133,54 @@ export function connectNativeMedia(video: HTMLVideoElement, source: PlaybackSour
     video.src = url;
     callbacks.onReady();
   };
-  if (platform === "ios") {
-    // Ask only when native playback needs it. Each attempt can retry a failed server start.
-    void invoke<string>("media_http_origin").then(origin => {
-      if (!current()) return;
-      const parsed = new URL(origin);
-      if (!parsed.port || !parsed.href.startsWith(`http://127.0.0.1:${parsed.port}/`)
-        || parsed.pathname === "/" || parsed.search || parsed.hash) {
-        throw new Error("Invalid local media origin");
+  const attachLoopbackOrigin = (origin: string) => {
+    attachedOrigin = origin;
+    const onLive = () => {
+      if (!current() || !attachedOrigin) return;
+      verifiedLoopbackOrigin = attachedOrigin;
+      video.removeEventListener("loadedmetadata", onLive);
+      video.removeEventListener("loadeddata", onLive);
+      video.removeEventListener("canplay", onLive);
+      video.removeEventListener("playing", onLive);
+    };
+    const onErr = () => {
+      if (attachedOrigin && verifiedLoopbackOrigin === attachedOrigin) {
+        invalidateLoopbackMediaOrigin();
       }
-      attach(`${origin.replace(/\/$/, "")}${source.route}`);
-    }).catch(() => {
-      if (current()) callbacks.onError(tr("player.localMediaServiceFailedToStart"));
-    });
+    };
+    video.addEventListener("loadedmetadata", onLive);
+    video.addEventListener("loadeddata", onLive);
+    video.addEventListener("canplay", onLive);
+    video.addEventListener("playing", onLive);
+    video.addEventListener("error", onErr);
+    detachOriginProbes = () => {
+      video.removeEventListener("loadedmetadata", onLive);
+      video.removeEventListener("loadeddata", onLive);
+      video.removeEventListener("canplay", onLive);
+      video.removeEventListener("playing", onLive);
+      video.removeEventListener("error", onErr);
+    };
+    attach(`${origin}${source.route}`);
+  };
+  if (platform === "ios" || platform === "harmony") {
+    ensureLoopbackOriginInvalidation();
+    if (verifiedLoopbackOrigin) {
+      attachLoopbackOrigin(verifiedLoopbackOrigin);
+    } else {
+      // Ask only when native playback needs it. Each attempt can retry a failed server start.
+      void invoke<string>("media_http_origin").then(origin => {
+        if (!current()) return;
+        const parsed = new URL(origin);
+        if (!parsed.port || !parsed.href.startsWith(`http://127.0.0.1:${parsed.port}/`)
+          || parsed.pathname === "/" || parsed.search || parsed.hash) {
+          throw new Error("Invalid local media origin");
+        }
+        attachLoopbackOrigin(origin.replace(/\/$/, ""));
+      }).catch(() => {
+        invalidateLoopbackMediaOrigin();
+        if (current()) callbacks.onError(tr("player.localMediaServiceFailedToStart"));
+      });
+    }
   } else attach(source.url);
   return () => {
     disposed = true;

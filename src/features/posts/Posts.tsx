@@ -4,9 +4,11 @@ import { Loader } from "../../shared/ui/ios/effects";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, cover, fmt, isMobile } from "../../shared/api/api";
 import type { Post, PostCategory } from "../../shared/api/types";
-import { ACTION_TOAST_SLOT, useAccount, useNavigationActions, usePlaybackAudio, usePreferences, useSourceState, useToast } from "../../shared/model/store";
+import { ACTION_TOAST_SLOT, useAccount, useAccountScope, useNavigationActions, usePlaybackAudio, usePreferences, useSourceState, useToast } from "../../shared/model/store";
+import { upsertFavoriteSnapshotEntry } from "../../shared/model/favoriteDetailCache";
 import { copyText } from "../../shared/lib/clipboard";
 import { Empty, Img, PosterGridSkeleton, Sheet } from "../../shared/ui/ui";
+import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { Player, preloadHls } from "../playback";
 import { IBack, IClose, IComment, IDownload, IFireF, IFlame, IHeart, IHeartF, IPlayF, ISearch, IStar, IStarF } from "../../shared/ui/icons";
@@ -17,6 +19,8 @@ import { InplaceSearch, useInplaceSearchShortcut } from "../search/InplaceSearch
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { TagBlockMenu } from "../../shared/ui/TagBlockMenu";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
+import { sourceDisplayName } from "../../shared/model/sourceOrganization";
+import { useSourceOrganization } from "../../shared/model/useSourceOrganization";
 import { usePaginatedList } from "../../shared/lib/usePaginatedList";
 import { useTabSwipe } from "../../shared/ui/hooks/useTabSwipe";
 import { CommentsPanel } from "../feed/Panels";
@@ -24,6 +28,7 @@ import { formatPostTime, postCommentCount, postHot } from "./postData";
 import { tr } from "../../shared/i18n";
 import { isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { LanHandoffIcon } from "../settings/lan/lanIcons";
+import { buildPostsCacheScope, fetchCachedPostCategoryPage1 } from "./postsCache";
 
 const LanHandoffModal = lazy(() => import("../settings/LanHandoffModal"));
 
@@ -36,7 +41,10 @@ function showPostCategory(category: PostCategory) {
 
 export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { push } = useNavigationActions();
-  const { lineEpoch, capabilities } = useSourceState();
+  const { accountScope } = useAccountScope();
+  const { lineEpoch, capabilities, activeSource } = useSourceState();
+  const sourceRev = activeSource ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}` : "";
+  const postsCacheScope = buildPostsCacheScope(sourceRev, accountScope, lineEpoch);
   const handleOpenPost = useCallback((id: number) => push({ kind: "post", id }), [push]);
   const { preferences, blockReason } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
@@ -46,6 +54,7 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
   const [categoriesLoading, setCategoriesLoading] = useState(true);
   const [categoriesErr, setCategoriesErr] = useState("");
   const [categoriesReload, setCategoriesReload] = useState(0);
+  const forcePostPageRef = useRef(false);
   useEffect(() => {
     let alive = true;
     setSelectedRoute("");
@@ -70,19 +79,31 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
         setCategoriesLoading(false);
       });
     return () => { alive = false; };
-  }, [lineEpoch, categoriesReload]);
+  }, [sourceRev, lineEpoch, categoriesReload]);
   const categoriesReady = categories.length > 0 && selectedRoute !== "";
   const { items, page, pages, loading, err, autoLoadPaused, loadMore, scroller: scrollRef, sentinel } = usePaginatedList<Post>({
     enabled: categoriesReady,
     filtering,
     isVisible: (item) => !blockReason(item.tags),
-    resetKey: `${lineEpoch}:${selectedRoute}`,
+    resetKey: `${postsCacheScope}:${selectedRoute}`,
     rootMargin: "240px",
     getId: (item) => item.id,
-    request: (next) => selectedRoute
-      ? api.postCategory(selectedRoute, next, 20, "latest")
-      : Promise.resolve({ items: [] as Post[], pagination: { page: next, pages: 1, size: 20, total: 0 } }),
+    request: (next) => {
+      if (!selectedRoute) {
+        return Promise.resolve({ items: [] as Post[], pagination: { page: next, pages: 1, size: 20, total: 0 } });
+      }
+      if (next === 1) {
+        const force = forcePostPageRef.current;
+        forcePostPageRef.current = false;
+        return fetchCachedPostCategoryPage1(postsCacheScope, selectedRoute, force);
+      }
+      return api.postCategory(selectedRoute, next, 20, "latest");
+    },
   });
+  const forceReloadPosts = useCallback(() => {
+    forcePostPageRef.current = true;
+    void loadMore(true);
+  }, [loadMore]);
   const activeTabIndex = Math.max(0, categories.findIndex((c) => c.route === selectedRoute));
   const tabRailRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -134,7 +155,9 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
         {categoriesLoading ? (
           <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : categoriesErr ? (
-          <Empty icon={<IFireF size={26} />} title={tr("posts.failedToLoadPostCategories")} sub={categoriesErr} action={tr("common.retry")} onAction={() => setCategoriesReload(n => n + 1)} />
+          <Empty icon={<IFireF size={26} />} title={tr("posts.failedToLoadPostCategories")} sub={categoriesErr} action={tr("common.retry")} onAction={() => setCategoriesReload(n => n + 1)}>
+            <ErrorRecoveryActions variant="surface" error={categoriesErr} onRetry={() => setCategoriesReload(n => n + 1)} className="mt-3" />
+          </Empty>
         ) : !categoriesReady ? (
           <Empty icon={<IFireF size={26} />} title={tr("posts.noPostCategoriesYet")} action={tr("common.refresh")} onAction={() => setCategoriesReload(n => n + 1)} />
         ) : items.length ? (
@@ -152,9 +175,11 @@ export function PostsPage({ onBack, wide }: { onBack: () => void; wide: boolean 
         ) : loading ? (
           <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : err ? (
-          <Empty icon={<IFireF size={26} />} title={tr("posts.failedToLoadPosts")} sub={err} action={tr("common.retry")} onAction={() => loadMore(true)} />
+          <Empty icon={<IFireF size={26} />} title={tr("posts.failedToLoadPosts")} sub={err} action={tr("common.retry")} onAction={forceReloadPosts}>
+            <ErrorRecoveryActions variant="surface" error={err} onRetry={forceReloadPosts} className="mt-3" />
+          </Empty>
         ) : (
-          <Empty icon={<IFireF size={26} />} title={tr("posts.noPostsAvailable")} action={tr("common.refresh")} onAction={() => loadMore(true)} />
+          <Empty icon={<IFireF size={26} />} title={tr("posts.noPostsAvailable")} action={tr("common.refresh")} onAction={forceReloadPosts} />
         )}
         <div ref={sentinel} className="h-10" aria-hidden="true" />
         {err && items.length > 0 && (
@@ -181,7 +206,8 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
   const { muted, setMuted, volume } = usePlaybackAudio();
   const { strictSecurity, ambientGlow, balanceVolume, enhanceMode, enhanceStrength, backgroundPlay, autoPip } = usePreferences();
   const { lineEpoch, activeSource, capabilities } = useSourceState();
-  const { accountScope, isLiked, isFav, setLiked, setCollected, actionPending } = useAccount();
+  const sourceOrganization = useSourceOrganization();
+  const { accountScope, user, isLiked, isFav, setLiked, setCollected, actionPending } = useAccount();
   const preferDirect = Boolean(capabilities.playback.mp4 && !capabilities.playback.hls);
   const pictureEnhancement = useMemo(
     () => ({ enabled: enhanceMode === "detail", strength: enhanceStrength }),
@@ -225,6 +251,14 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
   const [reload, setReload] = useState(0);
   const [mediaRetry, setMediaRetry] = useState(0);
   const [mediaError, setMediaError] = useState("");
+  const mediaInteraction = useRef("");
+  const mediaAttemptKey = JSON.stringify([accountScope, lineEpoch, id, reload, mediaRetry]);
+  const retryMedia = (interactive = false) => {
+    if (interactive && active && allowed) {
+      mediaInteraction.current = JSON.stringify([accountScope, lineEpoch, id, reload, mediaRetry + 1]);
+    }
+    setMediaRetry(n => n + 1);
+  };
   const scrollRef = useRef<HTMLDivElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const progressFillRef = useRef<HTMLDivElement>(null);
@@ -341,7 +375,9 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
     /* 已有可播地址时静默刷新：遮罩与错误条只在没有画面时出现。 */
     const silent = latestView.current.segs.length > 0;
     setResolving(!silent); setMediaError("");
-    api.postPlayback(id)
+    const interactive = active && !document.hidden && mediaInteraction.current === mediaAttemptKey;
+    mediaInteraction.current = "";
+    (interactive ? api.postPlayback(id, true) : api.postPlayback(id))
       .then((r) => {
         if (!alive) return;
         const list = (r?.videos || []).map((v) => v?.url || "").filter(Boolean);
@@ -351,7 +387,7 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
       .finally(() => { if (alive) setResolving(false); });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, reload, mediaRetry, allowed, lineEpoch, accountScope]);
+  }, [mediaAttemptKey, allowed]);
 
   // Keep blocked content out of the surface while the host navigates back.
   if (currentPost && blocked) return <div className="absolute inset-0 flex items-center justify-center bg-bg" aria-label={tr("posts.goingBack")}>
@@ -387,7 +423,10 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
         });
       }}>
         {err ? (
-          <Empty icon={<IFireF size={26} />} title={tr("common.loadFailed")} sub={err} action={tr("common.retry")} onAction={() => setReload(n => n + 1)} />
+          <Empty icon={<IFireF size={26} />} title={tr("common.loadFailed")} sub={err} action={tr("common.retry")} onAction={() => setReload(n => n + 1)}>
+            <ErrorRecoveryActions variant="surface" error={err} onRetry={() => setReload(n => n + 1)}
+              recoveryKey={JSON.stringify([id, reload])} className="mt-3" />
+          </Empty>
         ) : !currentPost ? (
           <div className="flex justify-center py-12"><Loader className="w-8 h-8 spinner" /></div>
         ) : (
@@ -399,7 +438,7 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
                   mediaMeta={{
                     title: currentPost.title,
                     artist: currentPost.author?.name || "",
-                    album: activeSource?.name || "",
+                    album: activeSource ? sourceDisplayName(activeSource, sourceOrganization) : "",
                     posterUrl: cover(currentPost.cover),
                     canPrev: seg > 0,
                     canNext: seg < segs.length - 1,
@@ -428,7 +467,16 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
               )}
               {resolving && !src && <div className="absolute inset-0 flex items-center justify-center gap-3 pointer-events-none bg-black/40 text-white"><Loader label={tr("posts.resolvingVideo")} /><span>{tr("posts.resolvingVideoPending")}</span></div>}
             </div>
-            {mediaError && !src && <div role="alert" className={`${gutterClass} flex flex-wrap items-center justify-center gap-3 py-3 text-[13px] text-danger`}><span>{mediaError}</span><Button disabled={resolving} onClick={() => setMediaRetry(n => n + 1)} className="text-primary">{tr("posts.reResolve")}</Button></div>}
+            {mediaError && !src && (
+              <div role="alert" className={`${gutterClass} flex flex-col items-center gap-2 py-3 text-[13px] text-danger`}>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <span>{mediaError}</span>
+                  <Button disabled={resolving} onClick={() => retryMedia(true)} className="text-primary">{tr("posts.reResolve")}</Button>
+                </div>
+                <ErrorRecoveryActions variant="surface" compact disabled={resolving} error={mediaError}
+                  onRetry={() => retryMedia()} onSiteAccessResolved={() => retryMedia()} recoveryKey={mediaAttemptKey} />
+              </div>
+            )}
               {segs.length > 1 && (
                 <div role="group" aria-label={tr("posts.videoParts")} className={`${gutterClass} flex items-center gap-2 py-3 overflow-x-auto`}>
                   {segs.map((_, i) => (
@@ -477,8 +525,17 @@ export function PostDetail({ id, onBack, active = true }: { id: number; onBack: 
                       <span>{likeCount > 0 ? fmt(likeCount) : tr("posts.like")}</span>
                     </Button>
                     <Button aria-pressed={fav} disabled={favBusy} onClick={() => {
-                      void setCollected("post", id, !fav)
-                        .then(() => toast(!fav ? tr("feed.savedToFavorites") : tr("common.removedFromFavorites"), !fav ? "star" : "info", ACTION_TOAST_SLOT))
+                      const nextOn = !fav;
+                      void setCollected("post", id, nextOn)
+                        .then(() => {
+                          if (nextOn) {
+                            upsertFavoriteSnapshotEntry(
+                              { sourceId: activeSource?.id, userId: user?.id ?? null },
+                              { post: currentPost },
+                            );
+                          }
+                          toast(nextOn ? tr("feed.savedToFavorites") : tr("common.removedFromFavorites"), nextOn ? "star" : "info", ACTION_TOAST_SLOT);
+                        })
                         .catch(e => toast(e instanceof Error ? e.message : tr("account.actionFailed"), "info", ACTION_TOAST_SLOT));
                     }} className="ios-filter-pill ios-post-action pressable">
                       {fav ? <IStarF size={15} className="text-amber" /> : <IStar size={15} />}

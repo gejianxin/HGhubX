@@ -25,12 +25,22 @@ pub(super) fn cancel_active_source_calls() {
     ACTIVE_SOURCE_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
+pub(super) async fn probe_http_clearance_recheck(
+    _url: &str,
+    _allowed_origins: &[String],
+    _cookie_origins: &[String],
+    _cookies: std::collections::BTreeMap<String, String>,
+    _learned_ua: Option<&str>,
+) -> Result<bool, String> {
+    Ok(false)
+}
+
 const MAX_STACK_BYTES: usize = 512 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 12;
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
-const MAX_HTML_RESULTS: usize = 200;
+const MAX_HTML_RESULTS: usize = 5000;
 const MAX_REDIRECTS: usize = 5;
 const MAX_EPHEMERAL_KEYS: usize = 16;
 const MAX_LOOP_ITERATIONS: u64 = 2_000_000;

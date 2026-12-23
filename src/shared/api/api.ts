@@ -1,7 +1,7 @@
 import { invoke, type Channel } from "@tauri-apps/api/core";
 import { tracePlayback } from "../diagnostics/playbackDiagnostics";
 import type {
-  AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
+  AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, DanmakuAnimeOption, DanmakuEpisodeOption, DanmakuFetchResult, DanmakuMatchResult, DanmakuServerTestResult, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, SourceCategory, SourcePlaybackCapabilities, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
 } from "./types";
 import type {
   LanConnectResult,
@@ -65,18 +65,22 @@ export const LOCAL = "/hg";
 
 const SAFE_INLINE_IMAGE = /^data:image\/(?:svg\+xml|png|jpeg|webp|gif)(?:;charset=[^;,]+)?(?:;base64)?,/i;
 
-/** 封面：经本地协议加载或解码（离线示例的静态 data:image 内联图直接透传）。 */
-export const cover = (url?: string, _w = 480) =>
-  !url ? "" : SAFE_INLINE_IMAGE.test(url) ? url : `${LOCAL}/img?u=${encodeURIComponent(url)}`;
+/** 封面：经本地协议加载或解码（离线示例的静态 data:image 内联图直接透传）；可选附带源 ID 供跨源收藏应用对应解密与防盗链策略。 */
+export const cover = (url?: string, _w = 480, sourceId?: string | null) => {
+  if (!url) return "";
+  if (SAFE_INLINE_IMAGE.test(url)) return url;
+  const sid = typeof sourceId === "string" ? sourceId.trim() : "";
+  return `${LOCAL}/img?u=${encodeURIComponent(url)}${sid ? `&sid=${encodeURIComponent(sid)}` : ""}`;
+};
 
 /** 按优先顺序生成去重后的封面候选 URL 列表，主地址失败时依次尝试备选地址。 */
-export function coverCandidates(src?: string, fallbacks?: readonly string[], raw = false): string[] {
+export function coverCandidates(src?: string, fallbacks?: readonly string[], raw = false, sourceId?: string | null): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of [src, ...(fallbacks ?? [])]) {
     const trimmed = typeof item === "string" ? item.trim() : "";
     if (!trimmed) continue;
-    const resolved = raw ? trimmed : cover(trimmed);
+    const resolved = raw ? trimmed : cover(trimmed, 480, sourceId);
     if (resolved && !seen.has(resolved)) {
       seen.add(resolved);
       out.push(resolved);
@@ -90,12 +94,60 @@ export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(ur
 
 /* ── 调用封装 ───────────────────────────────────────────── */
 
+const DEBUG_LOG_BATCH_LIMIT = 16;
+const DEBUG_LOG_BATCH_BYTES = 8192;
+const DEBUG_LOG_FLUSH_MS = 200;
+const DEBUG_LOG_URGENT_RE = /^\[(?:error|reject|error-boundary|env)\]/;
+
+let debugLogQueue: string[] = [];
+let debugLogQueueChars = 0;
+let debugLogTimer: ReturnType<typeof setTimeout> | null = null;
+let debugLogLifecycleBound = false;
+
+export function flushDebugLog(): Promise<void> {
+  if (debugLogTimer !== null) {
+    clearTimeout(debugLogTimer);
+    debugLogTimer = null;
+  }
+  if (!debugLogQueue.length) return Promise.resolve();
+  const payload = debugLogQueue.join("\n");
+  debugLogQueue = [];
+  debugLogQueueChars = 0;
+  return invoke("debug_log", { msg: payload }).then(() => undefined, () => undefined);
+}
+
+function ensureDebugLogLifecycle(): void {
+  if (debugLogLifecycleBound || typeof window === "undefined") return;
+  debugLogLifecycleBound = true;
+  window.addEventListener("pagehide", () => { void flushDebugLog(); });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) void flushDebugLog();
+    });
+  }
+}
+
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
-export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() => {});
+export const logLine = (msg: string): Promise<void> => {
+  if (DEBUG_LOG_URGENT_RE.test(msg)) {
+    void flushDebugLog();
+    return invoke("debug_log", { msg }).then(() => undefined, () => undefined);
+  }
+  ensureDebugLogLifecycle();
+  debugLogQueue.push(msg);
+  debugLogQueueChars += msg.length + 1;
+  if (debugLogQueue.length >= DEBUG_LOG_BATCH_LIMIT || debugLogQueueChars >= DEBUG_LOG_BATCH_BYTES) {
+    return flushDebugLog();
+  }
+  if (debugLogTimer === null) {
+    debugLogTimer = setTimeout(() => { void flushDebugLog(); }, DEBUG_LOG_FLUSH_MS);
+  }
+  return Promise.resolve();
+};
 
 /** 只读命令：链路抖动时可以安全重试一次；写操作绝不重试（避免重复提交） */
 const READ_ONLY = new Set([
-  "api_me", "api_account_history", "api_feed", "api_original_videos", "api_category", "api_rank", "api_search",
+  "api_me", "api_account_history", "api_feed", "api_original_videos", "api_category", "api_categories", "api_rank", "api_search",
   "api_posts", "api_post", "api_post_comments", "api_video", "api_play", "api_comments",
   "api_topics", "api_topic", "api_tags", "api_hot_tags", "api_tag_videos", "api_search_hot",
   "api_post_playback", "api_post_categories", "api_post_category", "api_post_tag", "api_related", "api_following", "api_user", "api_user_stats", "api_user_videos", "api_popular_authors",
@@ -123,7 +175,13 @@ function makeApiError(classified: ClassifiedApiError): ApiCallError {
   err.code = classified.code;
   err.reasonCode = classified.reasonCode;
   err.networkish = classified.networkish;
+  if (classified.needsSiteAccess) err.needsSiteAccess = true;
   return err;
+}
+
+function apiDiagnostic(cmd: string, error: ClassifiedApiError) {
+  const status = error.status !== null && /^[1-5]\d{2}$/.test(error.status) ? error.status : null;
+  return { cmd, code: error.code, status, networkish: error.networkish, needs_site_access: error.needsSiteAccess === true };
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -139,16 +197,16 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
       throw makeApiError(first);
     }
     const switchedMidCall = sourceChangeEpoch !== startSourceEpoch;
-    // 完整底层原因写入 debug.log；诊断日志记录代号与脱敏摘要；界面统一展示代号与原因
-    logLine(`[api] ${cmd} [${first.code}] → ${typeof e === "string" ? e : first.logSummary}`);
-    tracePlayback("api.fail", { cmd, code: first.code, err: first.logSummary, status: first.status, networkish: first.networkish });
+    // 两种日志只记录固定分类；请求方仍收到原有的用户提示和错误属性。
+    logLine(`[api] ${cmd} [${first.code}] failed`);
+    tracePlayback("api.fail", apiDiagnostic(cmd, first));
     if (!switchedMidCall) {
       notifyNet({ ok: false, cmd, msg: first.message, networkish: first.networkish || first.status === "403" });
     }
     // 线路可能正被自动切走：给切换留一点时间，只读请求重试一次，用户就不用看见这条错误
-    if (first.networkish && READ_ONLY.has(cmd) && !switchedMidCall) {
+    if (first.networkish && READ_ONLY.has(cmd) && !switchedMidCall && args?.interactive !== true) {
       logLine(`[api] ${cmd} [${first.code}] transient network error, retrying once in 1.2s`);
-      tracePlayback("api.retry", { cmd, code: first.code, err: first.logSummary });
+      tracePlayback("api.retry", apiDiagnostic(cmd, first));
       await new Promise((r) => setTimeout(r, 1200));
       if (sourceChangeEpoch !== startSourceEpoch) {
         throw makeApiError(classifyApiError("SRC_CANCELLED"));
@@ -164,8 +222,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
         if (second.code === "SRC_CANCELLED") {
           throw makeApiError(second);
         }
-        logLine(`[api] ${cmd} [${second.code}] retry failed → ${typeof e2 === "string" ? e2 : second.logSummary}`);
-        tracePlayback("api.retry_failed", { cmd, code: second.code, err: second.logSummary, status: second.status });
+        logLine(`[api] ${cmd} [${second.code}] retry failed`);
+        tracePlayback("api.retry_failed", apiDiagnostic(cmd, second));
         throw makeApiError(second);
       }
     }
@@ -236,6 +294,8 @@ export const api = {
       pending_migration_identity?: { origin: string; user_id: number } | null;
     }>("app_boot"),
   securitySet: (strict: boolean) => call<boolean>("security_set", { strict }),
+  /** 同步 VOD HLS 插播广告过滤开关到媒体层；Rust 侧会同时递增 PL_CACHE 代次。 */
+  hlsAdFilterSet: (enabled: boolean) => call<boolean>("hls_ad_filter_set", { enabled }),
   login: (
     username: string,
     password: string,
@@ -289,10 +349,14 @@ export const api = {
 
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
   topics: () => call<{ items: TopicCard[] }>("api_topics"),
-  topic: (slug: string, page = 1, size = 20) => call<TopicDetail>("api_topic", { slug, page, size }),
+  /** `sort` is the optional list sort key (`catalog.sorts`); omitted when the source declares none. */
+  topic: (slug: string, page = 1, size = 20, sort?: string) =>
+    call<TopicDetail>("api_topic", { slug, page, size, ...(sort ? { sort } : {}) }),
   tags: () => call<{ categories: TagGroup[] }>("api_tags"),
   hotTags: () => call<{ items: HotTagItem[] }>("api_hot_tags"),
-  tagVideos: (tag: string, page = 1, size = 20, sort: "latest" | "hot" = "latest") =>
+  /** Runtime categories; `supported: false` when the plugin does not implement `categories()`. */
+  categories: () => call<{ items: SourceCategory[]; supported?: boolean }>("api_categories"),
+  tagVideos: (tag: string, page = 1, size = 20, sort: string = "latest") =>
     call<Paged<VideoCard>>("api_tag_videos", { tag, page, size, sort }),
   postTag: (tag: string, page = 1, size = 20) =>
     call<Paged<Post>>("api_post_tag", { tag, page, size }),
@@ -325,10 +389,12 @@ export const api = {
     call<Paged<Post>>("api_posts", { page, size, sort: sort ?? null }),
   post: (id: number) => call<Post & { content?: string; video_url?: string }>("api_post", { id }),
   /** 帖子视频：详情里 video_url 为空时，由 playback 接口下发地址（可能多段）。 */
-  postPlayback: (id: number) => call<{ mode?: number; videos?: { index: number; url: string }[] }>("api_post_playback", { id }),
+  postPlayback: (id: number, interactive = false) =>
+    call<{ mode?: number; videos?: { index: number; url: string }[] }>("api_post_playback", interactive ? { id, interactive } : { id }),
 
   video: (id: number) => call<Detail>("api_video", { id }),
-  play: (id: number, ep: number) => call<PlayInfo>("api_play", { id, ep }),
+  play: (id: number, ep: number, interactive = false) =>
+    call<PlayInfo>("api_play", interactive ? { id, ep, interactive } : { id, ep }),
 
   comments: (id: number, ep: number, page = 1, size = 20) =>
     call<CommentPage>("api_comments", { id, ep, page, size }),
@@ -369,10 +435,14 @@ export const api = {
     call<Paged<Post>>("api_post_category", { route, page, size, sort: sort ?? null }),
   related: (id: number) => call<{ items: VideoCard[] }>("api_related", { id }),
   following: (page = 1, size = 20) => call<Paged<VideoCard>>("api_following", { page, size }),
-  popularAuthors: (page = 1, size = 100) => call<UserDirectory>("api_popular_authors", { page, size }),
+  /** `sort` is the declared `catalog.authorSorts` default key; omitted when the source declares none. */
+  popularAuthors: (page = 1, size = 100, sort?: string) =>
+    call<UserDirectory>("api_popular_authors", { page, size, ...(sort ? { sort } : {}) }),
   user: (id: number) => call<UserProfile>("api_user", { id }),
   userStats: (id: number) => call<{ user_id: number; like_count: number; following: number; followers: number; video_count: number; post_count: number }>("api_user_stats", { id }),
-  userVideos: (id: number, page = 1, size = 20) => call<Paged<VideoCard>>("api_user_videos", { id, page, size }),
+  /** `sort` is the optional list sort key (`catalog.sorts`); omitted when the source declares none. */
+  userVideos: (id: number, page = 1, size = 20, sort?: string) =>
+    call<Paged<VideoCard>>("api_user_videos", { id, page, size, ...(sort ? { sort } : {}) }),
   like: (id: number, ep: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_like", { id, ep, on, ...accountIdentityArgs(identity) }),
   collect: (id: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_collect", { id, on, ...accountIdentityArgs(identity) }),
   follow: (uid: number, on: boolean, identity?: AccountIdentity) => call<unknown>("api_follow", { uid, on, ...accountIdentityArgs(identity) }),
@@ -428,6 +498,16 @@ export const api = {
     call<InstalledSourceSummary>("source_import", { input, activate }),
   sourceResolveImport: (input: string, activate = false) =>
     call<SourceResolveResult>("source_resolve_import", { input, activate }),
+  sourcePreviewImport: (input: string) =>
+    call<SourceImportPreview>("source_preview_import", { input }),
+  sourceCommitPreview: (previewId: string, selectedIds?: string[] | null, activate = false) =>
+    call<SourceResolveResult>("source_commit_preview", {
+      previewId,
+      selectedIds: selectedIds ?? null,
+      activate,
+    }),
+  sourceDiscardPreview: (previewId: string) =>
+    call<void>("source_discard_preview", { previewId }),
   sourceResolveFileImport: (id: string, activate = false) =>
     call<SourceResolveResult>("source_resolve_file_import", { id, activate }),
   sourceImportSubscription: (items: SubscriptionSiteInput[], activateFirst = true) =>
@@ -447,9 +527,33 @@ export const api = {
   sourceCheckUpdate: (id: string) => call<SourceUpdateOutcome>("source_check_update", { id }),
   sourceTest: (id: string, query?: string) =>
     call<SourceTestOutcome>("source_test", { id, query: query ?? null }),
+  sourceCookieStatus: (id: string) =>
+    call<SourceCookieStatus>("source_cookie_status", { id }),
+  sourceCookieListAll: () =>
+    call<SourceCookieOverviewItem[]>("source_cookie_list_all"),
+  sourceImportCookies: (id: string, raw: string) =>
+    call<SourceCookieStatus>("source_import_cookies", { id, raw }),
+  sourceClearCookies: (id: string, origin?: string | null) =>
+    call<SourceCookieStatus>("source_clear_cookies", { id, origin: origin ?? null }),
+  sourceClearAllCookies: () =>
+    call<void>("source_clear_all_cookies"),
+  sourceVerifySite: (id: string) =>
+    call<SourceSiteVerifyResult>("source_verify_site", { id }),
+  sourceSessions: (): Promise<Record<string, SourceSessionSummary>> =>
+    invoke<Record<string, SourceSessionSummary>>("source_sessions").catch(() => ({})),
+  sourceVideoDetail: (sourceId: string, id: number): Promise<Detail> =>
+    invoke<Detail>("source_video_detail", { sourceId, id }),
+  sourcePostDetail: (sourceId: string, id: number): Promise<Post> =>
+    invoke<Post>("source_post_detail", { sourceId, id }),
+  sourceSearch: <T = VideoCard>(sourceId: string, q: string, page = 1, size = 20, kind?: "video" | "post"): Promise<Paged<T>> =>
+    invoke<Paged<T>>("source_search", { sourceId, q, page, size, kind: kind ?? null }),
+  browserVerifyFocus: () => invoke<void>("browser_verify_focus"),
+  browserVerifyCancel: () => invoke<void>("browser_verify_cancel"),
+  browserVerifyConfirm: () => invoke<boolean>("browser_verify_confirm"),
+  browserVerifyReload: () => invoke<boolean>("browser_verify_reload"),
+  browserVerifyBounds: (x: number, y: number, width: number, height: number) =>
+    invoke<void>("browser_verify_bounds", { x, y, width, height }),
   sourceTakeDeepLink: () => call<string | null>("source_take_deep_link"),
-  sourceOpenBrowser: (sourceId: string, labels: SourceBrowserLabels) =>
-    call<SourceBrowserLaunch>("source_open_browser", { sourceId, labels }),
   sourceBrowserFetchComplete: (requestId: string, token: string, result: BrowserFetchBridgeResult) =>
     call<void>("source_browser_fetch_complete", { requestId, token, result }),
   sourceLanPushStart: async () => {
@@ -477,6 +581,7 @@ export const api = {
     call<TvBidirectionalSyncResult>("tv_peer_pair_code", { ip, port, code, phoneName, includeSource, sync: sync ?? null }),
   tvPeerSync: (pairId: string, ipOverride?: string | null, portOverride?: number | null, includeSource = true, sync?: TvSyncData | null) =>
     call<TvBidirectionalSyncResult>("tv_peer_sync", { pairId, ipOverride: ipOverride ?? null, portOverride: portOverride ?? null, includeSource, sync: sync ?? null }),
+  scanQrNative: () => invoke<NativeQrScanResult>("scan_qr_native"),
 
   /* 局域网互联 v2（跨端对称发现、加密握手、多源传输、分源片库同步与跨屏接力） */
   lanSessionStart: async (opts: {
@@ -538,14 +643,17 @@ export const api = {
   lanPushSources: (
     sessionId: string,
     sourceIds: string[],
-    opts?: { overwriteConflicts?: boolean | null; activateFirstIfNone?: boolean | null },
+    opts?: { overwriteConflicts?: boolean | null; activateFirstIfNone?: boolean | null; includeCookies?: boolean | null },
   ) =>
     call<LanSourceTransferReport>("lan_push_sources", {
       sessionId,
       sourceIds,
       overwriteConflicts: opts?.overwriteConflicts ?? null,
       activateFirstIfNone: opts?.activateFirstIfNone ?? null,
+      includeCookies: opts?.includeCookies ?? null,
     }),
+  lanPushSourceCookies: (sessionId: string, sourceId: string) =>
+    call<LanCookiePushReport>("lan_push_source_cookies", { sessionId, sourceId }),
   lanPullSources: (
     sessionId: string,
     sourceIds: string[],
@@ -598,6 +706,72 @@ export const api = {
   i18nListInstalled: () => call<I18nInstalledPack[]>("i18n_list_installed"),
   i18nReadPack: (locale: string) => call<I18nLoadedPack>("i18n_read_pack", { locale }),
   i18nRemovePack: (locale: string) => call<I18nInstalledPack[]>("i18n_remove_pack", { locale }),
+  danmakuTestServer: (opts: { serverUrl: string; token?: string | null; allowLocalHttp?: boolean }) =>
+    invoke<DanmakuServerTestResult>("danmaku_test_server", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+    }),
+  danmakuSearch: (opts: { serverUrl: string; token?: string | null; allowLocalHttp?: boolean; keyword: string }) =>
+    invoke<DanmakuAnimeOption[]>("danmaku_search", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      keyword: opts.keyword,
+    }),
+  danmakuBangumi: (opts: { serverUrl: string; token?: string | null; allowLocalHttp?: boolean; animeId: string }) =>
+    invoke<DanmakuEpisodeOption[]>("danmaku_bangumi", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      animeId: opts.animeId,
+    }),
+  danmakuMatch: (opts: {
+    serverUrl: string;
+    token?: string | null;
+    allowLocalHttp?: boolean;
+    title: string;
+    episode?: number | null;
+    episodeTitle?: string | null;
+    totalEpisodes?: number | null;
+  }) =>
+    invoke<DanmakuMatchResult>("danmaku_match", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      title: opts.title,
+      episode: opts.episode ?? null,
+      episodeTitle: opts.episodeTitle ?? null,
+      totalEpisodes: opts.totalEpisodes ?? null,
+    }),
+  danmakuFetchComments: (opts: {
+    serverUrl: string;
+    token?: string | null;
+    allowLocalHttp?: boolean;
+    episodeId: string;
+    chConvert?: number;
+  }) =>
+    invoke<DanmakuFetchResult>("danmaku_fetch_comments", {
+      serverUrl: opts.serverUrl,
+      token: opts.token ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+      episodeId: opts.episodeId,
+      chConvert: opts.chConvert ?? 0,
+    }),
+  danmakuFetchUrl: (opts: { url: string; headers?: Record<string, string> | null; allowLocalHttp?: boolean }) =>
+    invoke<DanmakuFetchResult>("danmaku_fetch_url", {
+      url: opts.url,
+      headers: opts.headers ?? null,
+      allowLocalHttp: Boolean(opts.allowLocalHttp),
+    }),
+  danmakuSourceFetch: (id: number, ep: number) =>
+    invoke<DanmakuFetchResult | null>("danmaku_source_fetch", { id, ep }),
+};
+
+export type NativeQrScanResult = {
+  outcome: "ok" | "cancelled" | "unavailable" | "busy" | "error";
+  value?: string | null;
+  detail?: string | null;
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
@@ -723,8 +897,10 @@ export type CatalogShortcut = {
 export type SourceCatalogConfig = {
   shortcuts?: CatalogShortcut[];
   channels?: CatalogChannel[];
-  /** List sort options shown in the channel sort menu; undeclared sources keep the local metric menu. */
+  /** List sort options shown in the channel/tag/author-profile/topic sort menus; undeclared sources keep the local metric menu. */
   sorts?: CatalogSort[];
+  /** Declaring author sorts keeps the directory in the source's returned order (default key is passed as `sort`); no sort menu is rendered. */
+  authorSorts?: CatalogSort[];
 };
 
 export type SourceLinksConfig = {
@@ -841,7 +1017,7 @@ export type SourceCapabilities = {
   search: boolean;
   catalog: { categories: boolean; topics?: boolean; tags: boolean; rankings: boolean; authors?: boolean };
   detail: { episodes: boolean; related: boolean; comments: boolean };
-  playback: { hls: boolean; mp4: boolean; subtitles: boolean };
+  playback: SourcePlaybackCapabilities;
   posts: boolean;
   account: boolean;
   lines: boolean;
@@ -875,18 +1051,18 @@ export type SourceStateSnapshot = {
   sources: InstalledSourceSummary[];
 };
 
-export type SourceBrowserLabels = {
-  back: string;
-  reload: string;
-  close: string;
-};
-
-export type SourceBrowserLaunch = {
-  mode: "native" | "android_bridge" | string;
-  url?: string;
-  title?: string;
-  allowedOrigins?: string[];
-};
+export function hasBrowsableSourceOrigin(origins: readonly string[] | null | undefined): boolean {
+  if (!origins || origins.length === 0) return false;
+  for (const raw of origins) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("https://") && !lower.startsWith("https://*.")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export type BrowserFetchBridgeResult = {
   ok: boolean;
@@ -895,6 +1071,7 @@ export type BrowserFetchBridgeResult = {
   value?: string;
   loadSeq?: number;
   userCancelled?: boolean;
+  userConfirmed?: boolean;
   hiddenOnNav?: boolean;
   cookies: Record<string, string>;
   error?: string;
@@ -914,6 +1091,53 @@ export type SourceTestOutcome = {
   itemCount: number;
   sampleTitle?: string | null;
   error?: string | null;
+};
+
+export type SourceCookieOriginSummary = {
+  origin: string;
+  count: number;
+  cookieNames: string[];
+  hasClearance: boolean;
+  source: "browser" | "manual" | "auto" | "lan" | string;
+  updatedAt: number;
+};
+
+export type SourceCookieStatus = {
+  cookieCount: number;
+  manualCount: number;
+  clearanceCount: number;
+  hasClearance: boolean;
+  hasLearnedUa: boolean;
+  preferBrowser: boolean;
+  updatedAt?: number | null;
+  origins?: SourceCookieOriginSummary[];
+};
+
+export type SourceCookieOverviewItem = {
+  sourceId: string;
+  sourceName: string;
+  status: SourceCookieStatus;
+};
+
+export type SourceCookiesUpdatedEvent = {
+  sourceId: string | null;
+  sourceName?: string | null;
+  fromLan: boolean;
+  fromName?: string | null;
+  cookieCount: number;
+  originCount?: number;
+};
+
+export type LanCookiePushReport = {
+  sourceId: string;
+  cookieCount: number;
+  originCount: number;
+};
+
+export type SourceSiteVerifyResult = {
+  verified: boolean;
+  nativeVerified: boolean;
+  status: SourceCookieStatus;
 };
 
 export type SubscriptionSitePreview = {
@@ -938,6 +1162,36 @@ export type BundleImportFailure = {
   name: string;
   error: string;
 };
+
+export type SourcePreviewInstallStatus = "new" | "upgrade" | "same" | "downgrade" | "conflict";
+
+export type SourcePreviewItem = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  origins: string[];
+  networkMode?: "http" | "browser";
+  capabilities: SourceCapabilities;
+  signature: { status: "trusted" | "self_signed" | "unsigned" | string; keyId: string; fingerprint: string };
+  codeBytes: number;
+  hasUpdateUrls: boolean;
+  installStatus: SourcePreviewInstallStatus;
+  installedVersion?: string | null;
+  installedActive: boolean;
+};
+
+export type SourceImportPreview =
+  | { kind: "single"; previewId: string; sourceHost?: string | null; item: SourcePreviewItem }
+  | {
+      kind: "bundle";
+      previewId: string;
+      sourceHost?: string | null;
+      items: SourcePreviewItem[];
+      invalid: { id: string; name: string; error: string }[];
+    }
+  | { kind: "subscription"; sourceHost?: string | null; preview: SubscriptionPreview };
 
 export type SourceResolveResult =
   | { kind: "imported"; summary: InstalledSourceSummary }
@@ -1165,6 +1419,11 @@ export type I18nDownloadProgress = {
   downloaded: number;
   total: number | null;
   percent: number | null;
+};
+
+export type SourceSessionSummary = {
+  userId: number;
+  origin: string;
 };
 
 /** `https://a.b/c` → `a.b`（线路展示用） */

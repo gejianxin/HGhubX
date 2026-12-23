@@ -109,42 +109,115 @@ let state: Snapshot = {
 };
 const listeners = new Set<() => void>();
 const session = globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+const MAX_PENDING_ENTRIES = 512;
+const MAX_WRITE_ENTRIES = 128;
+const MAX_ENTRY_BYTES = 8192;
+const FLUSH_INTERVAL_MS = 250;
+const sharedTextEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+type QueuedEntry = { order: number; entry: Entry };
+type PendingWrite = { firstOrder: number; done: Promise<boolean> };
 let init: Promise<void> | undefined;
-let queue: Entry[] = [];
+const queue: QueuedEntry[] = [];
+let lastOrder = 0;
+let dropped: { firstOrder: number; count: number; unconfirmedCount: number } | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
-let writing: Promise<void> = Promise.resolve();
+let writing: PendingWrite | undefined;
 let nextPlayer = 0;
 function publish(next: Partial<Snapshot>) {
   state = { ...state, ...next };
   listeners.forEach(fn => fn());
 }
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
+export const subscribePlaybackLog = subscribe;
 export const usePlaybackLog = () => useSyncExternalStore(subscribe, () => state);
 export const playbackLogEnabled = () => state.enabled && !state.pending && !state.error;
 
+function noteDrop(order: number, count = 1, unconfirmedCount = 0) {
+  if (!dropped) dropped = { firstOrder: order, count, unconfirmedCount };
+  else {
+    dropped.firstOrder = Math.min(dropped.firstOrder, order);
+    dropped.count = Math.min(Number.MAX_SAFE_INTEGER, dropped.count + count);
+    dropped.unconfirmedCount = Math.min(Number.MAX_SAFE_INTEGER, dropped.unconfirmedCount + unconfirmedCount);
+  }
+}
+
+function scheduleFlush() {
+  if (timer !== undefined || writing || (!queue.length && !dropped) || !playbackLogEnabled()) return;
+  timer = setTimeout(() => { void flushPlaybackLog(); }, FLUSH_INTERVAL_MS);
+}
+
+function traceData(event: string, data: Data): Data {
+  const safe = { ...data };
+  delete safe.err;
+  delete safe.msg;
+  delete safe.id;
+  delete safe.video_id;
+  delete safe.post_id;
+  if (event === "navigation.change" && Array.isArray(safe.stack)) {
+    // Page keys may encode search terms or source IDs. Only log recent page kinds.
+    safe.stack = safe.stack.slice(-16).map((item: Data) => ({ page: item?.page }));
+  }
+  return safe;
+}
+
 export function tracePlayback(event: string, data: Data = {}) {
   if (!playbackLogEnabled()) return;
-  // Bounded batches; sustained dragging must not create unlimited IPC or disk work.
-  if (queue.length >= 512) {
-    queue.splice(0, queue.length - 510);
-    queue.unshift({ event: "queue.dropped", data: { session } });
+  const order = ++lastOrder;
+  try {
+    const json = JSON.stringify({ ...traceData(event, data), session, at: new Date().toISOString(), mono_ms: Math.round(performance.now()) });
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(event) || json.length > MAX_ENTRY_BYTES
+      || (sharedTextEncoder && sharedTextEncoder.encode(json).length > MAX_ENTRY_BYTES)) {
+      noteDrop(order);
+    } else {
+      if (queue.length === MAX_PENDING_ENTRIES) noteDrop(queue.shift()!.order);
+      queue.push({ order, entry: { event, data: JSON.parse(json) as Data } });
+    }
+  } catch {
+    noteDrop(order);
   }
-  queue.push({ event, data: { ...data, session, at: new Date().toISOString(), mono_ms: Math.round(performance.now()) } });
-  if (!timer) timer = setTimeout(() => { void flushPlaybackLog(); }, 250);
+  scheduleFlush();
+}
+
+function writeNextBatch(cutoff: number): PendingWrite | undefined {
+  const report = dropped && dropped.firstOrder <= cutoff ? dropped : undefined;
+  const firstOrder = Math.min(report?.firstOrder ?? Infinity, queue[0]?.order ?? Infinity);
+  if (firstOrder > cutoff) return;
+
+  const batch: Entry[] = [];
+  if (report) {
+    dropped = undefined;
+    batch.push({
+      event: "queue.dropped",
+      data: { session, count: report.count, unconfirmed_count: report.unconfirmedCount },
+    });
+  }
+  const slots = MAX_WRITE_ENTRIES - batch.length;
+  let count = 0;
+  while (count < slots && count < queue.length && queue[count].order <= cutoff) count++;
+  for (const { entry } of queue.splice(0, count)) batch.push(entry);
+
+  const done = Promise.resolve().then(() => playbackLogApi.write(batch)).then(
+    () => true,
+    () => {
+      // The native write may have partially succeeded. Report the unconfirmed
+      // count instead of replaying records and possibly duplicating them.
+      noteDrop(firstOrder, report?.count ?? 0, count + (report?.unconfirmedCount ?? 0));
+      publish({ error: tr("diag.failedToWriteDiagnosticLogCheck") });
+      return false;
+    },
+  ).finally(() => { writing = undefined; });
+  return writing = { firstOrder, done };
 }
 
 export async function flushPlaybackLog() {
   clearTimeout(timer); timer = undefined;
-  const entries = queue; queue = [];
-  if (!entries.length) {
-    try { await writing; } catch { /* handled by original writer */ }
-    return;
+  // An explicit flush waits for existing records, not a producer that keeps logging after it.
+  const cutoff = lastOrder;
+  while (true) {
+    const batch = writing ?? writeNextBatch(cutoff);
+    if (!batch || batch.firstOrder > cutoff || !(await batch.done)) break;
   }
-  writing = writing.catch(() => {}).then(async () => {
-    for (let i = 0; i < entries.length; i += 128) await playbackLogApi.write(entries.slice(i, i + 128));
-  });
-  try { await writing; }
-  catch { publish({ error: tr("diag.failedToWriteDiagnosticLogCheck") }); }
+  scheduleFlush();
 }
 
 export function initPlaybackLog() {
@@ -158,7 +231,10 @@ export async function refreshPlaybackLogStatus() {
   if (state.pending) return;
   try {
     const saved = await playbackLogApi.status();
-    if (!state.pending) publish({ ...normalizeStatus(saved), ready: true });
+    if (!state.pending) {
+      publish({ ...normalizeStatus(saved), ready: true });
+      scheduleFlush();
+    }
   } catch { /* keep last known snapshot on background status refresh */ }
 }
 
@@ -191,8 +267,10 @@ export async function clearPlaybackLog(): Promise<ClearPlaybackLogResult> {
   try {
     // Discard buffered unsent entries and wait for any in-flight write so cleared files stay empty.
     clearTimeout(timer); timer = undefined;
-    queue = [];
-    await writing.catch(() => {});
+    queue.length = 0;
+    dropped = undefined;
+    await writing?.done;
+    dropped = undefined;
     const res = await playbackLogApi.clear();
     const status = normalizeStatus(res.status);
     publish({ ...status, pending: false });
@@ -334,14 +412,27 @@ function isLocalMediaWrapper(url: URL) {
     || (url.hostname === "127.0.0.1" && (/^\/([0-9a-f]{64}\/)?(img|hls|seg)$/.test(url.pathname)));
 }
 
+const MEDIA_RESOURCE_CACHE_MAX = 128;
+const mediaResourceCache = new Map<string, string>();
+
 export function mediaResource(raw: string) {
+  const cached = mediaResourceCache.get(raw);
+  if (cached !== undefined) return cached;
+  let target = raw;
   try {
     const url = new URL(raw);
-    if (isLocalMediaWrapper(url)) raw = url.searchParams.get("u") || raw;
+    if (isLocalMediaWrapper(url)) target = url.searchParams.get("u") || raw;
   } catch { /* still fingerprint invalid targets without logging their contents */ }
   let hash = 2166136261;
-  for (const b of new TextEncoder().encode(raw)) hash = Math.imul(hash ^ b, 16777619) >>> 0;
-  return `r${hash.toString(16).padStart(8, "0")}`;
+  const bytes = sharedTextEncoder ? sharedTextEncoder.encode(target) : Array.from(target, ch => ch.charCodeAt(0) & 0xff);
+  for (let i = 0; i < bytes.length; i += 1) hash = Math.imul(hash ^ bytes[i], 16777619) >>> 0;
+  const id = `r${hash.toString(16).padStart(8, "0")}`;
+  if (mediaResourceCache.size >= MEDIA_RESOURCE_CACHE_MAX) {
+    const oldest = mediaResourceCache.keys().next().value;
+    if (oldest !== undefined) mediaResourceCache.delete(oldest);
+  }
+  mediaResourceCache.set(raw, id);
+  return id;
 }
 
 /**
@@ -379,15 +470,22 @@ export function mediaSnapshot(v: HTMLVideoElement, hls?: Hls | null) {
 export function usePlayerDiagnostics(
   videoRef: RefObject<HTMLVideoElement | null>,
   hlsRef: RefObject<Hls | null>,
-  context: Data & { active: boolean },
+  context: Data & { active: boolean; sourceUrl?: string },
   sampleVideoFrames: boolean,
 ) {
   const id = useRef<string>("");
   if (!id.current) id.current = `player-${++nextPlayer}`;
   const current = useRef(context); current.current = context;
+  const resolveContext = (): Data => {
+    const { sourceUrl, ...rest } = current.current;
+    if (rest.resource === undefined && typeof sourceUrl === "string") {
+      rest.resource = mediaResource(sourceUrl);
+    }
+    return rest;
+  };
   const snapshot = () => {
     const v = videoRef.current;
-    return { player: id.current, ...current.current, ...(v ? mediaSnapshot(v, hlsRef.current) : {}) };
+    return { player: id.current, ...resolveContext(), ...(v ? mediaSnapshot(v, hlsRef.current) : {}) };
   };
   const trace = (event: string, data: Data = {}) => {
     if (!playbackLogEnabled()) return;
@@ -424,7 +522,7 @@ export function usePlayerDiagnostics(
     let timeoutReported = 0;
     const emit = (event: string, data: Data = {}) => {
       if (playbackLogEnabled()) {
-        try { tracePlayback(event, { player: id.current, ...current.current, ...mediaSnapshot(v, hlsRef.current), ...data }); } catch { /* detached or changing ranges */ }
+        try { tracePlayback(event, { player: id.current, ...resolveContext(), ...mediaSnapshot(v, hlsRef.current), ...data }); } catch { /* detached or changing ranges */ }
       }
     };
     const finish = (method: string, frameTime?: number) => {
@@ -516,7 +614,7 @@ export function usePlayerDiagnostics(
     syncHeartbeatRef.current = syncHeartbeat;
     const onVisibilityChange = () => {
       syncHeartbeat();
-      if (document.hidden && queue.length > 0) void flushPlaybackLog();
+      if (document.hidden && (queue.length > 0 || dropped)) void flushPlaybackLog();
     };
     const stateChange = () => {
       if (playbackLogEnabled()) {
@@ -543,7 +641,7 @@ export function usePlayerDiagnostics(
   useEffect(() => {
     syncHeartbeatRef.current?.();
     trace("player.context");
-  }, [context.active, context.view, context.video_id, context.episode, context.resource]);
+  }, [context.active, context.view, context.video_id, context.episode, context.resource, context.sourceUrl]);
   return { trace, requestSeek };
 }
 

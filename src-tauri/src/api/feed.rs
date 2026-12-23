@@ -3,6 +3,12 @@
 use super::Api;
 use serde_json::{json, Value};
 
+fn push_non_empty(payload: &mut Value, key: &str, value: Option<String>) {
+    if let Some(value) = value.filter(|v| !v.is_empty()) {
+        payload[key] = json!(value);
+    }
+}
+
 pub async fn api_feed(state: &Api, page: u32, size: u32) -> Result<Value, String> {
     state.source_call("home", json!({ "page": page, "size": size })).await
 }
@@ -32,10 +38,11 @@ pub async fn api_topic(
     slug: String,
     page: u32,
     size: u32,
+    sort: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .source_call("topic", json!({ "slug": slug, "page": page.max(1), "size": size.clamp(1, 100) }))
-        .await
+    let mut payload = json!({ "slug": slug, "page": page.max(1), "size": size.clamp(1, 100) });
+    push_non_empty(&mut payload, "sort", sort);
+    state.source_call("topic", payload).await
 }
 
 pub async fn api_tags(state: &Api) -> Result<Value, String> {
@@ -78,16 +85,8 @@ pub async fn api_category(
     json_only: Option<bool>,
     order: Option<String>,
 ) -> Result<Value, String> {
-    let mut payload = json!({
-        "cate": cate,
-        "page": page,
-        "size": size,
-        "sort": sort,
-        "jsonOnly": json_only.unwrap_or(false),
-    });
-    if let Some(order) = order.filter(|v| !v.is_empty()) {
-        payload["order"] = json!(order);
-    }
+    let mut payload = json!({ "cate": cate, "page": page, "size": size, "sort": sort, "jsonOnly": json_only.unwrap_or(false) });
+    push_non_empty(&mut payload, "order", order);
     state.source_call("category", payload).await
 }
 
@@ -126,8 +125,10 @@ pub async fn api_post(state: &Api, id: i64) -> Result<Value, String> {
     state.source_call("post", json!({ "id": id })).await
 }
 
-pub async fn api_post_playback(state: &Api, id: i64) -> Result<Value, String> {
-    state.source_call("postPlayback", json!({ "id": id })).await
+pub async fn api_post_playback(state: &Api, id: i64, interactive: Option<bool>) -> Result<Value, String> {
+    crate::source::commands::invoke_active_with_interaction(
+        "postPlayback", json!({ "id": id }), state.optional_token(), None, interactive.unwrap_or(false),
+    ).await
 }
 
 pub async fn api_post_categories(state: &Api) -> Result<Value, String> {
@@ -169,8 +170,9 @@ pub async fn api_user_videos(
     id: i64,
     page: u32,
     size: u32,
+    sort: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .source_call("userVideos", json!({ "id": id, "page": page, "size": size }))
-        .await
+    let mut payload = json!({ "id": id, "page": page, "size": size });
+    push_non_empty(&mut payload, "sort", sort);
+    state.source_call("userVideos", payload).await
 }

@@ -114,6 +114,10 @@ pub struct PlaybackCapabilities {
     pub mp4: bool,
     #[serde(default)]
     pub subtitles: bool,
+    #[serde(default)]
+    pub qualities: bool,
+    #[serde(default)]
+    pub danmaku: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -378,6 +382,8 @@ pub struct SourceCatalogConfig {
     pub channels: Vec<CatalogChannel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sorts: Vec<CatalogSort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub author_sorts: Vec<CatalogSort>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -510,12 +516,15 @@ pub struct SourceSignature {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct CachedCodeSha256(std::sync::OnceLock<String>);
+pub(crate) struct CachedCodeSha256 {
+    code_sha256: std::sync::OnceLock<String>,
+    manifest_info_digest: std::sync::OnceLock<[u8; 32]>,
+}
 
 impl Clone for CachedCodeSha256 {
     fn clone(&self) -> Self {
-        // Start uninitialized on deep clone so mutating `code` afterwards never returns a stale digest;
-        // `Arc<SourcePackage>` clones share the initialized cache in place.
+        // Start uninitialized on deep clone so mutating `code` or `manifest` afterwards never
+        // returns a stale digest; `Arc<SourcePackage>` clones share the initialized cache in place.
         Self::default()
     }
 }
@@ -544,7 +553,7 @@ pub struct SourcePackage {
 
 impl SourcePackage {
     pub(crate) fn code_sha256(&self) -> &str {
-        self.code_sha256.0.get_or_init(|| {
+        self.code_sha256.code_sha256.get_or_init(|| {
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(self.code.as_bytes());
             let mut hex = String::with_capacity(64);
@@ -553,6 +562,35 @@ impl SourcePackage {
                 let _ = write!(&mut hex, "{b:02x}");
             }
             hex
+        })
+    }
+
+    pub(crate) fn manifest_info_digest(&self) -> [u8; 32] {
+        *self.code_sha256.manifest_info_digest.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            let feed_str = |h: &mut Sha256, s: &str| {
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            };
+            let feed_slice = |h: &mut Sha256, items: &[String]| {
+                h.update(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    feed_str(h, item);
+                }
+            };
+            feed_str(&mut hasher, &self.manifest.name);
+            feed_slice(&mut hasher, &self.manifest.network.origins);
+            feed_slice(&mut hasher, &self.manifest.network.media_origins);
+            feed_slice(&mut hasher, &self.manifest.network.publish_origins);
+            hasher.update(&[
+                u8::from(self.manifest.capabilities.lines),
+                u8::from(self.manifest.network.is_browser_mode()),
+            ]);
+            let digest = hasher.finalize();
+            let mut out = [0u8; 32];
+            out.copy_from_slice(digest.as_slice());
+            out
         })
     }
 }
@@ -1353,11 +1391,11 @@ pub(crate) fn parse_wildcard_origin(raw: &str) -> Option<String> {
         return None;
     }
     let lower = rest.to_ascii_lowercase();
-    let labels: Vec<&str> = lower.split('.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    for label in &labels {
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in lower.split('.') {
+        label_count += 1;
+        last_label = label;
         if label.is_empty() || label.len() > 63 {
             return None;
         }
@@ -1369,10 +1407,7 @@ pub(crate) fn parse_wildcard_origin(raw: &str) -> Option<String> {
             return None;
         }
     }
-    if labels
-        .last()
-        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if label_count < 2 || last_label.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     if lower.parse::<std::net::IpAddr>().is_ok() {
@@ -1387,7 +1422,7 @@ pub(crate) fn parse_wildcard_origin(raw: &str) -> Option<String> {
     }
     if ["localhost", "local", "internal", "home.arpa"]
         .iter()
-        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+        .any(|suffix| lower == *suffix || (lower.len() > suffix.len() && lower.ends_with(suffix) && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.'))
     {
         return None;
     }
@@ -1398,21 +1433,69 @@ pub(crate) fn is_wildcard_origin(raw: &str) -> bool {
     parse_wildcard_origin(raw).is_some()
 }
 
-pub(crate) fn origin_entry_matches(target: &url::Url, entry: &str) -> bool {
-    if let Some(base_domain) = parse_wildcard_origin(entry) {
-        if target.scheme() != "https" || target.port().is_some() {
-            return false;
+fn fast_exact_origin_match(target: &url::Url, entry: &str) -> Option<bool> {
+    let (scheme, rest) = entry.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || !authority.is_ascii()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'[' | b']' | b'%' | b'\\') || b <= b' ')
+    {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p.parse::<u16>().ok()?))
         }
-        let Some(url::Host::Domain(raw_host)) = target.host() else {
-            return false;
-        };
-        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
-        let suffix_len = base_domain.len() + 1;
-        return host.len() > suffix_len
-            && host.ends_with(&base_domain)
-            && host.as_bytes()[host.len() - suffix_len] == b'.'
-            && !host.starts_with('.')
-            && !host[..host.len() - suffix_len].ends_with('.');
+        None => (authority, None),
+    };
+    if host.is_empty() || host.ends_with('.') {
+        return None;
+    }
+    if !scheme.eq_ignore_ascii_case(target.scheme()) {
+        return Some(false);
+    }
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    let entry_port = port.unwrap_or(default_port);
+    if target.port_or_known_default() != Some(entry_port) {
+        return Some(false);
+    }
+    Some(target.host_str().is_some_and(|th| th.eq_ignore_ascii_case(host)))
+}
+
+pub(crate) fn origin_entry_matches(target: &url::Url, entry: &str) -> bool {
+    if entry
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://*."))
+    {
+        if let Some(base_domain) = parse_wildcard_origin(entry) {
+            if target.scheme() != "https" || target.port().is_some() {
+                return false;
+            }
+            let Some(url::Host::Domain(raw_host)) = target.host() else {
+                return false;
+            };
+            let host = raw_host.trim_end_matches('.');
+            let suffix_len = base_domain.len() + 1;
+            return host.len() > suffix_len
+                && host.as_bytes()[host.len() - base_domain.len()..]
+                    .eq_ignore_ascii_case(base_domain.as_bytes())
+                && host.as_bytes()[host.len() - suffix_len] == b'.'
+                && !host.starts_with('.')
+                && !host[..host.len() - suffix_len].ends_with('.');
+        }
+        return false;
+    }
+    if let Some(matched) = fast_exact_origin_match(target, entry) {
+        return matched;
     }
     let target_origin = target.origin().ascii_serialization();
     url::Url::parse(entry)
@@ -1517,7 +1600,8 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
     let offline_demo = pkg.manifest.network.origins.is_empty()
         && pkg.manifest.network.media_origins.is_empty()
         && pkg.manifest.network.publish_origins.is_empty();
-    if !caps.search || !caps.detail.episodes || (!has_playback && !offline_demo) {
+    let has_video_core = caps.detail.episodes && (has_playback || offline_demo);
+    if !caps.search || (!has_video_core && !caps.posts) {
         return Err(crate::i18n_err::key("error.sourceMissingCoreCapabilities"));
     }
     if pkg.code.trim().is_empty() {
@@ -1586,6 +1670,15 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
             return Err(crate::i18n_err::fmt1(
                 "error.sourceManifestInvalidField",
                 "catalog.sorts",
+            ));
+        }
+        if cat.author_sorts.len() > 16
+            || cat.author_sorts.iter().any(|sort| !sort.is_valid())
+            || has_multiple_default_sorts(&cat.author_sorts)
+        {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                "catalog.authorSorts",
             ));
         }
         if cat.shortcuts.len() > 8 {

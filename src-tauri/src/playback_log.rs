@@ -2,6 +2,7 @@
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -14,15 +15,43 @@ use crate::logging::{
     read_tail_window, set_debug_file_limit, trim_debug_files, trim_rotated_pair,
     DEFAULT_LOG_LIMIT_MB,
 };
+use crate::media_fetch::is_response_size_error;
 
 // 文件分享/导出通道按文件保留最新尾部保护上限（兼容大上限与无上限模式，防止异常大文件撑爆内存）。
 const MAX_FULL_PLAYBACK_FILE: usize = 32 * 1024 * 1024;
 const MAX_FULL_DEBUG: usize = 8 * 1024 * 1024;
 const FLUSH_BUFFER_BYTES: usize = 8 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_PENDING_RECORDS: usize = 512;
+const MAX_EVENT_DATA_BYTES: usize = 8 * 1024;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static LOG: Lazy<Mutex<Journal>> = Lazy::new(|| Mutex::new(Journal::default()));
+
+#[derive(Default)]
+struct PendingRecords {
+    queue: VecDeque<(String, Value)>,
+    draining: bool,
+    overflow: u64,
+    oversized: u64,
+}
+
+impl PendingRecords {
+    fn push(&mut self, event: &str, data: Value, oversized: bool) {
+        if oversized {
+            self.oversized = self.oversized.saturating_add(1);
+            return;
+        }
+        if self.queue.len() >= MAX_PENDING_RECORDS {
+            self.queue.pop_front();
+            self.overflow = self.overflow.saturating_add(1);
+        }
+        self.queue.push_back((event.to_owned(), data));
+    }
+}
+
+static PENDING_RECORDS: Lazy<Mutex<PendingRecords>> =
+    Lazy::new(|| Mutex::new(PendingRecords::default()));
 
 struct Journal {
     dir: Option<PathBuf>,
@@ -36,6 +65,7 @@ struct Journal {
     writer_bytes: u64,
     buffered_bytes: usize,
     last_flush: Option<Instant>,
+    line_buf: Vec<u8>,
 }
 
 impl Default for Journal {
@@ -52,6 +82,7 @@ impl Default for Journal {
             writer_bytes: 0,
             buffered_bytes: 0,
             last_flush: None,
+            line_buf: Vec::with_capacity(512),
         }
     }
 }
@@ -59,7 +90,7 @@ impl Default for Journal {
 fn is_urgent_event(event: &str) -> bool {
     matches!(
         event,
-        "diagnostics.toggle" | "process.start" | "security.origin_denied"
+        "diagnostics.toggle" | "diagnostics.dropped" | "process.start" | "security.origin_denied"
     ) || event.contains("error")
         || event.contains("fail")
         || event.contains("timeout")
@@ -68,28 +99,84 @@ fn is_urgent_event(event: &str) -> bool {
         || event.contains("denied")
 }
 
-struct SizeLimitWriter {
-    len: usize,
-    max: usize,
+fn estimate_json_str_bytes(s: &str) -> usize {
+    let mut len = 2 + s.len();
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => len += 1,
+            0..=0x1f => len += 5,
+            _ => {}
+        }
+    }
+    len
 }
 
-impl Write for SizeLimitWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.len = self.len.saturating_add(buf.len());
-        if self.len > self.max {
-            return Err(std::io::Error::other("limit"));
+fn json_size_exceeds(value: &Value, max: usize, acc: &mut usize) -> bool {
+    let add = match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 { 1 } else { u.ilog10() as usize + 1 }
+            } else if let Some(i) = n.as_i64() {
+                let abs = i.unsigned_abs();
+                (if i < 0 { 1 } else { 0 }) + if abs == 0 { 1 } else { abs.ilog10() as usize + 1 }
+            } else {
+                n.to_string().len()
+            }
         }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+        Value::String(s) => estimate_json_str_bytes(s),
+        Value::Array(items) => {
+            *acc = acc.saturating_add(2);
+            if *acc > max {
+                return true;
+            }
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    *acc = acc.saturating_add(1);
+                    if *acc > max {
+                        return true;
+                    }
+                }
+                if json_size_exceeds(item, max, acc) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        Value::Object(map) => {
+            *acc = acc.saturating_add(2);
+            if *acc > max {
+                return true;
+            }
+            for (idx, (k, v)) in map.iter().enumerate() {
+                let extra = usize::from(idx > 0) + estimate_json_str_bytes(k) + 1;
+                *acc = acc.saturating_add(extra);
+                if *acc > max || json_size_exceeds(v, max, acc) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+    *acc = acc.saturating_add(add);
+    *acc > max
 }
 
 fn json_exceeds_limit(value: &Value, max: usize) -> bool {
-    let mut counter = SizeLimitWriter { len: 0, max };
-    serde_json::to_writer(&mut counter, value).is_err()
+    let mut acc = 0usize;
+    json_size_exceeds(value, max, &mut acc)
+}
+
+#[derive(Serialize)]
+struct LogLine<'a> {
+    ts: String,
+    pid: u32,
+    seq: u64,
+    event: &'a str,
+    strict: bool,
+    data: Value,
 }
 
 #[derive(Serialize)]
@@ -189,6 +276,8 @@ pub fn error_kind(error: &str) -> &'static str {
         || error.contains("重定向")
     {
         "redirect_error"
+    } else if error.starts_with("NET_MEDIA_RESUME_") || is_response_size_error(error) {
+        "media_protocol_error"
     } else {
         "transport_error"
     }
@@ -224,10 +313,17 @@ fn scrub(value: &Value, depth: usize) -> Value {
                         "authorization",
                         "body",
                         "message",
+                        "secret",
                         "reason",
                     ]
                     .iter()
                     .any(|s| k.contains(s))
+                        || matches!(
+                            k.as_str(),
+                            "err" | "msg" | "query" | "query_string" | "html"
+                                | "headers" | "request_headers" | "response_headers" | "payload"
+                                | "video_id" | "post_id" | "user_id"
+                        )
                     {
                         None
                     } else {
@@ -248,23 +344,6 @@ fn is_private_export_file(path: &Path) -> bool {
         return false;
     };
     name.starts_with("hghubx-logs-") && name.ends_with(".jsonl.txt")
-}
-
-fn exports_used_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if is_private_export_file(&path) {
-                Some(fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
-            } else {
-                None
-            }
-        })
-        .fold(0u64, u64::saturating_add)
 }
 
 fn clear_private_exports(dir: &Path) -> Result<u64, String> {
@@ -296,17 +375,22 @@ impl Journal {
             .iter()
             .map(|name| fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0))
             .fold(0u64, u64::saturating_add);
-        let debug_bytes = debug_used_bytes(dir);
-        let local_exports = dir.join("exports");
-        let mut export_bytes = exports_used_bytes(&local_exports);
-        if let Some(cache_exports) = self.export_cache_dir.as_ref() {
-            if cache_exports != &local_exports {
-                export_bytes = export_bytes.saturating_add(exports_used_bytes(cache_exports));
+        playback_bytes.saturating_add(debug_used_bytes(dir))
+    }
+
+    fn clear_private_export_dirs(&mut self) -> Result<u64, String> {
+        let mut freed = 0u64;
+        let local_exports = self.dir.as_ref().map(|d| d.join("exports"));
+        if let Some(ref local) = local_exports {
+            freed = freed.saturating_add(clear_private_exports(local)?);
+        }
+        if let Some(ref cache_exports) = self.export_cache_dir {
+            if local_exports.as_ref() != Some(cache_exports) {
+                freed = freed.saturating_add(clear_private_exports(cache_exports)?);
             }
         }
-        playback_bytes
-            .saturating_add(debug_bytes)
-            .saturating_add(export_bytes)
+        self.last_export = None;
+        Ok(freed)
     }
 
     fn flush_writer(&mut self) {
@@ -397,8 +481,19 @@ impl Journal {
         let dir = self.dir.clone().ok_or("error.logDirUninitialized")?;
         let path = dir.join("playback.log");
         let ts = crate::logging::utc_timestamp()?;
-        let line = json!({ "ts": ts, "pid": std::process::id(), "seq": SEQ.fetch_add(1, Ordering::Relaxed), "event": event, "strict": crate::network_policy::strict_security(), "data": scrub(&data, 0) }).to_string() + "\n";
-        let line_len = line.len() as u64;
+        self.line_buf.clear();
+        let record = LogLine {
+            ts,
+            pid: std::process::id(),
+            seq: SEQ.fetch_add(1, Ordering::Relaxed),
+            event,
+            strict: crate::network_policy::strict_security(),
+            data: scrub(&data, 0),
+        };
+        serde_json::to_writer(&mut self.line_buf, &record)
+            .map_err(|_| "error.logWriteFailed".to_string())?;
+        self.line_buf.push(b'\n');
+        let line_len = self.line_buf.len() as u64;
         if let Some(max_bytes) = limit {
             let current_len = if self.writer.is_some() && self.writer_path.as_deref() == Some(path.as_path()) {
                 self.writer_bytes
@@ -416,24 +511,31 @@ impl Journal {
                 }
             }
         }
-        let next_buffered = self.buffered_bytes.saturating_add(line.len());
+        let next_buffered = self.buffered_bytes.saturating_add(self.line_buf.len());
         let need_flush = flush_now
             || next_buffered >= FLUSH_BUFFER_BYTES
             || is_urgent_event(event)
             || self
                 .last_flush
                 .is_some_and(|last| last.elapsed() >= FLUSH_INTERVAL);
-        {
+        let line_buf = std::mem::take(&mut self.line_buf);
+        let write_res = (|| -> Result<(), String> {
             let writer = self.ensure_writer(&path)?;
             writer
-                .write_all(line.as_bytes())
+                .write_all(&line_buf)
                 .map_err(|_| "error.logWriteFailed".to_string())?;
             if need_flush {
                 writer
                     .flush()
                     .map_err(|_| "error.logWriteFailed".to_string())?;
             }
+            Ok(())
+        })();
+        self.line_buf = line_buf;
+        if self.line_buf.capacity() > 16 * 1024 {
+            self.line_buf.shrink_to(1024);
         }
+        write_res?;
         self.writer_bytes = self.writer_bytes.saturating_add(line_len);
         if need_flush {
             self.buffered_bytes = 0;
@@ -485,6 +587,9 @@ impl Journal {
         if let Some(dbg_limit) = debug_limit {
             trim_debug_files(&dir, dbg_limit)?;
         }
+        if valid > 0 {
+            let _ = self.clear_private_export_dirs();
+        }
         self.error = None;
         Ok(())
     }
@@ -502,14 +607,7 @@ impl Journal {
             }
         }
         freed = freed.saturating_add(clear_debug_files(&dir)?);
-        let local_exports = dir.join("exports");
-        freed = freed.saturating_add(clear_private_exports(&local_exports)?);
-        if let Some(cache_exports) = self.export_cache_dir.as_ref() {
-            if cache_exports != &local_exports {
-                freed = freed.saturating_add(clear_private_exports(cache_exports)?);
-            }
-        }
-        self.last_export = None;
+        freed = freed.saturating_add(self.clear_private_export_dirs()?);
         self.error = None;
         let status = self.status();
         let remaining_bytes = status.used_bytes;
@@ -527,10 +625,56 @@ fn app_version() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+fn drain_pending_records_into(log: &mut Journal) {
+    loop {
+        let (batch, overflow, oversized) = {
+            let Ok(mut pending) = PENDING_RECORDS.lock() else {
+                return;
+            };
+            if pending.queue.is_empty() && pending.overflow == 0 && pending.oversized == 0 {
+                pending.draining = false;
+                return;
+            }
+            (
+                std::mem::take(&mut pending.queue),
+                std::mem::take(&mut pending.overflow),
+                std::mem::take(&mut pending.oversized),
+            )
+        };
+        if !log.enabled {
+            continue;
+        }
+        let limit = log.playback_file_limit();
+        if overflow != 0 || oversized != 0 {
+            if let Err(e) = log.append_buffered(
+                "diagnostics.dropped",
+                json!({ "overflow": overflow, "oversized": oversized }),
+                limit,
+            ) {
+                log.error = Some(e);
+            }
+        }
+        for (event, data) in batch {
+            if let Err(e) = log.append_buffered(&event, data, limit) {
+                log.error = Some(e);
+            }
+        }
+    }
+}
+
+fn drain_pending_records_sync() {
+    if let Ok(mut log) = LOG.lock() {
+        drain_pending_records_into(&mut log);
+    }
+}
+
 pub fn bind(dir: &Path) {
     if let Ok(mut log) = LOG.lock() {
+        drain_pending_records_into(&mut log);
         log.close_writer();
         log.dir = Some(dir.to_path_buf());
+        log.last_export = None;
+        let _ = clear_private_exports(&dir.join("exports"));
         let saved = fs::read_to_string(dir.join("playback-diagnostics.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -561,6 +705,8 @@ pub fn bind(dir: &Path) {
 pub fn bind_export_dir(dir: &Path) {
     if let Ok(mut log) = LOG.lock() {
         log.export_cache_dir = Some(dir.to_path_buf());
+        log.last_export = None;
+        let _ = clear_private_exports(dir);
     }
 }
 
@@ -568,9 +714,37 @@ pub fn record(event: &str, data: Value) {
     if !enabled() {
         return;
     }
+    let oversized = json_exceeds_limit(&data, MAX_EVENT_DATA_BYTES);
+    if let Some(handle) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(crate::runtime_handle)
+    {
+        let spawn_drain = {
+            let Ok(mut pending) = PENDING_RECORDS.lock() else {
+                return;
+            };
+            pending.push(event, data, oversized);
+            if pending.draining {
+                false
+            } else {
+                pending.draining = true;
+                true
+            }
+        };
+        if spawn_drain {
+            handle.spawn_blocking(drain_pending_records_sync);
+        }
+        return;
+    }
     if let Ok(mut log) = LOG.lock() {
+        drain_pending_records_into(&mut log);
         if log.enabled {
             let limit = log.playback_file_limit();
+            let (event, data) = if oversized {
+                ("diagnostics.dropped", json!({ "oversized": 1 }))
+            } else {
+                (event, data)
+            };
             if let Err(e) = log.append_buffered(event, data, limit) {
                 log.error = Some(e);
             }
@@ -580,7 +754,9 @@ pub fn record(event: &str, data: Value) {
 
 pub async fn playback_log_status() -> Result<Status, String> {
     tokio::task::spawn_blocking(|| {
-        Ok(LOG.lock().map_err(|_| "error.logLockFailed")?.status())
+        let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        drain_pending_records_into(&mut log);
+        Ok(log.status())
     })
     .await
     .map_err(|_| "error.logLockFailed".to_string())?
@@ -589,6 +765,7 @@ pub async fn playback_log_status() -> Result<Status, String> {
 pub async fn playback_log_set(enabled: bool) -> Result<Status, String> {
     tokio::task::spawn_blocking(move || {
         let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        drain_pending_records_into(&mut log);
         let result = log.set(enabled);
         ENABLED.store(log.enabled, Ordering::Relaxed);
         result?;
@@ -601,6 +778,7 @@ pub async fn playback_log_set(enabled: bool) -> Result<Status, String> {
 pub async fn playback_log_set_limit(limit_mb: u64) -> Result<Status, String> {
     tokio::task::spawn_blocking(move || {
         let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        drain_pending_records_into(&mut log);
         log.set_limit_mb(limit_mb)?;
         Ok(log.status())
     })
@@ -611,6 +789,7 @@ pub async fn playback_log_set_limit(limit_mb: u64) -> Result<Status, String> {
 pub async fn playback_log_clear() -> Result<ClearReport, String> {
     tokio::task::spawn_blocking(|| {
         let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        drain_pending_records_into(&mut log);
         log.clear_logs()
     })
     .await
@@ -619,6 +798,7 @@ pub async fn playback_log_clear() -> Result<ClearReport, String> {
 
 pub fn flush() {
     if let Ok(mut log) = LOG.lock() {
+        drain_pending_records_into(&mut log);
         log.flush_writer();
     }
 }
@@ -632,6 +812,7 @@ pub async fn playback_log_write(entries: Vec<Entry>) -> Result<(), String> {
     }
     tokio::task::spawn_blocking(move || {
         let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+        drain_pending_records_into(&mut log);
         if !log.enabled {
             return Ok(());
         }
@@ -642,15 +823,12 @@ pub async fn playback_log_write(entries: Vec<Entry>) -> Result<(), String> {
                     .event
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                || json_exceeds_limit(&entry.data, 8192)
+                || json_exceeds_limit(&entry.data, MAX_EVENT_DATA_BYTES)
             {
                 log.flush_writer();
                 return Err("error.logEntryInvalid".into());
             }
             log.append_inner(&format!("web.{}", entry.event), entry.data, limit, false)?;
-        }
-        if log.buffered_bytes > 0 {
-            log.flush_writer();
         }
         Ok(())
     })
@@ -669,9 +847,11 @@ pub async fn playback_log_export_full(
     let (content, line_count, truncated, saved) = tokio::task::spawn_blocking(move || {
         let dir = {
             let mut log = LOG.lock().map_err(|_| "error.logLockFailed")?;
+            drain_pending_records_into(&mut log);
             log.flush_writer();
             log.dir.clone().ok_or("error.logDirUninitialized")?
         };
+        crate::logging::flush();
         let (content, line_count, truncated) = export_full(&dir)?;
         let saved = write_export_file(&app_io, &dir, &filename_io, &content);
         Ok::<_, String>((content, line_count, truncated, saved))
@@ -869,7 +1049,7 @@ fn write_export_file(
         return None;
     }
     if prune_old {
-        prune_old_exports(&export_dir, &dest, 3);
+        prune_old_exports(&export_dir, &dest, 1);
     }
     Some(dest)
 }
@@ -1003,6 +1183,39 @@ async fn _unused_reveal(
 
 type BoundedLogLines = (Vec<String>, Option<(u64, usize)>);
 
+fn playback_line_for_export(line: &str) -> Option<String> {
+    // Previous releases could put user-facing page keys and raw error
+    // details in the journal. Do not pass through unreadable old lines.
+    if line.len() > MAX_EVENT_DATA_BYTES * 2 {
+        return None;
+    }
+    let mut record: Value = serde_json::from_str(line).ok()?;
+    let event = record["event"].as_str()?;
+    let is_frontend = event.starts_with("web.");
+    let is_navigation = event == "web.navigation.change";
+    if let Some(data) = record.get_mut("data") {
+        let mut safe = scrub(data, 0);
+        if let Some(fields) = safe.as_object_mut() {
+            if is_frontend {
+                fields.remove("id");
+            }
+            if let Some(stack) = fields
+                .get_mut("stack")
+                .and_then(Value::as_array_mut)
+                .filter(|_| is_navigation)
+            {
+                for page in stack {
+                    if let Some(fields) = page.as_object_mut() {
+                        fields.remove("key");
+                    }
+                }
+            }
+        }
+        *data = safe;
+    }
+    Some(record.to_string())
+}
+
 fn read_playback_lines(dir: &Path) -> Result<BoundedLogLines, String> {
     let mut body: Vec<String> = Vec::new();
     let mut total_bytes = 0u64;
@@ -1013,12 +1226,17 @@ fn read_playback_lines(dir: &Path) -> Result<BoundedLogLines, String> {
         if path.exists() {
             let (bytes, file_len, truncated) = read_tail_window(&path, MAX_FULL_PLAYBACK_FILE)?;
             total_bytes = total_bytes.saturating_add(file_len);
-            kept_bytes = kept_bytes.saturating_add(bytes.len());
             any_truncated |= truncated;
             let raw = String::from_utf8_lossy(&bytes);
             for line in raw.lines() {
-                if !line.is_empty() {
-                    body.push(line.to_string());
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(safe) = playback_line_for_export(line) {
+                    kept_bytes = kept_bytes.saturating_add(line.len() + 1);
+                    body.push(safe);
+                } else {
+                    any_truncated = true;
                 }
             }
         }
@@ -1039,6 +1257,7 @@ fn current_line_host() -> String {
 
 /// 纯函数：组装全量脱敏 JSONL，供文件导出与系统分享使用。
 fn export_full(dir: &Path) -> Result<(String, usize, bool), String> {
+    crate::logging::flush();
     let host = current_line_host();
     let header = env_line(&host)?;
     let (mut body, playback_trunc) = read_playback_lines(dir)?;
@@ -1075,6 +1294,25 @@ fn export_full(dir: &Path) -> Result<(String, usize, bool), String> {
         text.push('\n');
     }
     Ok((text, line_count, truncated))
+}
+
+fn debug_export_text(line: &str) -> String {
+    // Rotated debug files can belong to a previous process.
+    let line = line
+        .strip_prefix("[pid=")
+        .and_then(|s| s.split_once("] "))
+        .filter(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(line, |(_, text)| text);
+    if line.starts_with("[play] id=") {
+        return "[play] [legacy details redacted]".to_owned();
+    }
+    let summary = if line.starts_with("[api] ") {
+        // Older API lines can append arbitrary transport or upstream text.
+        line.split_once(" → ").map_or(line, |(summary, _)| summary)
+    } else {
+        line
+    };
+    crate::logging::sanitize_diagnostic_text(summary)
 }
 
 /// 始终在写的 debug.previous.log + debug.log 尾部，也转成同构记录（`debug.line`）。
@@ -1136,8 +1374,7 @@ fn debug_lines_bounded(
                 Some((ts, rest)) => (Some(ts), rest),
                 None => (None, line),
             };
-            let rest = rest.strip_prefix(&format!("[pid={pid}] ")).unwrap_or(rest);
-            let safe_text = crate::net::redact_error_proxy_auth(rest);
+            let safe_text = debug_export_text(rest);
             out.push(
                 json!({
                     "ts": stamp,
@@ -1399,9 +1636,19 @@ mod tests {
         fs::write(cache_exports.join("keep.txt"), "keep").unwrap();
 
         let before = log.status().used_bytes;
+        let active_bytes = [
+            "playback.log",
+            "playback.previous.log",
+            "debug.log",
+            "debug.previous.log",
+        ]
+        .iter()
+        .map(|name| fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
         assert!(before > 0);
+        assert_eq!(before, active_bytes);
         let report = log.clear_logs().unwrap();
-        assert_eq!(report.freed_bytes, before);
+        assert_eq!(report.freed_bytes, before + 3);
         assert_eq!(report.remaining_bytes, 0);
         assert_eq!(report.status.used_bytes, 0);
         assert!(report.status.enabled);

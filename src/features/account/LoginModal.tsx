@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { api, isMobile, type SourceAuthField } from "../../shared/api/api";
 import type { User } from "../../shared/api/types";
 import { useAccount, useLoginModal, useSourceState, useToast } from "../../shared/model/store";
+import { sourceDisplayName } from "../../shared/model/sourceOrganization";
+import { useSourceOrganization } from "../../shared/model/useSourceOrganization";
 import { clearCredential, saveCredential } from "../../shared/model/accountData";
 import { DialogHeader, Modal, Sheet } from "../../shared/ui/ui";
 import { Button, Form, SegmentedControl } from "../../shared/ui/ios/controls";
@@ -266,7 +268,8 @@ export default function LoginModal() {
     return out;
   }, [captchas]);
 
-  const sourceName = activeSource?.name?.trim() || "";
+  const sourceOrganization = useSourceOrganization();
+  const sourceName = activeSource ? sourceDisplayName(activeSource, sourceOrganization).trim() : "";
   const title =
     effectiveMode === "login"
       ? (sourceName ? tr("account.signInToSource", sourceName) : tr("account.signInToHghubx"))
@@ -427,7 +430,7 @@ export default function LoginModal() {
     : activeForm.submitLabel || (effectiveMode === "login" ? tr("account.signIn2") : tr("account.createAccount"));
 
   const content = (
-    <div className="flex flex-col min-h-0">
+    <div data-sheet-body="" className="flex flex-col min-h-0 max-h-full">
       <DialogHeader
         leading={<span className="ios-setting-icon" aria-hidden="true"><ILogin size={18} /></span>}
         title={title}
@@ -435,7 +438,7 @@ export default function LoginModal() {
         closeLabel={tr("account.closeLogin")}
         closeDisabled={busy}
       />
-      <div className="ios-auth !pt-4">
+      <div className="ios-auth !pt-4 flex-1 min-h-0 overflow-y-auto overscroll-contain">
         {activeForm.notice && <p className="ios-description !mt-0">{activeForm.notice}</p>}
         {authConfig.register.enabled && (
           <SegmentedControl

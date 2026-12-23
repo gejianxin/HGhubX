@@ -1,3 +1,4 @@
+import SeasonBar from "./SeasonBar";
 import { Button, Form, Image, Input } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -16,7 +17,8 @@ import { tr } from "../../shared/i18n";
 const EPISODE_CHUNK_SIZE = 50;
 
 /* ================= 选集 ================= */
-export function EpisodesPanel({ videoId, episodes, current, onPick, onDownloadAll, onClose, bare = false }: {
+export function EpisodesPanel({ videoId, seasonPicker, episodes, current, onPick, onDownloadAll, onClose, bare = false }: {
+  seasonPicker?: Parameters<typeof SeasonBar>[0];
   videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onDownloadAll?: () => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏 */
   bare?: boolean;
@@ -82,6 +84,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onDownloadAl
       {bare ? (
         <div className="shrink-0 flex items-center gap-2 px-4 pt-2.5 pb-2">
           <span className="text-[12px] text-mut">{tr("feed.epsTotalWithValue", episodes.length)}</span>
+          {seasonPicker && <SeasonBar {...seasonPicker} />}
           {onDownloadAll && episodes.length > 0 && (
             <Button onClick={onDownloadAll} className="ml-auto ios-filter-pill min-h-[44px] px-3.5 text-[12px] text-primary inline-flex items-center gap-1 pressable">
               <IDownload size={14} />
@@ -94,6 +97,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onDownloadAl
         <div className="shrink-0 flex items-center gap-2 px-4 py-2 min-h-[52px]">
           <span className="text-[14px] font-bold text-on">{tr("common.episodes")}</span>
           <span className="text-[12px] text-mut">{tr("feed.epsTotalWithValue", episodes.length)}</span>
+          {seasonPicker && <SeasonBar {...seasonPicker} />}
           {onDownloadAll && episodes.length > 0 && (
             <Button onClick={onDownloadAll} className="ml-auto ios-filter-pill min-h-[44px] px-3.5 text-[12px] text-primary inline-flex items-center gap-1 pressable">
               <IDownload size={14} />
@@ -211,11 +215,25 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
     void load(page + 1);
   }, [error, load, loading, page, pages]);
 
+  const scrollRafRef = useRef<number | null>(null);
   const checkNearBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight <= 120) loadNext();
   }, [loadNext]);
+  const handleCommentsScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      checkNearBottom();
+    });
+  }, [checkNearBottom]);
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     alive.current = true;
@@ -263,7 +281,7 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose, onT
       )}
 
       <div className="relative flex-1 min-h-0 flex flex-col">
-        <div ref={scrollRef} className="flex-1 min-h-0 scroll-y px-4" aria-busy={loading} onScroll={checkNearBottom} data-testid="comments-scroll">
+        <div ref={scrollRef} className="flex-1 min-h-0 scroll-y px-4" aria-busy={loading} onScroll={handleCommentsScroll} data-testid="comments-scroll">
         {items.length ? items.map((c, idx) => (
           <div key={c.id ?? `comment-${idx}`} className="flex gap-2.5 py-3 border-b border-[var(--ios-edge)] last:border-0" data-testid="comment-item">
             <Avatar size={32} name={c.nickname} hue={Number.isFinite(c.user_id) ? (c.user_id * 37) % 360 : 210} />

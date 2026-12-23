@@ -8,10 +8,10 @@ pub async fn api_video(state: &Api, id: i64) -> Result<Value, String> {
     state.source_call("detail", json!({ "id": id })).await
 }
 
-pub async fn api_play(state: &Api, id: i64, ep: u32) -> Result<Value, String> {
-    let mut info = state
-        .source_call("playback", json!({ "id": id, "ep": ep }))
-        .await?;
+pub async fn api_play(state: &Api, id: i64, ep: u32, interactive: Option<bool>) -> Result<Value, String> {
+    let mut info = crate::source::commands::invoke_active_with_interaction(
+        "playback", json!({ "id": id, "ep": ep }), state.optional_token(), None, interactive.unwrap_or(false),
+    ).await?;
     normalize_play_info(&mut info);
     crate::media_referer::register_play_info_media(&mut info);
     Ok(info)

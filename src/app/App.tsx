@@ -3,9 +3,31 @@ import { Button } from "../shared/ui/ios/controls";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useAccount, useLoginModal, useNavigation, useNavigationActions, useNavigationStack, usePlaybackChrome, usePreferences, useSourceState, useToast, type Page, type Tab } from "../shared/model/store";
 import { PageCoveredContext } from "../shared/model/pageVisibility";
-import { closeQuickOverlay, openSourceSwitcher as requestOpenSourceSwitcher, useQuickOverlay } from "../shared/model/quickOverlays";
+import {
+  clearDesktopVideoDimensions,
+  exitPortraitDock,
+  getPortraitDockSnapshot,
+  isDesktopPortraitDockSupported,
+  resetPortraitDockOnStartup,
+  usePortraitDock,
+} from "../shared/model/portraitDock";
+import {
+  exitDesktopMiniPip,
+  getDesktopMiniPipSnapshot,
+  isDesktopMiniPipActive,
+  isDesktopMiniPipSupported,
+  resetDesktopMiniPipOnStartup,
+  useDesktopMiniPip,
+} from "../shared/model/desktopMiniPip";
+import {
+  closeQuickOverlay,
+  notifySiteAccessResolved,
+  openSourceSwitcher as requestOpenSourceSwitcher,
+  useQuickOverlay,
+  useSiteAccessOverlay,
+} from "../shared/model/quickOverlays";
 import { ActiveSourcePill } from "../shared/ui/ActiveSourcePill";
-import { api, APP_VERSION, isMobile, platform, selfTest } from "../shared/api/api";
+import { api, APP_VERSION, isMobile, platform, selfTest, type SourceCookiesUpdatedEvent } from "../shared/api/api";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { exportSourceOrganizationMap } from "../shared/lan/merge";
@@ -40,6 +62,7 @@ import { tracePlayback } from "../shared/diagnostics/playbackDiagnostics";
 import { IGrid, IGridF, IHome, IHomeF, ISearch, ISearchF, IUser, IUserF } from "../shared/ui/icons";
 import { useAndroidMd3Enabled } from "../shared/lib/dynamicColor";
 import { isNativePipActive, subscribeNativePip } from "../features/playback/nativePip";
+import { isVideoInWebPip, subscribeWebPip } from "../features/playback/webPip";
 import AppUpdateDot from "../shared/ui/AppUpdateDot";
 import { useAppUpdate, useAppUpdateDialog, useAppUpdatePromptVisible } from "../shared/model/appUpdater";
 import { formatUserError } from "../shared/api/errorFormat";
@@ -52,6 +75,7 @@ import { useViewportLayout, useViewportRootSync, type DuoBarEdge } from "../shar
 const loadDesktopChrome = () => import("./shell/DesktopChrome");
 const DesktopTitleBar = lazy(() => loadDesktopChrome().then(module => ({ default: module.DesktopTitleBar })));
 const DesktopRail = lazy(() => loadDesktopChrome().then(module => ({ default: module.DesktopRail })));
+const DesktopMiniPipOverlay = lazy(() => import("./shell/DesktopMiniPipOverlay"));
 const ResizeHandles = lazy(() => import("./shell/ResizeHandles"));
 const QuickLanguageBar = lazy(() => import("../shared/ui/QuickLanguageBar"));
 const LazyAppUpdatePrompt = lazy(() => import("../features/settings/AppUpdatePrompt"));
@@ -70,6 +94,7 @@ const SourceQuickSwitcher = lazy(() => import("../features/settings/SourceQuickS
 const SourceManager = lazy(() => import("../features/settings/SourceManager"));
 const LinePicker = lazy(() => import("../features/settings/LinePicker"));
 const ProxySettingsOverlay = lazy(() => import("../features/settings/ProxySettings").then(module => ({ default: module.ProxySettingsOverlay })));
+const SiteAccessQuickOverlay = lazy(() => import("../features/settings/SourceSiteAccessPanel").then(module => ({ default: module.SiteAccessQuickOverlay })));
 const PostsPage = lazy(() => import("../features/posts/Posts").then(module => ({ default: module.PostsPage })));
 const PostDetail = lazy(() => import("../features/posts/Posts").then(module => ({ default: module.PostDetail })));
 const TopicsPage = lazy(() => import("../features/discover/Discover").then(module => ({ default: module.TopicsPage })));
@@ -94,7 +119,7 @@ function OverlayLoading({ label }: { label: string }) {
       role="dialog"
       aria-modal="true"
       aria-label={label}
-      className="fixed inset-0 z-[260] grid place-items-center bg-black/45 backdrop-blur-sm"
+      className="fixed inset-0 z-[260] grid place-items-center bg-black/55"
     >
       <div className="rounded-(--r-lg) bg-s1 px-6 py-5 elev-2">
         <Loader label={label} />
@@ -560,7 +585,8 @@ function StackPageContent({ page, onBack, wide, top, bottomInset, overlayOpen }:
     );
   }
   if (page.kind === "channel") return <ChannelPage cate={page.cate} name={page.name} onBack={onBack} wide={wide} />;
-  if (page.kind === "ranks") return capabilities.catalog.rankings ? <RankPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "ranks") return capabilities.catalog.rankings
+    ? <RankPage active={top && !overlayOpen} onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "settings") return <SettingsPage onBack={onBack} wide={wide} initialSection={page.section} />;
   if (page.kind === "posts") return capabilities.posts ? <PostsPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !overlayOpen} /> : unsupported;
@@ -616,15 +642,24 @@ function LayerBox({
         scrollOffsetsRef.current.set(target, target.scrollTop);
       }
     };
+    let activeWkVideo: HTMLVideoElement | null = null;
     const syncPip = () => {
       const pip = document.pictureInPictureElement;
-      setHasPip(!!pip && root.contains(pip));
+      const inStandard = !!pip && root.contains(pip);
+      const inWebkit = !!activeWkVideo && isVideoInWebPip(activeWkVideo) && root.contains(activeWkVideo);
+      setHasPip(inStandard || inWebkit);
     };
+    const unsubWebPip = subscribeWebPip((video, active) => {
+      if (active && video) activeWkVideo = video;
+      else if (!active && activeWkVideo === video) activeWkVideo = null;
+      syncPip();
+    });
     root.addEventListener("scroll", onScroll, { capture: true, passive: true });
     root.addEventListener("enterpictureinpicture", syncPip, true);
     root.addEventListener("leavepictureinpicture", syncPip, true);
     syncPip();
     return () => {
+      unsubWebPip();
       root.removeEventListener("scroll", onScroll, true);
       root.removeEventListener("enterpictureinpicture", syncPip, true);
       root.removeEventListener("leavepictureinpicture", syncPip, true);
@@ -740,7 +775,9 @@ const MainTabs = memo(function MainTabs({ wide, pageActive, covered, bottomInset
   const locale = useLocale();
   const { tab, setTab } = useNavigation();
   const { activeSource } = useSourceState();
-  const sourceScope = activeSource?.id ?? "";
+  const sourceScope = activeSource
+    ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}`
+    : "";
   const availableTabs = useAvailableTabs();
   const defaultTab = availableTabs[0] ?? "profile";
   const goDefaultTab = useCallback(() => setTab(defaultTab), [setTab, defaultTab]);
@@ -778,48 +815,69 @@ const MainTabs = memo(function MainTabs({ wide, pageActive, covered, bottomInset
   // pure composited transform for rapid back-and-forth switches, then hibernate to
   // content-visibility:hidden + inert after TAB_WARM_STANDBY_MS (or immediately on
   // stack cover, document.hidden, native PiP, or keyboard Tab navigation).
-  const [warmState, setWarmState] = useState<{ lastTab: Tab; tabs: ReadonlySet<Tab> }>(() => ({
-    lastTab: tab,
-    tabs: EMPTY_WARM_TABS,
-  }));
-  let effectiveWarmTabs = warmState.tabs;
-  if (covered || !pageActive) {
-    effectiveWarmTabs = EMPTY_WARM_TABS;
-    if (warmState.tabs.size > 0 || warmState.lastTab !== tab) {
-      setWarmState({ lastTab: tab, tabs: EMPTY_WARM_TABS });
+  // Managed via refs + useLayoutEffect to avoid render-time setState double-renders
+  // and skip React re-renders when hibernating warm panes after 4s.
+  const warmTabsRef = useRef<Set<Tab>>(new Set());
+  const prevWarmTabRef = useRef<Tab>(tab);
+  const prevWarmScopeRef = useRef(sourceScope);
+
+  let effectiveWarmTabs: ReadonlySet<Tab> = EMPTY_WARM_TABS;
+  if (!covered && pageActive && prevWarmScopeRef.current === sourceScope) {
+    if (prevWarmTabRef.current !== tab) {
+      const prev = prevWarmTabRef.current;
+      const nextTabs = new Set(warmTabsRef.current);
+      nextTabs.delete(tab);
+      if (visited.has(prev) && availableTabs.includes(prev) && !isNativePipActive()) {
+        nextTabs.add(prev);
+      }
+      effectiveWarmTabs = nextTabs;
+    } else {
+      effectiveWarmTabs = warmTabsRef.current;
     }
-  } else if (warmState.lastTab !== tab) {
-    const prev = warmState.lastTab;
-    const nextTabs = new Set(warmState.tabs);
-    nextTabs.delete(tab);
-    if (visited.has(prev) && availableTabs.includes(prev) && !isNativePipActive()) {
-      nextTabs.add(prev);
-    }
-    effectiveWarmTabs = nextTabs;
-    setWarmState({ lastTab: tab, tabs: nextTabs });
   }
 
+  const warmSnapshotRef = useRef<ReadonlySet<Tab>>(effectiveWarmTabs);
+  warmSnapshotRef.current = effectiveWarmTabs;
+  const swipingRef = useRef(swiping);
+  swipingRef.current = swiping;
+  const swipeVisibleTabsRef = useRef(swipeVisual.visibleTabs);
+  swipeVisibleTabsRef.current = swipeVisual.visibleTabs;
+
   useLayoutEffect(() => {
-    if (!effectiveWarmTabs.size || typeof document === "undefined") return;
-    const activeEl = document.activeElement;
-    if (!(activeEl instanceof HTMLElement)) return;
-    for (const key of effectiveWarmTabs) {
-      if (localPaneElsRef.current[key]?.contains(activeEl)) {
-        activeEl.blur();
-        break;
+    prevWarmTabRef.current = tab;
+    prevWarmScopeRef.current = sourceScope;
+    const nextWarm = new Set<Tab>(warmSnapshotRef.current);
+    warmTabsRef.current = nextWarm;
+
+    if (!nextWarm.size) return undefined;
+    if (typeof document !== "undefined") {
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLElement) {
+        for (const key of nextWarm) {
+          if (localPaneElsRef.current[key]?.contains(activeEl)) {
+            activeEl.blur();
+            break;
+          }
+        }
       }
     }
-  }, [tab, effectiveWarmTabs]);
 
-  useEffect(() => {
-    setWarmState(prev => (prev.tabs.size > 0 ? { lastTab: prev.lastTab, tabs: EMPTY_WARM_TABS } : prev));
-  }, [sourceScope]);
-
-  useEffect(() => {
-    if (!warmState.tabs.size) return undefined;
     const hibernate = () => {
-      setWarmState(prev => (prev.tabs.size > 0 ? { lastTab: prev.lastTab, tabs: EMPTY_WARM_TABS } : prev));
+      const current = warmTabsRef.current;
+      if (!current.size) return;
+      const toHide = Array.from(current);
+      current.clear();
+      const inSwipe = swipingRef.current ? swipeVisibleTabsRef.current : [];
+      for (const key of toHide) {
+        if (key === tab || inSwipe.includes(key)) continue;
+        const el = localPaneElsRef.current[key];
+        if (!el) continue;
+        el.classList.remove("ios-tab-pane-warm", "ios-tab-active", "bg-black", "bg-bg", "overflow-hidden");
+        el.classList.add("ios-tab-pane-hidden");
+        el.inert = true;
+      }
     };
+
     const timer = window.setTimeout(hibernate, TAB_WARM_STANDBY_MS);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Tab") hibernate();
@@ -838,7 +896,20 @@ const MainTabs = memo(function MainTabs({ wide, pageActive, covered, bottomInset
       document.removeEventListener("visibilitychange", onVisibility);
       unsubPip();
     };
-  }, [warmState.tabs]);
+  }, [tab, covered, pageActive, sourceScope]);
+
+  // Reconcile DOM inert directly after imperative hibernate() mutations so returning
+  // to a hibernated tab cannot stay stuck inert when Fiber's memoizedProps.inert stayed false.
+  useLayoutEffect(() => {
+    const inSwipe = swiping ? swipeVisual.visibleTabs : [];
+    const panes = localPaneElsRef.current;
+    for (const key of ["home", "search", "category", "profile"] as const) {
+      const el = panes[key];
+      if (!el) continue;
+      const shouldBeInert = covered || (tab !== key && !warmTabsRef.current.has(key) && !inSwipe.includes(key));
+      if (el.inert !== shouldBeInert) el.inert = shouldBeInert;
+    }
+  }, [tab, covered, pageActive, sourceScope, swiping, swipeVisual.visibleTabs]);
 
   const wasCoveredRef = useRef(covered);
   const [restoredTab, setRestoredTab] = useState<Tab | null>(null);
@@ -1173,6 +1244,52 @@ const AppBody = memo(function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher 
   );
 });
 
+const DesktopPortraitDockGuard = memo(function DesktopPortraitDockGuard() {
+  const { tab, stack } = useNavigation();
+  const { capabilities } = useSourceState();
+  const topStackKind = stack[stack.length - 1]?.kind;
+  const isPlaybackPage = (stack.length === 0 && tab === "home" && capabilities.home) || topStackKind === "feed";
+
+  useEffect(() => {
+    if (!isDesktopPortraitDockSupported()) return;
+    resetPortraitDockOnStartup();
+  }, []);
+
+  useEffect(() => {
+    if (isPlaybackPage) return;
+    clearDesktopVideoDimensions();
+    const snap = getPortraitDockSnapshot();
+    if (snap.active || snap.busy) {
+      void exitPortraitDock();
+    }
+  }, [isPlaybackPage]);
+
+  return null;
+});
+
+const DesktopMiniPipGuard = memo(function DesktopMiniPipGuard({ sourceOverlayOpen }: { sourceOverlayOpen: boolean }) {
+  const { tab, stack } = useNavigation();
+  const { capabilities } = useSourceState();
+  const { loginOpen } = useLoginModal();
+  const topStackKind = stack[stack.length - 1]?.kind;
+  const isPlaybackPage = (stack.length === 0 && tab === "home" && capabilities.home) || topStackKind === "feed" || topStackKind === "post";
+
+  useEffect(() => {
+    if (!isDesktopMiniPipSupported()) return;
+    resetDesktopMiniPipOnStartup();
+  }, []);
+
+  useEffect(() => {
+    if (isPlaybackPage && !loginOpen && !sourceOverlayOpen) return;
+    const snap = getDesktopMiniPipSnapshot();
+    if (snap.active || snap.busy) {
+      void exitDesktopMiniPip();
+    }
+  }, [isPlaybackPage, loginOpen, sourceOverlayOpen]);
+
+  return null;
+});
+
 /* ============ 桌面窗口壳（Windows / macOS / Linux）============ */
 const DesktopShell = memo(function DesktopShell({ sourceOverlayOpen, updatePromptSuppressed, langBarSuppressed, onOpenSourceSwitcher }: {
   sourceOverlayOpen: boolean;
@@ -1189,15 +1306,29 @@ const DesktopShell = memo(function DesktopShell({ sourceOverlayOpen, updatePromp
     return () => query.removeEventListener("change", update);
   }, []);
   const { theater } = usePlaybackChrome();
+  const portraitDock = usePortraitDock();
+  const portraitDocked = portraitDock.active;
+  const miniPip = useDesktopMiniPip();
+  const miniPipActive = miniPip.active;
   return (
-    <div className={`absolute inset-0 flex flex-col bg-canvas win-root plat-${platform}`}>
+    <div
+      className={`absolute inset-0 flex flex-col bg-canvas win-root plat-${platform}`}
+      data-portrait-dock={portraitDocked ? "true" : undefined}
+    >
+      <DesktopPortraitDockGuard />
+      <DesktopMiniPipGuard sourceOverlayOpen={sourceOverlayOpen} />
       <Suspense fallback={<div className="win-titlebar shrink-0 w-full" aria-hidden />}>
         <DesktopTitleBar collapsed={collapsed} onToggle={toggleCollapsed} />
       </Suspense>
       <div className="relative flex-1 min-h-0">
-        <ShellInner collapsed={collapsed || theater} theater={theater} sourceOverlayOpen={sourceOverlayOpen} langBarSuppressed={langBarSuppressed} onOpenSourceSwitcher={onOpenSourceSwitcher} />
+        <ShellInner collapsed={collapsed || theater} theater={theater} portraitDocked={portraitDocked} sourceOverlayOpen={sourceOverlayOpen} langBarSuppressed={langBarSuppressed} onOpenSourceSwitcher={onOpenSourceSwitcher} />
       </div>
-      <AppUpdatePromptGate suppressed={updatePromptSuppressed} />
+      <AppUpdatePromptGate suppressed={updatePromptSuppressed || portraitDocked || miniPipActive} />
+      {miniPipActive && (
+        <Suspense fallback={null}>
+          <DesktopMiniPipOverlay />
+        </Suspense>
+      )}
       {/* 边缘缩放热区只对无边框窗口（Windows / Linux）有效，macOS 走原生窗口边框 */}
       {(platform === "windows" || platform === "linux") && (
         <Suspense fallback={null}>
@@ -1231,9 +1362,10 @@ const DesktopQuickLanguageBar = memo(function DesktopQuickLanguageBar({ baseSupp
   );
 });
 
-const ShellInner = memo(function ShellInner({ collapsed, theater, sourceOverlayOpen, langBarSuppressed, onOpenSourceSwitcher }: {
+const ShellInner = memo(function ShellInner({ collapsed, theater, portraitDocked, sourceOverlayOpen, langBarSuppressed, onOpenSourceSwitcher }: {
   collapsed: boolean;
   theater: boolean;
+  portraitDocked: boolean;
   sourceOverlayOpen: boolean;
   langBarSuppressed: boolean;
   onOpenSourceSwitcher?: () => void;
@@ -1271,7 +1403,9 @@ const ShellInner = memo(function ShellInner({ collapsed, theater, sourceOverlayO
         if (sourceOverlayOpen) { closeQuickOverlay(); return; }
         if (fs) { setFs(false); return; }
         if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; }
+        if (isDesktopMiniPipActive()) { void exitDesktopMiniPip(); return; }
         if (stack.length) { pop(); return; }
+        if (getPortraitDockSnapshot().active) { void exitPortraitDock(); return; }
         if (theater) { setTheater(false); return; }
         return;
       }
@@ -1305,12 +1439,12 @@ const ShellInner = memo(function ShellInner({ collapsed, theater, sourceOverlayO
 
   return (
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
-      {!theater && (
+      {!theater && !portraitDocked && (
         <Suspense fallback={null}>
           <DesktopRail collapsed={collapsed} onOpenSourceSwitcher={onOpenSourceSwitcher} />
         </Suspense>
       )}
-      <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main flex flex-col ${theater ? "is-theater-main" : ""}`}>
+      <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main flex flex-col ${theater && !portraitDocked ? "is-theater-main" : ""}`}>
         {showDemoBanner && <DemoSourceBanner />}
         <div className="relative flex-1 min-h-0 overflow-hidden">
           <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={14} />
@@ -1326,7 +1460,7 @@ const ShellInner = memo(function ShellInner({ collapsed, theater, sourceOverlayO
             );
           })}
         </div>
-        <DesktopQuickLanguageBar baseSuppressed={langBarSuppressed || theater} />
+        <DesktopQuickLanguageBar baseSuppressed={langBarSuppressed || theater || portraitDocked} />
       </div>
     </div>
   );
@@ -1454,7 +1588,7 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
       libraries: ctx.exportSourceLibraries(ids),
       contentPrefs: {
         blockedTags: ctx.contentPrefs.blockedTags,
-        pinnedTags: ctx.contentPrefs.pinnedTags,
+        pinnedTags: ctx.contentPrefs.pinnedTags.map(tag => tag.name),
       },
       sourceOrg: exportSourceOrganizationMap(ids),
       playbackPrefs: {
@@ -1572,10 +1706,20 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
 
   useEffect(() => {
     if (!lanBgEnabled) return undefined;
-    const timer = window.setTimeout(() => {
+    let timer = window.setTimeout(() => {
       void pushGlobalLanSnapshot();
     }, 500);
-    return () => window.clearTimeout(timer);
+    const onOrgChanged = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void pushGlobalLanSnapshot();
+      }, 500);
+    };
+    window.addEventListener("hg:source-org-changed", onOrgChanged);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("hg:source-org-changed", onOrgChanged);
+    };
   }, [
     lanBgEnabled,
     activeSource?.id,
@@ -1630,6 +1774,24 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
       }).then((summary) => {
         if (!disposed && summary) ctx.toast(summary, "ok", "lan-sync");
       }).catch(() => {});
+    });
+
+    register<SourceCookiesUpdatedEvent>("hg:source-cookies-updated", (ev) => {
+      window.dispatchEvent(new CustomEvent<SourceCookiesUpdatedEvent>("hg:source-cookies-updated", { detail: ev }));
+      if (ev.fromLan && ev.cookieCount > 0) {
+        if (!isLanInterconnectForegroundActive()) {
+          const ctx = lanCtxRef.current;
+          const matchedSource =
+            ev.sourceId && ctx.sourceState && ctx.sourceState !== "unsupported"
+              ? ctx.sourceState.sources.find((s) => s.id === ev.sourceId)
+              : undefined;
+          const label = ev.sourceName?.trim() || matchedSource?.name || ev.sourceId || "";
+          ctx.toast(tr("lan.cookiesReceivedToast", label, ev.cookieCount), "ok", "lan-cookies");
+        }
+        if (ev.sourceId) {
+          notifySiteAccessResolved(ev.sourceId);
+        }
+      }
     });
 
     return () => {
@@ -1764,25 +1926,43 @@ const DesktopShortcutsHost = memo(function DesktopShortcutsHost({
   );
 });
 
+function useDelayedUnmount(open: boolean): boolean {
+  const [rendered, setRendered] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      return;
+    }
+    if (!rendered) return;
+    const reduced = typeof window !== "undefined"
+      && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 220);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
+  return open || rendered;
+}
+
 /* ============ 入口 ============ */
-export default function App() {
+const App = memo(function App() {
   useLocale();
   const { stack, push, pop } = useNavigationStack();
   const { setTab } = useNavigationActions();
   const { fs, setFs, clean, locked } = usePlaybackChrome();
   const { loginOpen, setLoginOpen } = useLoginModal();
-  const { capabilities, sourceStateStatus, activeSource, refreshSourceState } = useSourceState();
+  const { capabilities, sourceState, sourceStateStatus, activeSource, refreshSourceState } = useSourceState();
   const toast = useToast();
   const availableTabs = useAvailableTabs();
   const defaultTab = availableTabs[0] ?? "profile";
   const tabRef = useRef<Tab>(defaultTab);
   const sourceSwitchAvailable = sourceStateStatus === "ready";
   const quickOverlay = useQuickOverlay();
+  const siteAccessOverlay = useSiteAccessOverlay();
   const [sourceSwitcherVisited, setSourceSwitcherVisited] = useState(false);
   const [sourceManagerOpen, setSourceManagerOpen] = useState(false);
-  const [sourceManagerVisited, setSourceManagerVisited] = useState(false);
+  const sourceManagerMounted = useDelayedUnmount(sourceManagerOpen);
   const [linePickerVisited, setLinePickerVisited] = useState(false);
   const [proxySettingsVisited, setProxySettingsVisited] = useState(false);
+  const [siteAccessVisited, setSiteAccessVisited] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [shortcutsVisited, setShortcutsVisited] = useState(false);
   const [lanOpen, setLanOpen] = useState(false);
@@ -1793,23 +1973,65 @@ export default function App() {
   const sourceSwitcherOpen = sourceSwitchAvailable && quickOverlay === "source";
   const linePickerOpen = capabilities.lines && quickOverlay === "line";
   const proxySettingsOpen = quickOverlay === "proxy";
+  const siteAccessSourceId = siteAccessOverlay.sourceId ?? activeSource?.id ?? null;
+  const siteAccessOpen = quickOverlay === "siteAccess" && Boolean(siteAccessSourceId);
+  const siteAccessSourceName = useMemo(() => {
+    if (!siteAccessSourceId) return undefined;
+    if (sourceState && sourceState !== "unsupported") {
+      const matched = sourceState.sources.find((s) => s.id === siteAccessSourceId);
+      if (matched) return matched.name;
+    }
+    return activeSource?.id === siteAccessSourceId ? activeSource.name : undefined;
+  }, [siteAccessSourceId, sourceState, activeSource]);
   const openSourceSwitcher = useCallback(() => {
     if (!sourceSwitchAvailable) return;
     requestOpenSourceSwitcher();
   }, [sourceSwitchAvailable]);
-  const rootOverlayOpen = sourceSwitcherOpen || sourceManagerOpen || linePickerOpen || proxySettingsOpen || shortcutsOpen || lanOpen;
+  const handleManageSources = useCallback(() => {
+    closeQuickOverlay();
+    setSourceManagerOpen(true);
+  }, []);
+  const handleCloseSourceManager = useCallback(() => setSourceManagerOpen(false), []);
+  const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const handleCloseLan = useCallback(() => { setLanOpen(false); setLanInitialTarget(null); }, []);
+  const handleDismissHandoff = useCallback(() => setIncomingHandoff(null), []);
+  const handleGoReceiveSource = useCallback(() => {
+    setIncomingHandoff(null);
+    setLanInitialTarget(null);
+    setLanOpen(true);
+  }, []);
+  const rootOverlayOpen = sourceSwitcherOpen || sourceManagerOpen || linePickerOpen || proxySettingsOpen || siteAccessOpen || shortcutsOpen || lanOpen;
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const syncPageHidden = () => {
+      if (document.hidden) root.dataset.pageHidden = "true";
+      else delete root.dataset.pageHidden;
+    };
+    syncPageHidden();
+    document.addEventListener("visibilitychange", syncPageHidden);
+    return () => {
+      document.removeEventListener("visibilitychange", syncPageHidden);
+      delete root.dataset.pageHidden;
+    };
+  }, []);
 
   useEffect(() => {
     if (sourceSwitcherOpen) setSourceSwitcherVisited(true);
     if (linePickerOpen) setLinePickerVisited(true);
     if (proxySettingsOpen) setProxySettingsVisited(true);
-  }, [sourceSwitcherOpen, linePickerOpen, proxySettingsOpen]);
+    if (siteAccessOpen) setSiteAccessVisited(true);
+  }, [sourceSwitcherOpen, linePickerOpen, proxySettingsOpen, siteAccessOpen]);
 
   useEffect(() => {
-    if ((quickOverlay === "line" && !capabilities.lines) || (quickOverlay === "source" && !sourceSwitchAvailable)) {
+    if (
+      (quickOverlay === "line" && !capabilities.lines)
+      || (quickOverlay === "source" && !sourceSwitchAvailable)
+      || (quickOverlay === "siteAccess" && !siteAccessSourceId)
+    ) {
       closeQuickOverlay();
     }
-  }, [quickOverlay, capabilities.lines, sourceSwitchAvailable]);
+  }, [quickOverlay, capabilities.lines, sourceSwitchAvailable, siteAccessSourceId]);
 
   useEffect(() => {
     if (quickOverlay !== null && sourceManagerOpen) setSourceManagerOpen(false);
@@ -2035,17 +2257,13 @@ export default function App() {
           <SourceQuickSwitcher
             open={sourceSwitcherOpen}
             onClose={closeQuickOverlay}
-            onManage={() => {
-              closeQuickOverlay();
-              setSourceManagerVisited(true);
-              setSourceManagerOpen(true);
-            }}
+            onManage={handleManageSources}
           />
         </Suspense>
       )}
-      {sourceSwitchAvailable && sourceManagerVisited && (
+      {sourceSwitchAvailable && sourceManagerMounted && (
         <Suspense fallback={sourceManagerOpen ? <OverlayLoading label={tr("common.manageSources")} /> : null}>
-          <SourceManager open={sourceManagerOpen} onClose={() => setSourceManagerOpen(false)} />
+          <SourceManager open={sourceManagerOpen} onClose={handleCloseSourceManager} />
         </Suspense>
       )}
       {capabilities.lines && (linePickerVisited || linePickerOpen) && (
@@ -2058,10 +2276,21 @@ export default function App() {
           <ProxySettingsOverlay open={proxySettingsOpen} onClose={closeQuickOverlay} />
         </Suspense>
       )}
+      {(siteAccessVisited || siteAccessOpen) && siteAccessSourceId && (
+        <Suspense fallback={siteAccessOpen ? <OverlayLoading label={tr("source.siteAccess")} /> : null}>
+          <SiteAccessQuickOverlay
+            open={siteAccessOpen}
+            sourceId={siteAccessSourceId}
+            sourceName={siteAccessSourceName}
+            onClose={closeQuickOverlay}
+            onCookiesSaved={() => notifySiteAccessResolved(siteAccessSourceId, siteAccessOverlay)}
+          />
+        </Suspense>
+      )}
       {!isMobile && (shortcutsVisited || shortcutsOpen) && (
         <DesktopShortcutsHost
           open={shortcutsOpen}
-          onClose={() => setShortcutsOpen(false)}
+          onClose={handleCloseShortcuts}
           canPlay={capabilities.playback.hls || capabilities.playback.mp4}
           canSearch={capabilities.search}
           canComments={capabilities.detail.comments}
@@ -2084,7 +2313,7 @@ export default function App() {
           <LanInterconnect
             open={lanOpen}
             initialTarget={lanInitialTarget}
-            onClose={() => { setLanOpen(false); setLanInitialTarget(null); }}
+            onClose={handleCloseLan}
             onSourcesChanged={refreshSourceState}
           />
         </Suspense>
@@ -2094,17 +2323,15 @@ export default function App() {
           <LanHandoffBanner
             handoff={incomingHandoff}
             busy={handoffBusy}
-            onDismiss={() => setIncomingHandoff(null)}
+            onDismiss={handleDismissHandoff}
             onPlayNow={handlePlayHandoff}
-            onGoReceiveSource={() => {
-              setIncomingHandoff(null);
-              setLanInitialTarget(null);
-              setLanOpen(true);
-            }}
+            onGoReceiveSource={handleGoReceiveSource}
           />
         </Suspense>
       )}
       <AppToastHost />
     </>
   );
-}
+});
+
+export default App;

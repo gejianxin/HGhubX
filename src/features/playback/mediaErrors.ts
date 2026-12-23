@@ -1,4 +1,3 @@
-import { isIos, isLinux } from "../../shared/api/api";
 import { formatApiErrorReason, formatErrorWithCode } from "../../shared/api/errorFormat";
 import { tr } from "../../shared/i18n";
 
@@ -9,14 +8,8 @@ export function mediaErrorMessage(error: MediaError | null): string {
     case 3:
       return formatErrorWithCode(tr("player.videoDecodeErrorPleaseRetry"), "MEDIA_DECODE");
     case 4:
-      return formatErrorWithCode(
-        isLinux
-          ? tr("player.missingH264AacDecodersInstall")
-          : isIos
-            ? tr("player.videoResourceFailedToLoadOr")
-            : tr("player.currentVideoFormatIsNotSupported"),
-        "MEDIA_UNSUPPORTED",
-      );
+      // Native media also reports this code for failed resource requests.
+      return formatErrorWithCode(tr("player.videoFailedToLoadPleaseRetry"), "MEDIA_LOAD_FAILED");
     default:
       return formatErrorWithCode(tr("player.videoFailedToLoadPleaseRetry"), "MEDIA_ERR");
   }
@@ -73,6 +66,9 @@ function classifyProxyMediaError(proxyError?: string): string | null {
   }
   if (raw === "MEDIA_UNWRAP_FAILED" || raw.includes("PNG playlist") || raw.includes("PNG segment unwrap")) {
     return formatErrorWithCode(tr("player.mediaUnwrapFailed"), "MEDIA_UNWRAP_FAILED");
+  }
+  if (raw === "MEDIA_DECRYPT") {
+    return formatErrorWithCode(tr("player.mediaDecryptFailed"), "MEDIA_DECRYPT");
   }
   const httpCode = /^(?:HTTP[_\s])(\d{3})\b/.exec(raw);
   if (httpCode) {

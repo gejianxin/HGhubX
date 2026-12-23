@@ -1,6 +1,9 @@
 import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import type { PlaybackClock, VideoHandle } from "../playback";
 import { stepPlaybackRate } from "../playback/playbackRates";
+import { getFullscreenElement } from "../../shared/lib/fullscreen";
+import { getPortraitDockSnapshot, isDesktopPortraitDockSupported, togglePortraitDock } from "../../shared/model/portraitDock";
+import { isManualPipSupported, toggleUniversalPip } from "../playback/pip";
 import type { Toast } from "../../shared/model/store";
 import type { FeedPanel } from "./useFeedViewport";
 import { tr } from "../../shared/i18n";
@@ -214,6 +217,16 @@ export function useFeedKeyboard(args: FeedKeyboardArgs) {
           break;
         }
         case "f":
+          if (e.shiftKey) {
+            if (!s.isDesktop || !isDesktopPortraitDockSupported()) return;
+            if (getFullscreenElement() || document.documentElement.dataset.desktopFs === "true") return;
+            const dock = getPortraitDockSnapshot();
+            if (!dock.isPortrait && !dock.active) return;
+            e.preventDefault();
+            e.stopPropagation();
+            void togglePortraitDock();
+            break;
+          }
           e.preventDefault();
           e.stopPropagation();
           if (s.isDesktop) s.toggleFull();
@@ -229,8 +242,16 @@ export function useFeedKeyboard(args: FeedKeyboardArgs) {
           s.videoRef.current?.play("keyboard_replay");
           s.toast(tr("feed.replayingFromStart"), "info", "playback-hint");
           break;
+        case "p":
+          if (!s.isDesktop || !s.canPlay || !isManualPipSupported()) return;
+          e.preventDefault();
+          e.stopPropagation();
+          toggleUniversalPip(s.videoRef.current?.el() ?? null, {
+            onNotice: (msg) => s.toast(msg, "info", "playback-hint"),
+          });
+          break;
         case "t":
-          if (!s.isDesktop) return;
+          if (!s.isDesktop || getPortraitDockSnapshot().active) return;
           e.preventDefault();
           e.stopPropagation();
           s.setTheater((v) => !v);

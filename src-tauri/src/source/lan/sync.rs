@@ -200,6 +200,27 @@ pub struct LanSourcesReceivedEvent {
     pub skipped: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanCookiePushReport {
+    pub source_id: String,
+    pub cookie_count: usize,
+    pub origin_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceCookiesUpdatedEvent {
+    pub source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    pub from_lan: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    pub cookie_count: usize,
+    pub origin_count: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LanSourceLibraryBucket {
@@ -219,6 +240,8 @@ pub struct LanContentPrefsPayload {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LanSourceOrgEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -511,6 +534,78 @@ fn clean_short_text(raw: &str, max_chars: usize) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Resolves authorized HTTPS cookie origin patterns/origins for a locally installed source
+/// (`manifest.network.origins` including valid wildcard patterns, plus active custom line /
+/// trusted mirrors when matching the manifest allowlist).
+pub(crate) fn resolve_authorized_cookie_origins_for_lan(
+    store: &SourceStore,
+    source_id: &str,
+    pkg: &super::super::manifest::SourcePackage,
+    apply_global_side_effects: bool,
+) -> Vec<String> {
+    fn push_fixed_if_valid(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        if super::super::manifest::is_wildcard_origin(raw) {
+            return;
+        }
+        if let Ok(parsed) = crate::network_policy::parse_target(raw) {
+            if parsed.scheme() == "https" {
+                let origin = parsed.origin().ascii_serialization();
+                let key = origin.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(origin);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if apply_global_side_effects && store.snapshot().active_source_id.as_deref() == Some(source_id) {
+        let current = crate::net::base();
+        if !current.is_empty() {
+            if let Ok(parsed) = crate::network_policy::parse_target(&current) {
+                if parsed.scheme() == "https"
+                    && pkg
+                        .manifest
+                        .network
+                        .origins
+                        .iter()
+                        .any(|entry| super::super::manifest::origin_entry_matches(&parsed, entry))
+                {
+                    push_fixed_if_valid(parsed.as_str(), &mut seen, &mut out);
+                }
+            }
+        }
+        for mirror in crate::lines::trusted_mirrors_snapshot() {
+            if let Ok(parsed) = crate::network_policy::parse_target(&mirror) {
+                if parsed.scheme() == "https"
+                    && pkg
+                        .manifest
+                        .network
+                        .origins
+                        .iter()
+                        .any(|entry| super::super::manifest::origin_entry_matches(&parsed, entry))
+                {
+                    push_fixed_if_valid(parsed.as_str(), &mut seen, &mut out);
+                }
+            }
+        }
+    }
+
+    for raw in &pkg.manifest.network.origins {
+        if super::super::manifest::is_wildcard_origin(raw) {
+            let norm = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        } else {
+            push_fixed_if_valid(raw, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
 /// Validates a line URL against `network_policy::parse_target` AND the target source's
 /// `manifest.network.origins` whitelist (never allowing arbitrary unapproved hosts).
 pub(crate) fn is_valid_line_for_source(store: &SourceStore, source_id: &str, raw_url: &str) -> bool {
@@ -582,6 +677,7 @@ pub(crate) fn sanitize_lan_sync_payload(
             out.insert(
                 sid,
                 LanSourceOrgEntry {
+                    alias: entry.alias.as_deref().and_then(|s| clean_short_text(s, 40)),
                     group: entry.group.as_deref().and_then(|s| clean_short_text(s, 40)),
                     note: entry.note.as_deref().and_then(|s| clean_short_text(s, 200)),
                     pinned: entry.pinned,
@@ -711,7 +807,11 @@ pub(crate) async fn import_source_package_local(
     invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
     let prev_active = store.snapshot().active_source_id;
     let summary = store.install(pkg, sig_info, activate_if_none)?;
+    if apply_runtime_side_effects {
+        crate::source::browser_fetch::clear_for_source(None, &summary.id);
+    }
     if apply_runtime_side_effects && (prev_active.is_none() && summary.active || prev_active.as_deref() == Some(summary.id.as_str())) {
+        crate::source::runtime::cancel_active_source_calls();
         crate::media::clear_caches();
         let origin = store
             .active_package()

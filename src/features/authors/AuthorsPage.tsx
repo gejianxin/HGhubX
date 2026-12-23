@@ -5,6 +5,7 @@ import { useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { Empty } from "../../shared/ui/ui";
+import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { LocalSearchInput } from "../../shared/ui/LocalSearchInput";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { IBack, IHeart, IHeartF, IRefresh, ISearch, IUserF } from "../../shared/ui/icons";
@@ -36,9 +37,11 @@ export function AuthorsPage({ onBack, wide }: { onBack: () => void; wide: boolea
   const filterInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const requestSeqRef = useRef(0);
   const canAuthors = sourceStateStatus !== "ready" || capabilities.catalog.authors;
   const canFollow = !capabilities.account || accountFeatures.following;
-  const cacheKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
+  const sourceId = activeSource?.id ?? "default";
+  const cacheKey = `${sourceId}:${lineEpoch}`;
   useEffect(() => { setFilterQuery(""); setFollowEditing(false); setVisibleCount(AUTHORS_CHUNK_SIZE); }, [cacheKey]);
 
   const accept = useCallback((directory: AuthorDirectory) => {
@@ -48,6 +51,7 @@ export function AuthorsPage({ onBack, wide }: { onBack: () => void; wide: boolea
   }, []);
 
   const load = useCallback(async (force = false) => {
+    const seq = ++requestSeqRef.current;
     if (!canAuthors) {
       setSupported(false);
       setAuthors([]);
@@ -57,12 +61,20 @@ export function AuthorsPage({ onBack, wide }: { onBack: () => void; wide: boolea
       return;
     }
     setLoading(true); setError("");
-    try { accept(await loadAuthors(cacheKey, force)); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : tr("authors.couldntLoadAuthorsTryAgain")); }
-    finally { setLoading(false); }
+    try {
+      const directory = await loadAuthors(cacheKey, force);
+      if (requestSeqRef.current !== seq) return;
+      accept(directory);
+    } catch (cause) {
+      if (requestSeqRef.current !== seq) return;
+      setError(cause instanceof Error ? cause.message : tr("authors.couldntLoadAuthorsTryAgain"));
+    } finally {
+      if (requestSeqRef.current === seq) setLoading(false);
+    }
   }, [accept, cacheKey, canAuthors]);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => () => { requestSeqRef.current += 1; }, []);
   useEffect(() => subscribeAuthors((directory, key) => {
     if (key === cacheKey) accept(directory);
   }), [accept, cacheKey]);
@@ -219,7 +231,9 @@ export function AuthorsPage({ onBack, wide }: { onBack: () => void; wide: boolea
       ) : loading && !authors ? (
         <div className="flex justify-center py-12"><Loader className="w-8 h-8" /></div>
       ) : error && !authors ? (
-        <Empty icon={<IUserF size={26} />} title={tr("authors.authorsFailedToLoad")} sub={error} action={tr("common.retry")} onAction={() => void load(true)} />
+        <Empty icon={<IUserF size={26} />} title={tr("authors.authorsFailedToLoad")} sub={error} action={tr("common.retry")} onAction={() => void load(true)}>
+          <ErrorRecoveryActions variant="surface" error={error} onRetry={() => void load(true)} className="mt-3" />
+        </Empty>
       ) : authors?.length ? (
         filterActive && filteredAuthors.length === 0 ? (
           <Empty

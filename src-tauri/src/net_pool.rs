@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const DNS_PIN_TTL: Duration = Duration::from_secs(180);
 pub(crate) const DOH_MIN_TTL: Duration = Duration::from_secs(30);
@@ -18,179 +18,86 @@ const MAX_POOLED_CLIENTS: usize = 32;
 const MAX_HOST_HEAL_ENTRIES: usize = 64;
 const HOST_HEAL_COOLDOWN: Duration = Duration::from_secs(3);
 const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(60);
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-const GNOME_PROXY_TTL: Duration = Duration::from_secs(60);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
+const WALL_IDLE_EVICT_THRESHOLD: Duration = Duration::from_secs(30);
+const RESUME_EVICT_COOLDOWN: Duration = Duration::from_secs(2);
+const STALE_POOL_EVICT_COOLDOWN: Duration = Duration::from_secs(5);
 
-/* ───────────────────── System proxy matcher (SWR + single-flight) ───────────────────── */
+/* ───────────────────── Unified ProxySnapshot (SWR + single-flight) ───────────────────── */
 
-struct MatcherState {
-    matcher: Option<Arc<Matcher>>,
-    expires: Instant,
-    refreshing: bool,
-    force_refresh: bool,
-    epoch: u64,
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+struct HashWriter<'a, H>(&'a mut H);
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl<H: std::hash::Hasher> std::fmt::Write for HashWriter<'_, H> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
 }
 
-static SYSTEM_MATCHER_STATE: Lazy<Mutex<MatcherState>> = Lazy::new(|| {
-    Mutex::new(MatcherState {
-        matcher: None,
-        expires: Instant::now(),
-        refreshing: false,
-        force_refresh: false,
-        epoch: 0,
-    })
-});
-static SYSTEM_MATCHER_PROBE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-type MatcherFlight = tokio::sync::OnceCell<Arc<Matcher>>;
-static SYSTEM_MATCHER_FLIGHT: Lazy<Mutex<Option<(u64, Weak<MatcherFlight>)>>> =
-    Lazy::new(|| Mutex::new(None));
-
-fn spawn_system_matcher_swr(handle: &tokio::runtime::Handle, epoch: u64) {
-    handle.spawn_blocking(move || {
-        let fresh = Arc::new(Matcher::from_system());
-        let mut st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if st.epoch == epoch {
-            st.matcher = Some(fresh);
-            st.expires = Instant::now() + SYSTEM_PROXY_TTL;
-            st.refreshing = false;
-            st.force_refresh = false;
-        }
-    });
+pub(crate) struct ProxySnapshot {
+    pub(crate) gnome_proxy: Option<String>,
+    pub(crate) system_explicit: Option<String>,
+    pub(crate) matcher: Arc<Matcher>,
+    matcher_has_proxy: bool,
+    os_proxy_enabled: bool,
+    #[cfg(target_os = "macos")]
+    macos_scutil_enabled: std::sync::OnceLock<bool>,
+    pub(crate) fingerprint: u64,
 }
 
-/// Non-blocking single-flight warmup so cold/invalidated refreshes offload
-/// OS proxy queries (`SCDynamicStore` / Windows Registry) onto Tokio's blocking pool.
-async fn ensure_system_proxy_warm() {
-    let cold_epoch = {
-        let now = Instant::now();
-        let mut st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if st.matcher.is_some() && !st.force_refresh {
-            if now >= st.expires && !st.refreshing {
-                st.refreshing = true;
-                let epoch = st.epoch;
-                let handle = tokio::runtime::Handle::current();
-                drop(st);
-                spawn_system_matcher_swr(&handle, epoch);
-            }
-            return;
+impl ProxySnapshot {
+    pub(crate) fn route_info(&self, target: &url::Url) -> (bool, Option<String>, bool) {
+        if !self.matcher_has_proxy {
+            return (false, None, false);
         }
-        st.epoch
-    };
+        match crate::apple_proxy::proxy_info_url(&self.matcher, target) {
+            Some((host, local_dns_socks)) => (true, host, local_dns_socks),
+            None => (false, None, false),
+        }
+    }
 
-    let flight = {
-        let mut slot = SYSTEM_MATCHER_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot
-            .as_ref()
-            .filter(|(ep, _)| *ep == cold_epoch)
-            .and_then(|(_, weak)| weak.upgrade())
+    pub(crate) fn is_os_proxy_enabled(&self) -> bool {
+        #[cfg(target_os = "macos")]
         {
-            existing
-        } else {
-            let created = Arc::new(MatcherFlight::new());
-            *slot = Some((cold_epoch, Arc::downgrade(&created)));
-            created
+            if self.os_proxy_enabled {
+                return true;
+            }
+            *self.macos_scutil_enabled.get_or_init(probe_macos_scutil_proxy)
         }
-    };
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.os_proxy_enabled
+        }
+    }
+}
 
-    let matcher = flight
-        .get_or_init(|| async move {
-            tokio::task::spawn_blocking(|| Arc::new(Matcher::from_system()))
-                .await
-                .unwrap_or_else(|_| Arc::new(Matcher::from_system()))
+#[cfg(target_os = "macos")]
+fn probe_macos_scutil_proxy() -> bool {
+    let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    ["HTTPEnable", "HTTPSEnable", "SOCKSEnable"]
+        .iter()
+        .any(|key| {
+            text.lines().any(|line| {
+                let mut parts = line.splitn(2, ':');
+                parts.next().map(str::trim) == Some(*key)
+                    && parts.next().map(|value| value.trim() == "1").unwrap_or(false)
+            })
         })
-        .await
-        .clone();
-
-    let mut st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if st.epoch == cold_epoch {
-        st.matcher = Some(matcher);
-        st.expires = Instant::now() + SYSTEM_PROXY_TTL;
-        st.refreshing = false;
-        st.force_refresh = false;
-    }
 }
-
-/// Keep per-target NO_PROXY/per-scheme/system matching consistent with reqwest,
-/// using stale-while-revalidate on Tokio runtimes and serialized cold probes otherwise.
-pub(crate) fn system_proxy_matcher() -> Arc<Matcher> {
-    let now = Instant::now();
-    {
-        let mut st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(matcher) = st.matcher.clone() {
-            if !st.force_refresh {
-                if now < st.expires {
-                    return matcher;
-                }
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    if !st.refreshing {
-                        st.refreshing = true;
-                        let epoch = st.epoch;
-                        drop(st);
-                        spawn_system_matcher_swr(&handle, epoch);
-                    }
-                    return matcher;
-                }
-            }
-        }
-    }
-
-    let _probe_guard = SYSTEM_MATCHER_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let epoch = {
-        let st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref matcher) = st.matcher {
-            if !st.force_refresh && now < st.expires {
-                return Arc::clone(matcher);
-            }
-        }
-        st.epoch
-    };
-    let fresh = Arc::new(Matcher::from_system());
-    let mut st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if st.epoch == epoch {
-        st.matcher = Some(Arc::clone(&fresh));
-        st.expires = Instant::now() + SYSTEM_PROXY_TTL;
-        st.refreshing = false;
-        st.force_refresh = false;
-    }
-    fresh
-}
-
-/// Return `(routes_via_proxy, intercepted_proxy_host, uses_local_dns_socks)` for `target`
-/// under the cached system matcher in a single intercept lookup.
-pub(crate) fn system_proxy_route_info(target: &url::Url) -> (bool, Option<String>, bool) {
-    let matcher = system_proxy_matcher();
-    match crate::apple_proxy::proxy_info(&matcher, target.as_str()) {
-        Some((host, local_dns_socks)) => (true, host, local_dns_socks),
-        None => (false, None, false),
-    }
-}
-
-fn clear_system_proxy_matcher() {
-    let mut st = SYSTEM_MATCHER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    st.epoch = st.epoch.wrapping_add(1);
-    st.force_refresh = true;
-    st.refreshing = false;
-    if let Ok(mut slot) = SYSTEM_MATCHER_FLIGHT.lock() {
-        *slot = None;
-    }
-}
-
-/* ───────────────────── Linux GNOME gsettings proxy (SWR + single-flight) ───────────────────── */
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod gnome {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct GnomeState {
-        value: Option<String>,
-        expires: Instant,
-        initialized: bool,
-        refreshing: bool,
-        force_refresh: bool,
-        epoch: u64,
-    }
 
     static GSETTINGS_MISSING: AtomicBool = AtomicBool::new(false);
     static GNOME_DESKTOP_ENABLED: Lazy<bool> = Lazy::new(|| {
@@ -199,20 +106,6 @@ mod gnome {
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
         )
     });
-    static GNOME_STATE: Lazy<Mutex<GnomeState>> = Lazy::new(|| {
-        Mutex::new(GnomeState {
-            value: None,
-            expires: Instant::now(),
-            initialized: false,
-            refreshing: false,
-            force_refresh: false,
-            epoch: 0,
-        })
-    });
-    static GNOME_PROBE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-    type GnomeFlight = tokio::sync::OnceCell<Option<String>>;
-    static GNOME_FLIGHT: Lazy<Mutex<Option<(u64, Weak<GnomeFlight>)>>> =
-        Lazy::new(|| Mutex::new(None));
 
     fn unquote(s: &str) -> String {
         let s = s.trim();
@@ -315,7 +208,7 @@ mod gnome {
         !*GNOME_DESKTOP_ENABLED || GSETTINGS_MISSING.load(Ordering::Relaxed)
     }
 
-    fn probe_gnome_proxy() -> Option<String> {
+    pub(super) fn probe_gnome_proxy() -> Option<String> {
         if gsettings_disabled() {
             return None;
         }
@@ -337,195 +230,331 @@ mod gnome {
             }
         }
     }
+}
 
-    fn spawn_gnome_swr(handle: &tokio::runtime::Handle, epoch: u64) {
-        handle.spawn_blocking(move || {
-            let detected = probe_gnome_proxy();
-            let mut st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if st.epoch == epoch {
-                st.value = detected;
-                st.expires = Instant::now() + GNOME_PROXY_TTL;
-                st.initialized = true;
-                st.refreshing = false;
-                st.force_refresh = false;
-            }
-        });
+fn build_proxy_snapshot() -> Arc<ProxySnapshot> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let proxy_override = crate::env::var("PROXY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    proxy_override.hash(&mut hash);
+
+    let mut env_proxy_set = false;
+    for name in [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    ] {
+        name.hash(&mut hash);
+        let val = std::env::var_os(name);
+        if !env_proxy_set && val.as_deref().and_then(|v| v.to_str()).is_some_and(|s| !s.trim().is_empty()) {
+            env_proxy_set = true;
+        }
+        val.hash(&mut hash);
     }
 
-    pub(super) async fn ensure_warm() {
-        if gsettings_disabled() {
-            return;
+    let mut has_no_proxy_override = false;
+    for name in ["NO_PROXY", "no_proxy"] {
+        name.hash(&mut hash);
+        let val = std::env::var_os(name);
+        if !has_no_proxy_override && val.as_deref().is_some_and(|v| !v.is_empty()) {
+            has_no_proxy_override = true;
         }
-        let cold_epoch = {
-            let now = Instant::now();
-            let mut st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if st.initialized && !st.force_refresh {
+        val.hash(&mut hash);
+    }
+
+    let matcher = Arc::new(Matcher::from_system());
+    let http_probe = http::Uri::from_static("http://probe.invalid/");
+    let https_probe = http::Uri::from_static("https://probe.invalid/");
+    let http_ip_probe = http::Uri::from_static("http://192.0.2.1/");
+    let https_ip_probe = http::Uri::from_static("https://192.0.2.1/");
+    let matcher_http_or_https = matcher.intercept(&http_probe).is_some()
+        || matcher.intercept(&https_probe).is_some();
+    let mut matcher_has_proxy = matcher_http_or_https
+        || matcher.intercept(&http_ip_probe).is_some()
+        || matcher.intercept(&https_ip_probe).is_some()
+        || has_no_proxy_override;
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    let (gnome_proxy, system_explicit, os_proxy_enabled) = {
+        let gp = gnome::probe_gnome_proxy();
+        let explicit = if proxy_override.is_some() {
+            proxy_override.clone()
+        } else if env_proxy_set {
+            None
+        } else {
+            gp.clone()
+        };
+        explicit.hash(&mut hash);
+        let enabled = gp.is_some();
+        (gp, explicit, enabled)
+    };
+
+    #[cfg(target_os = "windows")]
+    let (gnome_proxy, system_explicit, os_proxy_enabled) = {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let mut enabled = false;
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        {
+            let proxy_enable = key.get_value::<u32, _>("ProxyEnable").ok();
+            let proxy_server = key.get_value::<String, _>("ProxyServer").ok();
+            let proxy_override_reg = key.get_value::<String, _>("ProxyOverride").ok();
+            proxy_enable.hash(&mut hash);
+            proxy_server.hash(&mut hash);
+            proxy_override_reg.hash(&mut hash);
+            if proxy_override_reg.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                matcher_has_proxy = true;
+            }
+            enabled = proxy_enable == Some(1)
+                && proxy_server.as_deref().is_some_and(|s| !s.trim().is_empty());
+        }
+        (None, proxy_override.clone(), enabled)
+    };
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let (gnome_proxy, system_explicit, os_proxy_enabled) = {
+        use std::fmt::Write;
+        let _ = write!(HashWriter(&mut hash), "{:?}", matcher.as_ref());
+        #[cfg(target_os = "macos")]
+        let enabled = !env_proxy_set && matcher_http_or_https;
+        #[cfg(target_os = "ios")]
+        let enabled = false;
+        (None, proxy_override.clone(), enabled)
+    };
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    let (gnome_proxy, system_explicit, os_proxy_enabled) = (None, proxy_override.clone(), false);
+
+    let _ = (&mut matcher_has_proxy, env_proxy_set);
+
+    Arc::new(ProxySnapshot {
+        gnome_proxy,
+        system_explicit,
+        matcher,
+        matcher_has_proxy,
+        os_proxy_enabled,
+        #[cfg(target_os = "macos")]
+        macos_scutil_enabled: std::sync::OnceLock::new(),
+        fingerprint: hash.finish(),
+    })
+}
+
+struct ProxySnapshotState {
+    snapshot: Option<Arc<ProxySnapshot>>,
+    expires: Instant,
+    refreshing: bool,
+    force_refresh: bool,
+    epoch: u64,
+}
+
+static PROXY_SNAPSHOT_STATE: Lazy<RwLock<ProxySnapshotState>> = Lazy::new(|| {
+    RwLock::new(ProxySnapshotState {
+        snapshot: None,
+        expires: Instant::now(),
+        refreshing: false,
+        force_refresh: false,
+        epoch: 0,
+    })
+});
+static PROXY_SNAPSHOT_PROBE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+type ProxySnapshotFlight = tokio::sync::OnceCell<Arc<ProxySnapshot>>;
+type ProxySnapshotFlightSlot = Option<(u64, Weak<ProxySnapshotFlight>)>;
+static PROXY_SNAPSHOT_FLIGHT: Lazy<Mutex<ProxySnapshotFlightSlot>> =
+    Lazy::new(|| Mutex::new(None));
+
+fn spawn_proxy_snapshot_swr(handle: &tokio::runtime::Handle, epoch: u64) {
+    struct RefreshResetGuard {
+        epoch: u64,
+        done: bool,
+    }
+    impl Drop for RefreshResetGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+                if st.epoch == self.epoch {
+                    st.refreshing = false;
+                }
+            }
+        }
+    }
+    handle.spawn_blocking(move || {
+        let mut guard = RefreshResetGuard { epoch, done: false };
+        let fresh = build_proxy_snapshot();
+        let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+        if st.epoch == epoch {
+            st.snapshot = Some(fresh);
+            st.expires = Instant::now() + SYSTEM_PROXY_TTL;
+            st.refreshing = false;
+            st.force_refresh = false;
+        }
+        guard.done = true;
+    });
+}
+
+/// Non-blocking single-flight warmup returning the unified SWR `ProxySnapshot`
+/// (env vars + GNOME gsettings + OS system proxy matcher + fingerprint + enabled flag).
+pub(crate) async fn warm_proxy_snapshot() -> Arc<ProxySnapshot> {
+    let now = Instant::now();
+    {
+        let st = PROXY_SNAPSHOT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref snap) = st.snapshot {
+            if !st.force_refresh && now < st.expires {
+                return Arc::clone(snap);
+            }
+        }
+    }
+
+    let cold_epoch = {
+        let now = Instant::now();
+        let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref snap) = st.snapshot {
+            if !st.force_refresh {
+                let cached = Arc::clone(snap);
                 if now >= st.expires && !st.refreshing {
                     st.refreshing = true;
                     let epoch = st.epoch;
                     let handle = tokio::runtime::Handle::current();
                     drop(st);
-                    spawn_gnome_swr(&handle, epoch);
+                    spawn_proxy_snapshot_swr(&handle, epoch);
                 }
-                return;
+                return cached;
             }
-            st.epoch
-        };
+        }
+        st.epoch
+    };
 
-        let flight = {
-            let mut slot = GNOME_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = slot
-                .as_ref()
-                .filter(|(ep, _)| *ep == cold_epoch)
-                .and_then(|(_, weak)| weak.upgrade())
-            {
-                existing
-            } else {
-                let created = Arc::new(GnomeFlight::new());
-                *slot = Some((cold_epoch, Arc::downgrade(&created)));
-                created
+    let flight = {
+        let mut slot = PROXY_SNAPSHOT_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot
+            .as_ref()
+            .filter(|(ep, _)| *ep == cold_epoch)
+            .and_then(|(_, weak)| weak.upgrade())
+        {
+            existing
+        } else {
+            let created = Arc::new(ProxySnapshotFlight::new());
+            *slot = Some((cold_epoch, Arc::downgrade(&created)));
+            created
+        }
+    };
+
+    let snap = flight
+        .get_or_init(|| async move {
+            tokio::task::spawn_blocking(build_proxy_snapshot)
+                .await
+                .unwrap_or_else(|_| build_proxy_snapshot())
+        })
+        .await
+        .clone();
+
+    let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+    if st.epoch == cold_epoch {
+        st.snapshot = Some(Arc::clone(&snap));
+        st.expires = Instant::now() + SYSTEM_PROXY_TTL;
+        st.refreshing = false;
+        st.force_refresh = false;
+    }
+    snap
+}
+
+/// Read the cached unified `ProxySnapshot`, using stale-while-revalidate when a Tokio
+/// runtime handle is available and serialized cold probes otherwise.
+pub(crate) fn proxy_snapshot() -> Arc<ProxySnapshot> {
+    let now = Instant::now();
+    {
+        let st = PROXY_SNAPSHOT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref snap) = st.snapshot {
+            if !st.force_refresh && now < st.expires {
+                return Arc::clone(snap);
             }
-        };
-
-        let detected = flight
-            .get_or_init(|| async move {
-                tokio::task::spawn_blocking(probe_gnome_proxy)
-                    .await
-                    .unwrap_or(None)
-            })
-            .await
-            .clone();
-
-        let mut st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if st.epoch == cold_epoch {
-            st.value = detected;
-            st.expires = Instant::now() + GNOME_PROXY_TTL;
-            st.initialized = true;
-            st.refreshing = false;
-            st.force_refresh = false;
         }
     }
-
-    pub(super) fn get() -> Option<String> {
-        if gsettings_disabled() {
-            return None;
-        }
+    {
         let now = Instant::now();
-        {
-            let mut st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if st.initialized && !st.force_refresh {
+        let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref snap) = st.snapshot {
+            if !st.force_refresh {
                 if now < st.expires {
-                    return st.value.clone();
+                    return Arc::clone(snap);
                 }
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if let Some(handle) = crate::runtime_handle() {
+                    let stale = Arc::clone(snap);
                     if !st.refreshing {
                         st.refreshing = true;
                         let epoch = st.epoch;
-                        let stale = st.value.clone();
                         drop(st);
-                        spawn_gnome_swr(&handle, epoch);
-                        return stale;
+                        spawn_proxy_snapshot_swr(&handle, epoch);
                     }
-                    return st.value.clone();
+                    return stale;
                 }
             }
         }
+    }
 
-        let _probe_guard = GNOME_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let epoch = {
-            let st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if st.initialized && !st.force_refresh && now < st.expires {
-                return st.value.clone();
+    let _probe_guard = PROXY_SNAPSHOT_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let epoch = {
+        let st = PROXY_SNAPSHOT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref snap) = st.snapshot {
+            if !st.force_refresh && now < st.expires {
+                return Arc::clone(snap);
             }
-            st.epoch
-        };
-        let detected = probe_gnome_proxy();
-        let mut st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if st.epoch == epoch {
-            st.value = detected.clone();
-            st.expires = Instant::now() + GNOME_PROXY_TTL;
-            st.initialized = true;
-            st.refreshing = false;
-            st.force_refresh = false;
         }
-        detected
-    }
-
-    pub(super) fn clear() {
-        let mut st = GNOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        st.epoch = st.epoch.wrapping_add(1);
-        st.force_refresh = true;
+        st.epoch
+    };
+    let fresh = build_proxy_snapshot();
+    let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+    if st.epoch == epoch {
+        st.snapshot = Some(Arc::clone(&fresh));
+        st.expires = Instant::now() + SYSTEM_PROXY_TTL;
         st.refreshing = false;
-        if let Ok(mut slot) = GNOME_FLIGHT.lock() {
-            *slot = None;
-        }
+        st.force_refresh = false;
     }
+    fresh
+}
+
+#[allow(dead_code)]
+pub(crate) fn system_proxy_matcher() -> Arc<Matcher> {
+    Arc::clone(&proxy_snapshot().matcher)
+}
+
+/// Return `(routes_via_proxy, intercepted_proxy_host, uses_local_dns_socks)` for `target`
+/// under the cached unified proxy snapshot in a single lookup.
+#[allow(dead_code)]
+pub(crate) fn system_proxy_route_info(target: &url::Url) -> (bool, Option<String>, bool) {
+    proxy_snapshot().route_info(target)
 }
 
 pub(crate) fn gnome_proxy() -> Option<String> {
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    {
-        gnome::get()
-    }
-    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
-    {
-        None
-    }
+    proxy_snapshot().gnome_proxy.clone()
 }
 
-/// Snapshot OS/env proxy settings off the async worker. Values (including any
-/// credentials) are only hashed in memory and never logged.
+/// Return the precomputed OS/env proxy fingerprint from the cached `ProxySnapshot`.
+/// Values (including any credentials) are only hashed in memory and never logged.
 pub(crate) fn system_proxy_fingerprint() -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    let override_proxy = crate::net::proxy_override();
-    override_proxy.hash(&mut hash);
-    for name in [
-        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-    ] {
-        name.hash(&mut hash);
-        std::env::var_os(name).hash(&mut hash);
-    }
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    {
-        let explicit = if override_proxy.is_some() {
-            override_proxy
-        } else if crate::net::env_proxy_set() {
-            None
-        } else {
-            gnome_proxy()
-        };
-        explicit.hash(&mut hash);
-    }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    format!("{:?}", system_proxy_matcher()).hash(&mut hash);
-    #[cfg(target_os = "windows")]
-    {
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
-        {
-            key.get_value::<u32, _>("ProxyEnable").ok().hash(&mut hash);
-            key.get_value::<String, _>("ProxyServer").ok().hash(&mut hash);
-            key.get_value::<String, _>("ProxyOverride").ok().hash(&mut hash);
-        }
-    }
-    hash.finish()
+    proxy_snapshot().fingerprint
 }
 
 pub(crate) async fn ensure_proxy_caches_warm() {
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    gnome::ensure_warm().await;
-    ensure_system_proxy_warm().await;
+    let _ = warm_proxy_snapshot().await;
 }
 
 pub(crate) fn clear_proxy_caches() {
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    gnome::clear();
-    clear_system_proxy_matcher();
+    let mut st = PROXY_SNAPSHOT_STATE.write().unwrap_or_else(|e| e.into_inner());
+    st.epoch = st.epoch.wrapping_add(1);
+    st.force_refresh = true;
+    st.refreshing = false;
+    if let Ok(mut slot) = PROXY_SNAPSHOT_FLIGHT.lock() {
+        *slot = None;
+    }
 }
 
 /* ───────────────────── Shared reqwest::Client Pool & PinnedDnsResolver ───────────────────── */
@@ -825,6 +854,26 @@ static DNS_FLIGHTS: Lazy<Mutex<HashMap<(PoolKey, String), Weak<DnsFlight>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static LAST_HOST_HEAL: Lazy<Mutex<HashMap<String, Instant>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static LAST_POOL_ACTIVITY: Lazy<Mutex<Option<(Instant, SystemTime)>>> =
+    Lazy::new(|| Mutex::new(None));
+static LAST_RESUME_EVICT: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+static LAST_STALE_POOL_EVICT: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+
+pub(crate) fn apply_transport_defaults(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let builder = builder
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .tcp_keepalive_interval(Some(Duration::from_secs(10)))
+        .tcp_keepalive_retries(Some(3))
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_timeout(Duration::from_secs(8))
+        .http2_keep_alive_while_idle(false)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let builder = builder.tcp_user_timeout(Some(Duration::from_secs(10)));
+    builder
+}
 static RUSTLS_CONFIG: Lazy<Result<rustls::ClientConfig, ()>> = Lazy::new(|| {
     let _ = rustls_rustcrypto::provider().install_default();
     let provider = rustls::crypto::CryptoProvider::get_default()
@@ -864,10 +913,8 @@ fn build_pooled_client(
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
-        .gzip(true)
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(8)
-        .pool_idle_timeout(Duration::from_secs(90));
+        .gzip(true);
+    let mut builder = apply_transport_defaults(builder);
     if key.strict || (key.public_dns && !key.proxy_active) {
         builder = builder.dns_resolver(Arc::clone(&resolver));
     }
@@ -895,6 +942,7 @@ pub(crate) async fn get_or_create_pool(
     key: PoolKey,
     explicit_proxy: Option<String>,
 ) -> Result<Arc<PooledClient>, String> {
+    let _ = evict_if_system_slept();
     {
         let pool = CLIENT_POOL.read().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = pool.get(&key) {
@@ -1106,12 +1154,137 @@ pub(crate) fn heal_host_dns(host: &str) -> bool {
     true
 }
 
+fn is_stale_connection_error(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("net_timeout")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("closed before message completed")
+        || lower.contains("http2 error")
+        || lower.contains("channel closed")
+        || lower.contains("error sending request")
+        || lower.contains("error reading a body")
+        || lower.contains("connection aborted")
+}
+
+fn evict_pooled_clients_only() -> usize {
+    let removed = CLIENT_POOL
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain_all();
+    let evicted = removed.len();
+    for pooled in removed {
+        pooled
+            .resolver
+            .pins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+    POOL_BUILDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    DNS_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    evicted
+}
+
+/// Drop pooled TCP/HTTP2 clients if wall-clock time jumped past monotonic time (OS sleep/Doze)
+/// or stayed completely idle beyond `WALL_IDLE_EVICT_THRESHOLD`, keeping media/header caches intact.
+pub(crate) fn evict_if_system_slept() -> bool {
+    let now_mono = Instant::now();
+    let now_wall = SystemTime::now();
+    let should_evict = {
+        let mut last = LAST_POOL_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+        let check = last.map(|(prev_mono, prev_wall)| {
+            let mono_elapsed = now_mono.saturating_duration_since(prev_mono);
+            let wall_elapsed = now_wall.duration_since(prev_wall).unwrap_or(Duration::ZERO);
+            let hit = wall_elapsed >= WALL_IDLE_EVICT_THRESHOLD
+                || wall_elapsed > mono_elapsed.saturating_add(SLEEP_JUMP_THRESHOLD);
+            (hit, wall_elapsed, mono_elapsed)
+        });
+        *last = Some((now_mono, now_wall));
+        check
+    };
+    let Some((true, wall_elapsed, mono_elapsed)) = should_evict else {
+        return false;
+    };
+    let evicted = evict_pooled_clients_only();
+    crate::net::clear_doh_client();
+    if evicted > 0 && crate::playback_log::enabled() {
+        crate::playback_log::record(
+            "network.pool_evict",
+            serde_json::json!({
+                "reason": "sleep_or_idle",
+                "evicted": evicted,
+                "wall_ms": wall_elapsed.as_millis() as u64,
+                "mono_ms": mono_elapsed.as_millis() as u64,
+            }),
+        );
+    }
+    evicted > 0
+}
+
+/// Throttled eviction of idle/zombie HTTP/2 and TCP pools on foreground return without
+/// bumping `MEDIA_CONFIG_GENERATION` or dropping playlist/segment/header caches.
+pub(crate) fn evict_pools_on_resume() -> bool {
+    let now = Instant::now();
+    let now_wall = SystemTime::now();
+    {
+        let mut last = LAST_RESUME_EVICT.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < RESUME_EVICT_COOLDOWN) {
+            return false;
+        }
+        *last = Some(now);
+    }
+    *LAST_POOL_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, now_wall));
+    let evicted = evict_pooled_clients_only();
+    crate::net::clear_doh_client();
+    if evicted > 0 && crate::playback_log::enabled() {
+        crate::playback_log::record(
+            "network.pool_evict",
+            serde_json::json!({
+                "reason": "foreground_resume",
+                "evicted": evicted,
+            }),
+        );
+    }
+    evicted > 0
+}
+
 pub(crate) fn heal_host_for_error(reason: &str, host: &str) {
-    if is_connectish_error(reason) {
+    let stale = is_stale_connection_error(reason);
+    if is_connectish_error(reason) || stale {
         if !host.is_empty() {
             heal_host_dns(host);
         } else if let Some(extracted) = extract_error_host(reason) {
             heal_host_dns(&extracted);
+        }
+    }
+    if stale {
+        let now = Instant::now();
+        let should_evict = {
+            let mut last = LAST_STALE_POOL_EVICT.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|prev| now.saturating_duration_since(prev) < STALE_POOL_EVICT_COOLDOWN) {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        };
+        if should_evict {
+            let evicted = evict_pooled_clients_only();
+            crate::net::clear_doh_client();
+            if evicted > 0 && crate::playback_log::enabled() {
+                crate::playback_log::record(
+                    "network.pool_evict",
+                    serde_json::json!({
+                        "reason": "stale_socket_error",
+                        "evicted": evicted,
+                    }),
+                );
+            }
         }
     }
 }
@@ -1151,21 +1324,10 @@ pub(crate) fn clear_proxy_pools() {
 }
 
 pub(crate) fn clear_all_pools() {
-    let removed = CLIENT_POOL
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain_all();
-    for pooled in removed {
-        pooled
-            .resolver
-            .pins
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-    POOL_BUILDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    DNS_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let _ = evict_pooled_clients_only();
     LAST_HOST_HEAL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *LAST_RESUME_EVICT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST_STALE_POOL_EVICT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]

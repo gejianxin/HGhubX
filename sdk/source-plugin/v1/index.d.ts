@@ -99,8 +99,8 @@ export interface SourceManifest {
     /** 可选封面比例提示：默认 "auto"（客户端按实际加载封面自动识别并缓存）；也可显式声明 "portrait"（3:4）、"landscape"（16:9）或 "square"（1:1）。 */
     coverAspect?: SourceCoverAspect;
   };
-  /** List sort options for the channel sort menu (see `catalogSortDefaultKey`). */
-  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[]; sorts?: CatalogSort[] };
+  /** List sort options (`sorts` for channel/tag/author-profile/topic menus; see `catalogSortDefaultKey`). `authorSorts` is deprecated: still parsed, no longer rendered. */
+  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[]; sorts?: CatalogSort[]; /** @deprecated Parsed for compatibility only; the authors directory no longer renders server sorts. */ authorSorts?: CatalogSort[] };
   links?: { videoIdPathPattern?: string };
   account?: SourceAccountConfig;
 }
@@ -174,9 +174,10 @@ export interface SourceCapabilities {
   home?: boolean;
   search: true;
   catalog?: { categories?: boolean; topics?: boolean; tags?: boolean; rankings?: boolean; authors?: boolean };
-  detail: { episodes: true; related?: boolean; comments?: boolean };
-  /** 声明任意 network origin 的包至少要支持 hls、mp4 之一；subtitles 为保留字段，当前暂未启用。 */
-  playback?: { hls?: boolean; mp4?: boolean; subtitles?: boolean };
+  /** 在线视频源须启用 `detail.episodes: true` 与至少一种播放格式；纯图文源只需 `search: true` 与 `posts: true`，无需伪造 `detail.episodes` 或 `playback`。 */
+  detail?: { episodes?: boolean; related?: boolean; comments?: boolean };
+  /** 联网视频源至少要支持 hls、mp4 之一；纯图文源可省略或全置 false；qualities 表示源会返回动态多档画质列表；subtitles 为保留字段，当前暂未启用。 */
+  playback?: { hls?: boolean; mp4?: boolean; subtitles?: boolean; qualities?: boolean };
   posts?: boolean;
   account?: boolean;
   lines?: boolean;
@@ -215,14 +216,26 @@ export interface HostFetchRequest {
   url: string;
   method?: "GET" | "POST" | "HEAD" | "PUT" | "DELETE";
   headers?: Record<string, string>;
-  /** 仅向允许发送凭据的同源业务域附带的 Cookie（对象键值对或 "a=1; b=2" 串；null/空值删除同名项）；不会发送到 publishOrigins、一键检测或跨 origin 重定向目标。 */
+  /**
+   * 仅向允许发送凭据的同源业务域附带的 Cookie（对象键值对或 "a=1; b=2" 串；null/空值删除同名项）；
+   * 不会发送到 publishOrigins、一键检测或跨 origin 重定向目标。
+   * 宿主会自动将该源统一持久化（应用内浏览器获取、手动/Netscape cookies.txt 导入、自动过检回写或局域网推送）的同源 Cookie
+   * 注入授权 `origins` 的请求，并与本字段显式传入的 Cookie 合并（显式字段优先）。
+   */
   cookies?: Record<string, string | null> | string;
   body?: string;
+  /** 请求体的原始字节（标准 Base64 编码）；设置且非空时优先于 `body` 使用，按解码后的字节原样发送（适用于加密/二进制请求体）；非法 Base64 时抛错；与 `body` 同受 256 KiB 请求体上限约束。 */
+  bodyB64?: string;
   timeoutMs?: number;
   /** 默认 "follow"（最多 5 跳，同源重定向自动延续当次 Set-Cookie，跨 origin 剥离 Cookie 与 Authorization）；设为 "manual" 时直接返回 3xx 响应与本次 Set-Cookie。 */
   redirect?: "follow" | "manual";
   /** 默认 "text"；设为 "base64" 时返回原始字节的标准 Base64（bodyBase64），text 置空。 */
   responseType?: "text" | "base64";
+  /**
+   * 浏览器模式下普通文本 GET 进入整页导航时的可选 HTML 就绪提示：仅在普通页面已可读且全部 Rust 正则表达式匹配时提前返回快照。
+   * 最多 4 条，每条最多 256 UTF-8 字节；请匹配解析所需的完整内容。无匹配或任一表达式无效时沿用正常等待；不改变同源快速取页或站点验证。
+   */
+  browserReadyHtml?: string[];
 }
 
 export interface HostFetchResponse {
@@ -527,12 +540,19 @@ export interface HostCrypto {
 export interface SourceHost {
   readonly info: HostInfo;
   readonly auth: { readonly token: string | null };
-  /** 同步；timeoutMs 默认 10000 且转秒后夹紧至 2~20 秒；body 仅 POST/PUT/DELETE 发送；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
+  /**
+   * 同步；timeoutMs 默认 10000 且转秒后夹紧至 2~20 秒；body 仅 POST/PUT/DELETE 发送；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。
+   * 对授权 `origins` 的请求，宿主自动注入该源已持久化的站点 Cookie（含应用内浏览器获取、手动导入、自动过检与局域网接收）与学习到的 User-Agent，显式传参优先。
+   */
   fetch(input: HostFetchRequest): HostFetchResponse;
-  /** 异步并发；返回真实 Promise，沿用与 fetch 完全一致的安全白名单、SSRF/DNS 固定、同源 Cookie 隔离、重定向、超时与浏览器模式路由规则；单次调用最多 8 路并发在途（最多 32 个未决请求），适合配合 Promise.all / Promise.race 并行拉取上游接口。 */
+  /**
+   * 异步并发；返回真实 Promise，沿用与 fetch 完全一致的安全白名单、SSRF/DNS 固定、同源 Cookie 持久化自动注入与隔离、重定向、超时与浏览器模式路由规则；
+   * 单次调用最多 8 路并发在途（最多 32 个未决请求），适合配合 Promise.all / Promise.race 并行拉取上游接口。
+   */
   fetchAsync(input: HostFetchRequest): Promise<HostFetchResponse>;
   /** 同步；经应用内隔离 WebView 以 GET 方式获取白名单 HTTPS 响应与同源 Cookie（响应体上限 2 MiB UTF-8；默认在同源会话预热后优先走并发 window.fetch() 快路径保留原始 JSON/HTML，需 DOM 渲染时传 render: true 或 waitForSelector/waitMs）。 */
   browserFetch(input: HostBrowserFetchRequest): HostFetchResponse;
+  /** 同步；输入 HTML 上限 2 MiB、CSS 选择器上限 256 字节，单次最多返回 5000 个匹配节点（同一调用内复用文档解析缓存）。 */
   htmlQuery(html: string, selector: string): { text: string; html: string; attrs: Record<string, string> }[];
   readonly crypto: HostCrypto;
   readonly storage: {
@@ -561,7 +581,12 @@ export interface SourceAuthor {
   followers?: number;
 }
 export interface SourceVideoCard {
+  /** Stable series identifier within this source; preserve large IDs as strings. */
+  series_id?: string;
+  season?: number;
   id: SourceId;
+  /** 可选内容类型：缺省为 `"video"`；设为 `"post"` 时须同时开启 `capabilities.posts: true` 并实现 `post({ id })`。在搜索与列表（频道、专题、标签、关注、作者作品、相关推荐）中会渲染为帖子卡片并直接打开图文详情，按 `kind:id` 独立去重且不会混入视频滑动 Feed；竖屏全屏 `home()` 会自动跳过 `"post"` 条目。 */
+  kind?: "video" | "post";
   title: string;
   cover: string;
   /** 主封面加载失败时客户端按序尝试的备选 HTTPS 封面地址。 */
@@ -586,6 +611,10 @@ export interface SourceVideoCard {
 }
 export interface SourceEpisode { ep_num: number; title: string; duration: number; status: number }
 export interface SourceVideoDetail {
+  /** Stable series identifier within this source; preserve large IDs as strings. */
+  series_id?: string;
+  season?: number;
+  seasons?: SourceVideoCard[];
   id: SourceId;
   title: string;
   description: string;
@@ -620,17 +649,136 @@ export interface SourcePlaybackHeaders {
   /** 仅接受合法 RFC 6454 http(s) origin（无路径、查询串、认证信息或私网主机），由宿主媒体代理附带。 */
   Origin?: string;
 }
-export type SourcePlaybackHlsKey =
+export interface SourcePlaybackDecryptHlsKeyEntry {
+  /** 16 字节 AES-128 HLS 密钥（默认支持 Base64/Base64URL、32 位 Hex 或 16 字节 ASCII）。 */
+  key: string;
+  encoding?: ImageDecryptKeyEncoding;
+  /** 可选 16 字节十六进制 IV（`0x` + 32 位十六进制或 32 位十六进制）。 */
+  iv?: string;
+  /** 可选；仅覆写匹配该 URI 的 `#EXT-X-KEY` 条目；省略时覆写本流所有非 NONE `#EXT-X-KEY`（或无 KEY 标签时自动注入）。 */
+  uri?: string;
+}
+export type SourcePlaybackHlsKey = string | SourcePlaybackDecryptHlsKeyEntry;
+export type SourcePlaybackDecryptHlsKey =
+  | ({ kind: "hls-key" } & SourcePlaybackDecryptHlsKeyEntry)
+  | {
+      kind: "hls-key";
+      /** 同一播放列表包含多个不同 `#EXT-X-KEY` URI 时按序声明（最多 8 项）。 */
+      entries: SourcePlaybackDecryptHlsKeyEntry[];
+    };
+export type SourcePlaybackDecryptMp4CencKeySpec =
   | string
   | {
-      /** 16 字节 AES-128 HLS 密钥（默认支持 Base64/Base64URL、32 位 Hex 或 16 字节 ASCII）。 */
+      /** 16 字节 ISO/IEC 23001-7 密钥。 */
       key: string;
       encoding?: ImageDecryptKeyEncoding;
-      /** 可选 16 字节十六进制 IV（`0x` + 32 位十六进制或 32 位十六进制）。 */
-      iv?: string;
-      /** 可选；仅覆写匹配该 URI 的 `#EXT-X-KEY` 条目；省略时覆写本流所有非 NONE `#EXT-X-KEY`（或无 KEY 标签时自动注入）。 */
-      uri?: string;
     };
+export interface SourcePlaybackDecryptMp4Cenc {
+  kind: "mp4-cenc";
+  /** 可选加密方案过滤；省略或 `"auto"` 时自动按 `schm` 识别 `cenc`、`cens`、`cbc1`、`cbcs`。 */
+  scheme?: "auto" | "cenc" | "cens" | "cbc1" | "cbcs";
+  /** 单密钥或默认 16 字节密钥（默认支持 Base64/Base64URL、32 位 Hex 或 16 字节 ASCII）。 */
+  key?: string;
+  encoding?: ImageDecryptKeyEncoding;
+  /** 可选 16 字节 Key ID（32 位 Hex、标准 UUID 或 Base64）；指定时仅解密匹配该 KID 的轨道。 */
+  kid?: string;
+  /** 可选多轨道多 KID 密钥表（键为 16 字节 KID 的 Hex/UUID/Base64，最多 32 项）。 */
+  keys?: Record<string, SourcePlaybackDecryptMp4CencKeySpec>;
+}
+export type SourcePlaybackDecryptByteStep =
+  | {
+      op: "strip-prefix";
+      /** 固定剥离前导字节数（1～65536）。 */
+      bytes: number;
+    }
+  | {
+      op: "magic-scan";
+      /** 目标容器魔数；默认 `"auto"`（按序匹配 `m3u8`/`ts`/`fmp4`/`mp4`/`webm`）。 */
+      magic?: "auto" | "mp4" | "ts" | "fmp4" | "webm" | "m3u8";
+      /** 最大前导扫描字节数（16～65536，默认 8192）。 */
+      maxScanBytes?: number;
+    }
+  | {
+      op: "png-chunk";
+      /** 4 字节首字母小写 PNG 辅助 chunk 名。 */
+      chunk: string;
+      /** chunk 载荷编码，默认 `"flag-zlib"`。 */
+      encoding?: "flag-zlib" | "raw" | "zlib";
+    }
+  | {
+      op: "decompress";
+      /** 有界解压编码（播放列表上限 8 MiB、分片上限 64 MiB）。 */
+      codec: "gzip" | "zlib" | "deflate-raw";
+    }
+  | {
+      op: "xor";
+      /** 重复异或密钥（最长 256 字节）；支持原生 HTTP Range 随机访问窗口解密。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+      /** 可选起始字节偏移（0～65536，默认 0）。 */
+      offset?: number;
+      /** 可选最大作用字节数（1～67108864；省略表示直到流尾）。 */
+      limit?: number;
+    }
+  | {
+      op: "rc4";
+      /** RC4 密钥（最长 256 字节）。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+      offset?: number;
+      limit?: number;
+    }
+  | {
+      op: "aes";
+      /** `"ctr"` 支持原生 HTTP Range 随机访问窗口解密（128-bit 大端计数器）；`"cbc"`/`"ecb"` 走整包缓冲解密。 */
+      mode: "cbc" | "ctr" | "ecb";
+      /** 16 / 24 / 32 字节 AES-128/192/256 密钥。 */
+      key: string;
+      encoding?: ImageDecryptKeyEncoding;
+      /** `"cbc"` / `"ctr"` 必填 16 字节 IV；`"ecb"` 省略。 */
+      iv?: string;
+      /** 可选 IV 编码；省略时沿用 `encoding` 或自动识别。 */
+      ivEncoding?: ImageDecryptKeyEncoding;
+      /** `"cbc"`/`"ecb"` 默认 `"pkcs7"`；`"ctr"` 固定无填充。 */
+      padding?: "pkcs7" | "none";
+      offset?: number;
+      limit?: number;
+    };
+export interface SourcePlaybackDecryptBytes {
+  kind: "bytes";
+  /** 作用目标：默认 `"segment"`（直链或 HLS 分片/初始化段）；`"playlist"` 仅作用于播放列表；`"all"` 同时作用于播放列表与分片。 */
+  target?: "segment" | "playlist" | "all";
+  /** 按序执行的字节变换步骤（1～8 步）。 */
+  steps: SourcePlaybackDecryptByteStep[];
+}
+export type SourcePlaybackDecrypt =
+  | SourcePlaybackDecryptHlsKey
+  | SourcePlaybackDecryptMp4Cenc
+  | SourcePlaybackDecryptBytes;
+export interface SourcePlaybackQuality {
+  /** 稳定档位标识（1～48 位 ASCII `[A-Za-z0-9._-]`，同一次返回内唯一）。 */
+  id: string;
+  /** 界面展示名（1～32 字符，不含 `<>` 与控制字符，如 `"自动"`、`"4K"`、`"1080P"`）。 */
+  label: string;
+  /** 可选上游 HTTP(S) 播放地址；省略时必须提供内联 `playlist`。 */
+  url?: string;
+  /** 可选内联 `#EXTM3U` 播放列表文本（上限 1 MiB，可引用 `inlinePlaylists` 中的键）；宿主注册并改写为 `url` 后剥离。 */
+  playlist?: string;
+  /** 可选；解析本档 `playlist` 中相对 URI 的上游 HTTP(S) 基址。 */
+  playlistBaseUrl?: string;
+  /** 可选；标记为自适应/自动档位。 */
+  isAuto?: boolean;
+  /** 可选；标记为默认档位。 */
+  default?: boolean;
+  /** 可选视频宽度（像素正整数）。 */
+  width?: number;
+  /** 可选视频高度（像素正整数）。 */
+  height?: number;
+  /** 可选码率（bps 正整数）。 */
+  bandwidth?: number;
+  /** 可选短角标（1～16 字符，不含 `<>` 与控制字符，如 `"Auto"`、`"HDR"`）。 */
+  badge?: string;
+}
 export interface SourcePlayback {
   id: SourceId | string;
   ep?: number | string;
@@ -638,15 +786,23 @@ export interface SourcePlayback {
   /** 视频时长（秒）；未知时建议返回 0。 */
   duration?: number;
   title: string;
-  /** 可播放时必须有非空上游 HTTPS 地址（勿写本地协议前缀）；也可经 video_url_hevc、streams.main / streams.hevc 或内联 playlist 返回。 */
+  /** 可播放时必须有非空上游 HTTPS 地址（勿写本地协议前缀）；也可经 video_url_hevc、streams.main / streams.hevc、qualities 或内联 playlist 返回。 */
   video_url?: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
-  /** 可选；插件已解密/拼装好的内联 `#EXTM3U` 播放列表文本（上限 1 MiB）。由宿主驻留内存并经现有 `/hls` 路由改写分发，绝不落盘或写入日志。 */
+  /** 可选；动态声明的多档画质列表（最多 16 项）；未显式提供 `video_url`/`video_url_hevc` 时宿主自动按默认/最高非自动档回填兼容字段。 */
+  qualities?: SourcePlaybackQuality[];
+  /** 可选；插件已解密/拼装好的内联 `#EXTM3U` 播放列表文本（上限 1 MiB，可引用 `inlinePlaylists` 中的键）。由宿主驻留内存并经现有 `/hls` 路由改写分发，绝不落盘或写入日志。 */
   playlist?: string;
-  /** 可选；用于解析内联 `playlist` 中相对分片/密钥 URI 的上游 HTTP(S) 基址（省略时回退使用 `video_url`）。 */
+  /** 可选；对应 `hevc` 槽位的内联 `#EXTM3U` 播放列表文本（上限 1 MiB，可引用 `inlinePlaylists` 中的键），宿主注册后剥离。 */
+  playlistHevc?: string;
+  /** 可选；多轨/分片内联子清单映射表（最多 16 项；键 1～64 位 `[A-Za-z0-9._-]`，值须以 `#EXTM3U` 开头，单份上限 512 KiB、总计上限 2 MiB）。主清单或 `qualities[].playlist` 中的独立行及 `URI="..."` 精确匹配键时自动改写为同作用域内联子清单，宿主在返回前端前剥离。 */
+  inlinePlaylists?: Record<string, string>;
+  /** 可选；用于解析内联 `playlist`/`playlistHevc`/`inlinePlaylists` 中相对分片/密钥 URI 的上游 HTTP(S) 基址（省略时回退使用 `video_url`）。 */
   playlistBaseUrl?: string;
-  /** 可选；单流作用域的 16 字节 AES-128 `#EXT-X-KEY` 密钥字节（仅驻留内存并经现有 `/seg` 路由按随机令牌分发，切源/清缓存即清空，绝不落盘或写入日志）。 */
+  /** 可选；统一的流级声明式解密管线（单条或最多 8 条有序数组，支持 `hls-key`、`mp4-cenc` 与可组合 `bytes` 变换）。宿主在返回前端前剥离该字段并按当前源与请求作用域驻留内存（随清缓存/切源/代理变更清空，绝不落盘或写入日志）。 */
+  decrypt?: SourcePlaybackDecrypt | SourcePlaybackDecrypt[];
+  /** 可选（兼容简写，等价于 `decrypt: { kind: "hls-key", ... }`）；单流作用域的 16 字节 AES-128 `#EXT-X-KEY` 密钥。 */
   hlsKey?: SourcePlaybackHlsKey;
   /** 可选流媒体请求头白名单（仅允许 Referer、User-Agent 与 Origin，其余头会被宿主静默丢弃）。 */
   headers?: SourcePlaybackHeaders;
@@ -674,7 +830,7 @@ export interface SourcePost {
 }
 export interface SourceSearchRequest extends SourcePageRequest {
   q: string;
-  /** 省略或为 null 时搜索视频。 */
+  /** 省略或为 null 时搜索视频；纯图文源默认传入 `"post"`；混合站可在 `"video"` 结果条目中标注 `kind: "post"` 以直开图文详情。 */
   kind?: "video" | "post" | null;
 }
 export interface SourceSearchResult<T> extends SourcePage<T> { keyword: string }
@@ -720,6 +876,8 @@ export interface SourceTag {
   video_count?: number;
 }
 export interface SourceTagGroup { code?: string; id?: SourceId; name: string; sort?: number; tags: SourceTag[] }
+/** 运行时视频分类（`categories()` 的 items 元素）；`id` 会作为 `category` 的 `cate` 传入。 */
+export interface SourceCategory { id: string; name: string }
 export interface SourcePostCategory { id: SourceId; name: string; route: string; intro?: string; sort?: number }
 export interface SourceComment {
   id: SourceId;
@@ -828,21 +986,41 @@ type CategoryRequest = SourcePageRequest & {
 };
 type WriteResult = JsonValue | void;
 
-/** 赋给 module.exports；在同一进程的不同调用之间不要依赖 JS 全局变量。 */
+/**
+ * 标准站点访问 / Cookie 错误前缀约定。
+ * 当上游站点要求站点 Cookie（如浏览器登录 / OAuth）或人工过检时，插件应抛出：
+ * - `new Error("SRC_COOKIE_REQUIRED: <简短原因>")`
+ * - `new Error("SRC_SITE_VERIFY: <简短原因>")`
+ *
+ * 切勿在错误文案中硬编码客户端设置菜单路径。宿主与前端会剥离前缀并原地展示简短原因，
+ * 自动高亮「站点验证与 Cookie」（Android TV 端高亮「通过局域网从手机/电脑同步 Cookie」），
+ * 用户在应用内浏览器完成获取、手动导入（含 Netscape `cookies.txt`）或经局域网同步后，
+ * Cookie 自动按源持久化并注入授权 `origins` 的后续 `host.fetch` / `host.fetchAsync` 请求，同时原地自动重试。
+ */
+export type SourceSiteAccessErrorCode = "SRC_COOKIE_REQUIRED" | "SRC_SITE_VERIFY";
+
+/**
+ * 赋给 module.exports；在同一进程的不同调用之间不要依赖 JS 全局变量。
+ * 站点需 Cookie 或人工验证时请抛出 `SRC_COOKIE_REQUIRED: <简短原因>` 或 `SRC_SITE_VERIFY: <简短原因>`，见 `SourceSiteAccessErrorCode`。
+ */
 export interface SourcePlugin {
   init?: SourceMethod<NoInput, WriteResult>;
   home?: SourceMethod<SourcePageRequest, SourcePage<SourceVideoCard>>;
   search: SourceMethod<SourceSearchRequest, SourceSearchResult<SourceVideoCard> | SourceSearchResult<SourcePost>>;
-  detail: SourceMethod<ById, SourceVideoDetail>;
+  /** 在线视频源必选；纯图文源可省略（改为实现 `post({ id })`）。 */
+  detail?: SourceMethod<ById, SourceVideoDetail>;
   playback?: SourceMethod<ByEpisode, SourcePlayback>;
 
   category?: SourceMethod<CategoryRequest, SourcePage<SourceVideoCard>>;
+  /** 可选；`capabilities.catalog.categories` 启用时标准版分类总览调用，返回运行时分类列表；返回项的 `id` 会作为 `category` 的 `cate` 传入。未实现时宿主返回 `supported: false`，总览保持 manifest 频道不变。 */
+  categories?: SourceMethod<NoInput, SourceItems<SourceCategory> & { supported?: boolean }>;
   originalVideos?: SourceMethod<CategoryRequest, SourcePage<SourceVideoCard>>;
   topics?: SourceMethod<NoInput, SourceItems<SourceTopic>>;
-  topic?: SourceMethod<SourcePageRequest & { slug: string }, SourceTopicDetail>;
+  /** 声明顶层 catalog.sorts 时传入当前选中的排序 key（含默认项）；未声明时省略 sort。 */
+  topic?: SourceMethod<SourcePageRequest & { slug: string; sort?: string }, SourceTopicDetail>;
   tags?: SourceMethod<NoInput, { categories: SourceTagGroup[] }>;
   hotTags?: SourceMethod<NoInput, SourceItems<{ name: string; slug: string }>>;
-  /** 标准版「全部标签」页传入的 tag 为 SourceTag.name（显示名），而非 id 或 slug。 */
+  /** 标准版「全部标签」页传入的 tag 为 SourceTag.name（显示名），而非 id 或 slug；声明顶层 catalog.sorts 时 sort 可为其中任一 key。 */
   tagVideos?: SourceMethod<SourcePageRequest & { tag: string; sort?: string | null }, SourcePage<SourceVideoCard>>;
   rank?: SourceMethod<{ kind: "hot" | "recommend" | "potential" }, SourceItems<SourceRankItem> & { type: string }>;
   searchHot?: SourceMethod<NoInput, SourceItems<{ video_id: SourceId; title: string; plays: string }>>;
@@ -861,7 +1039,8 @@ export interface SourcePlugin {
   popularAuthors?: SourceMethod<SourcePageRequest, SourceItems<SourceDirectoryAuthor> & { pagination?: SourcePagination; supported?: boolean }>;
   user?: SourceMethod<ById, SourceUser>;
   userStats?: SourceMethod<ById, { user_id: SourceId; like_count: number; following: number; followers: number; video_count: number; post_count: number }>;
-  userVideos?: SourceMethod<ById & SourcePageRequest, SourcePage<SourceVideoCard>>;
+  /** 声明顶层 catalog.sorts 时传入当前选中的排序 key（含默认项）；未声明时省略 sort。 */
+  userVideos?: SourceMethod<ById & SourcePageRequest & { sort?: string }, SourcePage<SourceVideoCard>>;
   following?: SourceMethod<SourcePageRequest, SourcePage<SourceVideoCard>>;
 
   login?: SourceMethod<SourceAuthSubmitInput, SourceLoginResult>;

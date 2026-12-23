@@ -11,7 +11,7 @@ import {
 } from "../api/api";
 import { exitDocumentFullscreen, getFullscreenElement } from "../lib/fullscreen";
 import { setSiteOrigin } from "../lib/siteOrigin";
-import { extractSourceChangedSnapshot, isSourceStateSnapshot } from "../lib/sourceEvents";
+import { applySourceCatalogChange, extractSourceChangedSnapshot, isSourceStateSnapshot, mergeSourceCatalogSnapshot, notifySourceChanged, SOURCE_CATALOG_CHANGED_EVENT } from "../lib/sourceEvents";
 import { setActiveCoverAspectSource } from "../ui/coverFit";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "../lib/securityMode";
 import {
@@ -33,7 +33,7 @@ import {
   syncNativeSystemBarTheme,
 } from "../lib/systemTheme";
 import type { User } from "../api/types";
-import { readAutoPip, readBackgroundPlay, readStorage, STORAGE_KEYS, writeAutoPip, writeBackgroundPlay } from "../storage/storage";
+import { clearHomePagesForSource, pruneRecentSourceIds, readAutoPip, readBackgroundPlay, readStorage, recordRecentSourceId, STORAGE_KEYS, writeAutoPip, writeBackgroundPlay } from "../storage/storage";
 import {
   getHistorySnapshot,
   pickGuestData,
@@ -45,6 +45,7 @@ import {
   type PeerLibraryMergeInput,
   type PeerLibraryMergeResult,
   type SaveGuestOptions,
+  type SourceLibrarySnapshot,
 } from "./accountData";
 import type { LanSourceLibraryBucket } from "../lan/types";
 import { normalizeHiddenPlaybackButtons, type PlaybackButton } from "./playbackControls";
@@ -169,6 +170,8 @@ type Persist = GuestData & {
   skipIntroSecs: number;
   /** Seconds before episode end to auto-advance to next episode (0 = off, max 600). */
   skipOutroSecs: number;
+  /** Filter short ad blocks inserted into VOD HLS playlists (off by default). */
+  hlsAdFilter: boolean;
   /** Mobile long-press left-half slow motion (0.5x); default false = whole-screen fast hold. */
   holdSlowEnabled: boolean;
   /** Mobile Feed controls hidden from the on-screen chrome (`settings` is always visible). */
@@ -183,7 +186,7 @@ const DEFAULTS: Persist = {
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
   balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: false, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
-  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
+  skipIntroSecs: 0, skipOutroSecs: 0, hlsAdFilter: false, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
 };
 
 function clampSkipSecs(raw: unknown): number {
@@ -302,6 +305,7 @@ function loadPersistWithMeta(): LoadedPersist {
     const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
     const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
     const skipOutroSecs = clampSkipSecs(p.skipOutroSecs);
+    const hlsAdFilter = p.hlsAdFilter === true;
     const holdSlowEnabled = p.holdSlowEnabled === true;
     const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(p.hiddenPlaybackButtons);
     const oledGuard = p.oledGuard === true;
@@ -333,6 +337,7 @@ function loadPersistWithMeta(): LoadedPersist {
       enhanceStrength,
       skipIntroSecs,
       skipOutroSecs,
+      hlsAdFilter,
       holdSlowEnabled,
       hiddenPlaybackButtons,
       oledGuard,
@@ -419,6 +424,7 @@ type Store = {
   dynamicColorSpec: DynamicColorSpec; setDynamicColorSpec: (spec: DynamicColorSpec) => void;
   tab: Tab; setTab: (t: Tab) => void;
   stack: Page[]; push: (p: PageInput) => void; openRootPage: (p: PageInput) => void; pop: () => void;
+  activateSourceAndPush: (sourceId: string, page: PageInput) => Promise<void>;
   user: User | null; setUser: (u: User | null, origin?: string) => void;
   accountScope: string; accountSync: { busy: boolean; error: string; authError: boolean; lastSynced: number; favoritesKnown: boolean };
   accountGeneration: () => number;
@@ -445,6 +451,9 @@ type Store = {
   mergePeerLibrary: (incoming: PeerLibraryMergeInput, targetOrOptions?: string | null | MergePeerLibraryOptions) => PeerLibraryMergeResult;
   mergePeerLibraries: (buckets: Readonly<Record<string, PeerLibraryMergeInput>> | null | undefined, installedSourceIds?: Iterable<string>, expectedAccountScope?: string) => MultiSourceMergeResult;
   exportSourceLibraries: (installedSourceIds?: Iterable<string>) => Record<string, LanSourceLibraryBucket>;
+  sourceLibraryRevision: number;
+  readSourceLibrarySnapshot: (sourceId: string, session?: { userId: number; origin: string } | null, sourceOrigins?: readonly string[]) => SourceLibrarySnapshot;
+  removeOtherSourceFavorite: (sourceId: string, kind: "video" | "post", id: number, session?: { userId: number; origin: string } | null, sourceOrigins?: readonly string[]) => boolean;
   toggleFollowLocal: (uid: number) => boolean;
   theater: boolean; setTheater: (v: boolean | ((p: boolean) => boolean)) => void;
   fs: boolean; setFs: (v: boolean | ((p: boolean) => boolean)) => void;
@@ -465,6 +474,7 @@ type Store = {
   enhanceStrength: EnhanceStrength; setEnhanceStrength: (strength: EnhanceStrength) => void;
   skipIntroSecs: number; setSkipIntroSecs: (secs: number) => void;
   skipOutroSecs: number; setSkipOutroSecs: (secs: number) => void;
+  hlsAdFilter: boolean; setHlsAdFilter: (on: boolean) => void;
   holdSlowEnabled: boolean; setHoldSlowEnabled: (on: boolean) => void;
   hiddenPlaybackButtons: PlaybackButton[]; setHiddenPlaybackButtons: (buttons: PlaybackButton[]) => void;
   oledGuard: boolean; setOledGuard: (on: boolean) => void;
@@ -501,7 +511,7 @@ export type ResolvedSourceCapabilities = {
   search: boolean;
   catalog: { categories: boolean; topics: boolean; tags: boolean; rankings: boolean; authors: boolean };
   detail: { episodes: boolean; related: boolean; comments: boolean };
-  playback: { hls: boolean; mp4: boolean; subtitles: boolean };
+  playback: { hls: boolean; mp4: boolean; subtitles: boolean; danmaku: boolean };
   posts: boolean;
   account: boolean;
   lines: boolean;
@@ -512,7 +522,7 @@ const ALL_CAPABILITIES: ResolvedSourceCapabilities = {
   search: true,
   catalog: { categories: true, topics: true, tags: true, rankings: true, authors: true },
   detail: { episodes: true, related: true, comments: true },
-  playback: { hls: true, mp4: true, subtitles: true },
+  playback: { hls: true, mp4: true, subtitles: true, danmaku: false },
   posts: true,
   account: true,
   lines: true,
@@ -523,7 +533,7 @@ const NO_CAPABILITIES: ResolvedSourceCapabilities = {
   search: false,
   catalog: { categories: false, topics: false, tags: false, rankings: false, authors: false },
   detail: { episodes: false, related: false, comments: false },
-  playback: { hls: false, mp4: false, subtitles: false },
+  playback: { hls: false, mp4: false, subtitles: false, danmaku: false },
   posts: false,
   account: false,
   lines: false,
@@ -560,7 +570,7 @@ function readTestFaceMask(): SuperResolutionTestFaceMask {
   return raw === "1" ? 1 : raw === "0.5" ? 0.5 : 0;
 }
 
-export type NavigationActions = Pick<Store, "setTab" | "push" | "openRootPage" | "pop">;
+export type NavigationActions = Pick<Store, "setTab" | "push" | "openRootPage" | "pop" | "activateSourceAndPush">;
 export type NavigationStackState = Pick<Store, "stack" | "push" | "openRootPage" | "pop">;
 export type NavigationState = Pick<Store, "tab" | "stack" | "setTab" | "push" | "openRootPage" | "pop">;
 export type PlaybackChromeState = Pick<Store, "theater" | "setTheater" | "fs" | "setFs" | "clean" | "setClean" | "locked" | "setLocked">;
@@ -579,6 +589,7 @@ export type AccountState = Pick<
   | "setCollected" | "setLiked" | "setFollowing" | "actionPending"
   | "toggleLikeLocal" | "toggleFavLocal" | "toggleFollowLocal"
   | "addHistory" | "clearHistory" | "removeHistory" | "mergePeerLibrary" | "mergePeerLibraries" | "exportSourceLibraries"
+  | "sourceLibraryRevision" | "readSourceLibrarySnapshot" | "removeOtherSourceFavorite"
 >;
 export type PreferencesState = Pick<
   Store,
@@ -599,6 +610,7 @@ export type PreferencesState = Pick<
   | "enhanceStrength" | "setEnhanceStrength"
   | "skipIntroSecs" | "setSkipIntroSecs"
   | "skipOutroSecs" | "setSkipOutroSecs"
+  | "hlsAdFilter" | "setHlsAdFilter"
   | "holdSlowEnabled" | "setHoldSlowEnabled"
   | "hiddenPlaybackButtons" | "setHiddenPlaybackButtons"
   | "oledGuard" | "setOledGuard"
@@ -610,8 +622,11 @@ export type PreferencesState = Pick<
   | "srTestDeblock" | "setSrTestDeblock"
   | "srTestGrain" | "setSrTestGrain"
   | "srTestFaceMask" | "setSrTestFaceMask"
-  | "searchHist" | "addSearch" | "removeSearch" | "clearSearchHist"
   | "strictSecurity" | "strictSecurityReady" | "securityPending" | "cliRelaxed" | "setStrictSecurity"
+>;
+export type SearchHistoryState = Pick<
+  Store,
+  "searchHist" | "addSearch" | "removeSearch" | "clearSearchHist"
 >;
 export type SourceStateValue = Pick<
   Store,
@@ -628,6 +643,7 @@ const LoginModalCtx = createContext<LoginModalState>(null as unknown as LoginMod
 const AccountScopeCtx = createContext<AccountScopeState>(null as unknown as AccountScopeState);
 const AccountCtx = createContext<AccountState>(null as unknown as AccountState);
 const PreferencesCtx = createContext<PreferencesState>(null as unknown as PreferencesState);
+const SearchHistoryCtx = createContext<SearchHistoryState>(null as unknown as SearchHistoryState);
 const SourceStateCtx = createContext<SourceStateValue>(null as unknown as SourceStateValue);
 
 export const useStore = () => useContext(Ctx);
@@ -645,6 +661,7 @@ export const useLoginModal = () => useContext(LoginModalCtx);
 export const useAccountScope = () => useContext(AccountScopeCtx);
 export const useAccount = () => useContext(AccountCtx);
 export const usePreferences = () => useContext(PreferencesCtx);
+export const useSearchHistory = () => useContext(SearchHistoryCtx);
 export const useSourceState = () => useContext(SourceStateCtx);
 let seq = 0;
 
@@ -848,6 +865,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [sourceState, setSourceState] = useState<SourceStateSnapshot | null | "unsupported">(null);
   const sourceReqRef = useRef(0);
   const loadedSourceIdRef = useRef<string | null | undefined>(undefined);
+  const loadedSourceRevRef = useRef<string | undefined>(undefined);
+  const loadedSourceRevsRef = useRef<Map<string, string>>(new Map());
   const pendingEpochBumpRef = useRef(false);
   const sourceReadyPromiseRef = useRef<Promise<void> | null>(null);
   const resolveSourceReadyRef = useRef<(() => void) | null>(null);
@@ -879,18 +898,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ? snap.sources.find((s) => s.id === snap.activeSourceId) ?? null
           : null);
       const nextSourceId = nextSource?.id ?? null;
+      const nextSourceRev = nextSource ? `${nextSource.id}@${nextSource.version}@${nextSource.installedAt}` : "";
       const prevSourceId = loadedSourceIdRef.current;
+      const prevSourceRev = loadedSourceRevRef.current;
+      const prevRevs = loadedSourceRevsRef.current;
+      const nextRevs = new Map<string, string>();
+      for (const s of snap.sources) {
+        const rev = `${s.version}@${s.installedAt}`;
+        nextRevs.set(s.id, rev);
+        if (prevSourceId !== undefined) {
+          const oldRev = prevRevs.get(s.id);
+          if (oldRev !== undefined && oldRev !== rev) {
+            // Same-ID update / overwrite / rollback: clear cached Home page-count BEFORE React remounts <Home>.
+            clearHomePagesForSource(s.id);
+          }
+        }
+      }
+      if (prevSourceId !== undefined) {
+        for (const oldId of prevRevs.keys()) {
+          if (!nextRevs.has(oldId)) clearHomePagesForSource(oldId);
+        }
+      }
+      loadedSourceRevsRef.current = nextRevs;
       loadedSourceIdRef.current = nextSourceId;
-      const sourceChanged = prevSourceId !== undefined && prevSourceId !== nextSourceId;
+      loadedSourceRevRef.current = nextSourceRev;
+      pruneRecentSourceIds(new Set(snap.sources.map((s) => s.id)));
+      if (nextSourceId) recordRecentSourceId(nextSourceId);
+      const sameSourceUpdated =
+        prevSourceId !== undefined &&
+        prevSourceId !== null &&
+        prevSourceId === nextSourceId &&
+        prevSourceRev !== nextSourceRev;
+      const sourceChanged = prevSourceId !== undefined && (prevSourceId !== nextSourceId || prevSourceRev !== nextSourceRev);
       const shouldBump = pendingEpochBumpRef.current || sourceChanged;
       pendingEpochBumpRef.current = false;
       accountRef.current.setGuestSource(nextSourceId);
       accountRef.current.setAccountEnabled(nextSource ? !!nextSource.capabilities.account : false);
       accountRef.current.setAccountFeatures(resolveAccountFeatures(nextSource));
       accountRef.current.setSilentReloginEnabled(canSilentReloginForSource(nextSource));
+      if (sameSourceUpdated) {
+        accountRef.current.resetUnsupported();
+      }
       setActiveCoverAspectSource(nextSourceId, nextSource?.coverAspect ?? null);
       markSourceReady();
-      setSourceState(snap);
+      setSourceState(prev => bumpEpoch ? snap : mergeSourceCatalogSnapshot(prev, snap));
       if (shouldBump) {
         setLineEpoch((n) => n + 1);
       }
@@ -938,8 +989,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       loadSourceState(true);
     };
+    const onCatalogChanged = (event: Event) => setSourceState(prev => applySourceCatalogChange(prev, event));
     window.addEventListener("hg:source-changed", onSourceChanged);
-    return () => window.removeEventListener("hg:source-changed", onSourceChanged);
+    window.addEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
+    return () => {
+      window.removeEventListener("hg:source-changed", onSourceChanged);
+      window.removeEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
+    };
   }, [applySourceSnapshot, loadSourceState]);
 
   const sourceStateRef = useRef(sourceState);
@@ -1000,6 +1056,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         hls: !!c.playback?.hls,
         mp4: !!c.playback?.mp4,
         subtitles: !!c.playback?.subtitles,
+        danmaku: !!c.playback?.danmaku,
       },
       posts: !!c.posts,
       account: !!c.account,
@@ -1018,9 +1075,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const prevSourceIdRef = useRef<string | null | undefined>(undefined);
   const prevSourceSigRef = useRef<string | undefined>(undefined);
+  const activeSourceIdRef = useRef<string | null>(null);
+  activeSourceIdRef.current = activeSource?.id ?? null;
+  const pendingSourceNavRef = useRef<{ sourceId: string; page: PageInput; seq: number } | null>(null);
+  const pendingSourceNavSeqRef = useRef(0);
   const readBootRef = useRef<() => void>(() => {});
   const activeSourceSig = activeSource
-    ? `${activeSource.id}@${activeSource.version}@${activeSource.origins.join(",")}`
+    ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}@${activeSource.origins.join(",")}`
     : "";
   useLayoutEffect(() => {
     accountRef.current.setGuestSource(activeSource?.id ?? null);
@@ -1033,13 +1094,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const nextId = activeSource?.id ?? null;
     const idChanged = prevSourceIdRef.current !== undefined && prevSourceIdRef.current !== nextId;
     const sigChanged = prevSourceSigRef.current !== undefined && prevSourceSigRef.current !== activeSourceSig;
-    if (idChanged) {
-      setStack((s) => {
-        const kept = s.filter((p) => p.kind === "settings");
-        return kept.length === s.length ? s : kept;
-      });
-    }
     if (idChanged || sigChanged) {
+      const pendingNav = pendingSourceNavRef.current;
+      if (pendingNav && nextId && pendingNav.sourceId === nextId) {
+        pendingSourceNavRef.current = null;
+        if (getFullscreenElement()) {
+          void exitDocumentFullscreen().catch(() => {});
+        }
+        setFsState(false);
+        setCleanState(false);
+        setLockedState(false);
+        if (pendingNav.page.kind !== "feed") setTheaterState(false);
+        setStack([{ ...pendingNav.page, key: `p${++seq}` } as Page]);
+      } else {
+        setStack((s) => {
+          const kept = s.filter((p) => p.kind === "settings");
+          return kept.length === s.length ? s : kept;
+        });
+      }
       // Run app_boot AFTER useLayoutEffect has updated guestSourceId & generation,
       // so setGuestSource cannot invalidate restoreSession when switching back to a logged-in source.
       readBootRef.current();
@@ -1190,6 +1262,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // Rust 侧广告过滤默认关闭且不持久化：仅当本端已保存开启时在挂载时同步一次，
+  // 默认关闭时零启动 IPC；后续变更由 setHlsAdFilter 直接同步。
+  useEffect(() => {
+    if (p.hlsAdFilter) {
+      void api.hlsAdFilterSet(true).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const setStrictSecurity = useCallback(async (on: boolean) => {
     if (!strictSecurityReady) throw new Error(tr("shared.securitySettingNotReadyYetPlease"));
     setSecurityPending(true);
@@ -1274,6 +1355,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void acc.syncAccount().catch(() => {});
   }, [tab, lineEpoch]);
   const push = useCallback((pg: PageInput) => {
+    if (pg.kind === "feed" && pg.source === "season") {
+      const page: FeedContext = { ...pg, source: pg.source, key: `p${++seq}` };
+      setStack(stack => stack[stack.length - 1]?.kind === "feed" ? [...stack.slice(0, -1), page] : [...stack, page]);
+      return;
+    }
     exitNativeFs();
     setFsState(false);
     setCleanState(false);
@@ -1303,6 +1389,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
   }, [exitNativeFs]);
+  const activateSourceAndPush = useCallback(async (sourceId: string, page: PageInput) => {
+    const targetId = sourceId.trim();
+    if (!targetId) return;
+    if (activeSourceIdRef.current === targetId) {
+      push(page);
+      return;
+    }
+    const navSeq = ++pendingSourceNavSeqRef.current;
+    pendingSourceNavRef.current = { sourceId: targetId, page, seq: navSeq };
+    try {
+      const next = await api.sourceActivate(targetId);
+      const resolvedActive =
+        next?.sources?.find((s) => s.active)?.id ?? next?.activeSourceId ?? null;
+      if (resolvedActive !== targetId) {
+        if (pendingSourceNavRef.current?.seq === navSeq) pendingSourceNavRef.current = null;
+        throw new Error(tr("account.failedToSwitchSourceForFavorite"));
+      }
+      notifySourceChanged(next);
+    } catch (error) {
+      if (pendingSourceNavRef.current?.seq === navSeq) pendingSourceNavRef.current = null;
+      throw error;
+    }
+  }, [push]);
 
   const addSearch = useCallback((q: string) => {
     const t = q.trim();
@@ -1318,6 +1427,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     await accountRef.current.logout();
+    window.dispatchEvent(new Event("hg:home-cache-clear"));
     toast(tr("shared.signedOut"), "info");
   }, [toast]);
 
@@ -1384,6 +1494,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSkipOutroSecs = useCallback((secs: number) => {
     setP((s) => ({ ...s, skipOutroSecs: clampSkipSecs(secs) }));
   }, []);
+  const setHlsAdFilter = useCallback((on: boolean) => {
+    setP((s) => ({ ...s, hlsAdFilter: on }));
+    // Rust 侧不持久化该开关，默认关闭；把手势之外的每次变更都同步到媒体层。
+    void api.hlsAdFilterSet(on).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+  }, []);
   const setHoldSlowEnabled = useCallback((on: boolean) => {
     setP((s) => ({ ...s, holdSlowEnabled: on }));
   }, []);
@@ -1414,8 +1529,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }), [lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, accountFeatures, refreshSourceState]);
 
   const navigationActionsValue = useMemo<NavigationActions>(() => ({
-    setTab, push, openRootPage, pop,
-  }), [setTab, push, openRootPage, pop]);
+    setTab, push, openRootPage, pop, activateSourceAndPush,
+  }), [setTab, push, openRootPage, pop, activateSourceAndPush]);
 
   const navigationStackValue = useMemo<NavigationStackState>(() => ({
     stack, push, openRootPage, pop,
@@ -1453,6 +1568,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setCollected: account.setCollected, setLiked: account.setLiked, setFollowing: account.setFollowing, actionPending: account.actionPending,
     toggleLikeLocal: account.toggleLikeLocal, toggleFavLocal: account.toggleFavLocal, toggleFollowLocal: account.toggleFollowLocal,
     addHistory: account.addHistory, clearHistory: account.clearHistory, removeHistory: account.removeHistory, mergePeerLibrary: account.mergePeerLibrary, mergePeerLibraries: account.mergePeerLibraries, exportSourceLibraries: account.exportSourceLibraries,
+    sourceLibraryRevision: account.sourceLibraryRevision, readSourceLibrarySnapshot: account.readSourceLibrarySnapshot, removeOtherSourceFavorite: account.removeOtherSourceFavorite,
   }), [user, setUser, setLoginOpen, logout, account]);
 
   const preferencesValue = useMemo<PreferencesState>(() => ({
@@ -1479,6 +1595,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     enhanceStrength: p.enhanceStrength, setEnhanceStrength,
     skipIntroSecs: p.skipIntroSecs, setSkipIntroSecs,
     skipOutroSecs: p.skipOutroSecs, setSkipOutroSecs,
+    hlsAdFilter: p.hlsAdFilter, setHlsAdFilter,
     holdSlowEnabled: p.holdSlowEnabled, setHoldSlowEnabled,
     hiddenPlaybackButtons: p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     oledGuard: p.oledGuard, setOledGuard,
@@ -1490,7 +1607,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     srTestDeblock, setSrTestDeblock,
     srTestGrain, setSrTestGrain,
     srTestFaceMask, setSrTestFaceMask,
-    searchHist: p.searchHist, addSearch, removeSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
   }), [
     theme, themePreference, setTheme,
@@ -1510,20 +1626,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     p.enhanceStrength, setEnhanceStrength,
     p.skipIntroSecs, setSkipIntroSecs,
     p.skipOutroSecs, setSkipOutroSecs,
+    p.hlsAdFilter, setHlsAdFilter,
     p.holdSlowEnabled, setHoldSlowEnabled,
     p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     p.oledGuard, setOledGuard,
     backgroundPlay, setBackgroundPlay,
     autoPip, setAutoPip,
     srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask,
-    p.searchHist, addSearch, removeSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
   ]);
+
+  const searchHistoryValue = useMemo<SearchHistoryState>(() => ({
+    searchHist: p.searchHist, addSearch, removeSearch, clearSearchHist,
+  }), [p.searchHist, addSearch, removeSearch, clearSearchHist]);
 
   const value = useMemo<Store>(() => ({
     platform: envPlatform,
     ...preferencesValue,
+    ...searchHistoryValue,
     ...navigationValue,
+    activateSourceAndPush,
     ...accountValue,
     ...loginModalValue,
     ...playbackChromeValue,
@@ -1531,7 +1653,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ...sourceStateValue,
     get history() { return getHistorySnapshot(); },
     get toasts() { return toastList; }, toast,
-  }), [preferencesValue, navigationValue, accountValue, loginModalValue, playbackChromeValue, playbackAudioValue, sourceStateValue, toast]);
+  }), [preferencesValue, searchHistoryValue, navigationValue, activateSourceAndPush, accountValue, loginModalValue, playbackChromeValue, playbackAudioValue, sourceStateValue, toast]);
 
   return (
     <SourceStateCtx.Provider value={sourceStateValue}>
@@ -1544,7 +1666,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 <AccountScopeCtx.Provider value={accountScopeValue}>
                   <AccountCtx.Provider value={accountValue}>
                     <PreferencesCtx.Provider value={preferencesValue}>
-                      <Ctx.Provider value={value}>{children}</Ctx.Provider>
+                      <SearchHistoryCtx.Provider value={searchHistoryValue}>
+                        <Ctx.Provider value={value}>{children}</Ctx.Provider>
+                      </SearchHistoryCtx.Provider>
                     </PreferencesCtx.Provider>
                   </AccountCtx.Provider>
                 </AccountScopeCtx.Provider>

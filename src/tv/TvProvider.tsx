@@ -3,15 +3,18 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, APP_VERSION, type InstalledSourceSummary, type SourceStateSnapshot, type TvSyncEnvelope } from "../shared/api/api";
 import { formatUserError } from "../shared/api/errorFormat";
 import { N_, tr, trDynamic } from "../shared/i18n";
+import { exportSourceOrganizationMap } from "../shared/lan/merge";
 import {
   LAN_EVENTS,
   type LanHandoffEvent,
   type LanSourcesReceivedEvent,
   type LanSyncPayload,
   type LanSyncReceivedEvent,
+  type SourceCookiesUpdatedEvent,
 } from "../shared/lan/types";
+import { TV_COOKIES_UPDATED_DOM_EVENT } from "./siteAccessError";
 import { setStrictSecurity as setStrictSecurityMode } from "../shared/lib/securityMode";
-import { extractSourceChangedSnapshot, notifySourceChanged } from "../shared/lib/sourceEvents";
+import { applySourceCatalogChange, extractSourceChangedSnapshot, mergeSourceCatalogSnapshot, notifySourceChanged, SOURCE_CATALOG_CHANGED_EVENT } from "../shared/lib/sourceEvents";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import { autoLineEnabled, initAutoLine, setAutoLineSupported } from "../shared/network/autoLine";
 import { setActiveCoverAspectSource } from "../shared/ui/coverFit";
@@ -241,7 +244,7 @@ export function TvProvider({ children }: { children: ReactNode }) {
     sourceStatePromiseRef.current = task;
     void task.then((resolved) => {
       if (!alive.current || req !== sourceStateGeneration.current) return;
-      setSourceState(resolved);
+      setSourceState(prev => resolved === "unsupported" ? resolved : mergeSourceCatalogSnapshot(prev, resolved));
       setSourceStateSynced(true);
     });
     return task;
@@ -303,7 +306,7 @@ export function TvProvider({ children }: { children: ReactNode }) {
       history,
       contentPreferences: {
         blockedTags: cp.blockedTags,
-        pinnedTags: cp.pinnedTags,
+        pinnedTags: cp.pinnedTags.map(tag => tag.name),
         paused: cp.paused,
         hideUntagged: cp.hideUntagged,
       },
@@ -411,11 +414,14 @@ export function TvProvider({ children }: { children: ReactNode }) {
       }
       void fetchSourceState();
     };
+    const onCatalogChanged = (event: Event) => setSourceState(prev => applySourceCatalogChange(prev, event));
     window.addEventListener("hg:source-changed", onSource);
+    window.addEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
     return () => {
       sourceStateGeneration.current++;
       sourceStatePromiseRef.current = null;
       window.removeEventListener("hg:source-changed", onSource);
+      window.removeEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
     };
   }, [fetchSourceState]);
 
@@ -505,12 +511,14 @@ export function TvProvider({ children }: { children: ReactNode }) {
     const activeSid = activeSourceRef.current?.id?.trim();
     const currentLine = lineBaseRef.current;
     const lineBySource = activeSid && currentLine ? { [activeSid]: currentLine } : undefined;
+    const sourceOrg = exportSourceOrganizationMap(installedIds);
     return {
       libraries,
       contentPrefs: {
         blockedTags: prefsRef.current.blockedTags,
-        pinnedTags: prefsRef.current.pinnedTags,
+        pinnedTags: prefsRef.current.pinnedTags.map(tag => tag.name),
       },
+      ...(Object.keys(sourceOrg).length > 0 ? { sourceOrg } : {}),
       playbackPrefs: {
         preferHevc: playbackRef.current.quality === "hevc",
         autoLine: autoLineEnabled(),
@@ -699,6 +707,27 @@ export function TvProvider({ children }: { children: ReactNode }) {
       setIncomingHandoff(ev);
     });
 
+    register<SourceCookiesUpdatedEvent>(LAN_EVENTS.sourceCookiesUpdated, (ev) => {
+      const sid = ev.sourceId?.trim() || "";
+      const snap = sourceStateRef.current;
+      const matched =
+        sid && snap && snap !== "unsupported"
+          ? snap.sources.find((s) => s.id === sid) ?? null
+          : null;
+      const label = ev.sourceName?.trim() || matched?.name || sid;
+      const domEvent = new CustomEvent<SourceCookiesUpdatedEvent>(TV_COOKIES_UPDATED_DOM_EVENT, {
+        detail: ev,
+        cancelable: true,
+      });
+      window.dispatchEvent(domEvent);
+      if (ev.fromLan && ev.cookieCount > 0) {
+        const msg = domEvent.defaultPrevented
+          ? tr("tv.cookiesReceivedAutoRetry", label, ev.cookieCount)
+          : tr("lan.cookiesReceivedToast", label, ev.cookieCount);
+        notifySyncNotice(msg);
+      }
+    });
+
     void (async () => {
       const cfg = await api.lanGetConfig().catch(() => null);
       if (disposed) return;
@@ -741,6 +770,9 @@ export function TvProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!ready || (!lanBackgroundEnabled && !lanUiActive)) return;
     schedulePeerSnapshot(false);
+    const onOrgChanged = () => schedulePeerSnapshot(false);
+    window.addEventListener("hg:source-org-changed", onOrgChanged);
+    return () => window.removeEventListener("hg:source-org-changed", onOrgChanged);
   }, [ready, lanBackgroundEnabled, lanUiActive, lineBase, prefs.preferences, playback.quality, sourceState, schedulePeerSnapshot]);
 
   useEffect(() => {

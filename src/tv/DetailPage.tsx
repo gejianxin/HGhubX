@@ -1,15 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../shared/api/api";
-import { tr, trDynamic } from "../shared/i18n";
+import { N_, tr } from "../shared/i18n";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import type { Detail } from "../shared/api/types";
 import type { TvContent, TvProgress } from "./model";
 import { useTvDisplay } from "./display";
 import { useTvActions, useTvSource } from "./TvProvider";
 import { focusElement, useRemoteScope } from "./remote";
-import { TvCoverImg, TvModal } from "./ui";
-import { detailContent, failureMessage, postParts, videoParts, type TvPart } from "./player/content";
+import { TvCoverImg, TvModal, useTvLanCookieSync } from "./ui";
+import { detailContent, postParts, resolveTvResume, videoParts, type TvPart } from "./player/content";
+import { TvSeasonModal, useTvSeasons } from "./TvSeasons";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../shared/lib/demoSource";
+import { formatTvDisplayError, useTvAutoRetryOnCookies, type TvDisplayError } from "./siteAccessError";
 import TvHandoffModal from "./TvHandoffModal";
 import "./player/player.css";
 
@@ -20,24 +22,21 @@ type Props = {
   favorite: boolean;
   onFavorite: (content: TvContent) => void | Promise<void>;
   onPlay: (content: TvContent, part: string, resumeSeconds?: number) => void;
+  onSeason?: (content: TvContent) => void;
   onBack: () => void;
   onMetadata?: (content: TvContent) => void;
 };
 
-type Loaded = { request: string; content: TvContent; parts: TvPart[] };
+type Loaded = { request: string; content: TvContent; parts: TvPart[]; detail?: Detail };
 
-function cleanFailure(cause: unknown, fallback: string): string {
-  const raw = failureMessage(cause, fallback).replace(/^Error:\s*/i, "").trim();
-  return raw ? trDynamic(raw) : fallback;
-}
-
-export default function DetailPage({ content, sourceKey, progress, favorite, onFavorite, onPlay, onBack, onMetadata }: Props) {
+export default function DetailPage({ content, sourceKey, progress, favorite, onFavorite, onPlay, onSeason, onBack, onMetadata }: Props) {
   const { activeSource } = useTvSource();
   const { notifySyncNotice } = useTvActions();
+  const openLanCookieSync = useTvLanCookieSync();
   const display = useTvDisplay();
   const preferences = useContentPreferences();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  const [error, setError] = useState("");
+  const [loadError, setErrorState] = useState<(TvDisplayError & { request: string; transport: number; favorite?: boolean }) | null>(null);
   const allowPosts = !activeSource || activeSource.capabilities.posts;
   const allowEpisodes = !activeSource || activeSource.capabilities.detail.episodes;
   const allowPlayback = !activeSource || hasPlaybackCapability(activeSource.capabilities);
@@ -45,6 +44,7 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   const [more, setMore] = useState(false);
   const [synopsis, setSynopsis] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
+  const [seasonRequest, setSeasonRequest] = useState("");
   const [descOverflows, setDescOverflows] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [favoritePending, setFavoritePending] = useState(false);
@@ -56,13 +56,18 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   const key = `${content.kind}:${content.id}`;
   const sourceReady = !!sourceKey.split("@")[0];
   const request = `${sourceKey}:${key}:${preferences.revision}:${retry}`;
+  const errorState = loadError?.request === request && loadError.transport === transportEpoch.current ? loadError : null;
+  const error = errorState?.message ?? "";
   const latest = useRef({ request, onMetadata }); latest.current = { request, onMetadata };
   const displayed = sourceReady && loaded?.request === request ? loaded : null;
   const item = displayed?.content ?? { ...content, title: tr("tv.loadingFromCurrentSource"), cover: "", description: undefined, score: undefined };
   const blocked = preferences.blockReason(item.tags);
+  const seasonDetail = !blocked && onSeason ? displayed?.detail : undefined;
+  const seasonOpen = seasonRequest === request && !!seasonDetail;
+  const series = useTvSeasons(seasonDetail, sourceKey, seasonOpen);
 
   useEffect(() => {
-    const changed = () => { transportEpoch.current++; setLoaded(null); setMore(false); setSynopsis(false); };
+    const changed = () => { transportEpoch.current++; setLoaded(null); setMore(false); setSynopsis(false); setSeasonRequest(""); };
     window.addEventListener("hg:line-changed", changed);
     window.addEventListener("hg:proxy-changed", changed);
     window.addEventListener("hg:source-changed", changed);
@@ -76,11 +81,11 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   useEffect(() => {
     let alive = true;
     const transport = transportEpoch.current;
-    setError("");
+    setErrorState(null);
     const current = () => alive && latest.current.request === request && transport === transportEpoch.current;
     if (!sourceReady || preferences.blockReason(content.tags)) return;
     if (content.kind === "post" && !allowPosts) {
-      setError(tr("tv.currentSourceDoesNotSupportPosts"));
+      setErrorState({ message: tr("tv.currentSourceDoesNotSupportPosts"), needsSiteAccess: false, request, transport });
       return;
     }
     void (async () => {
@@ -93,7 +98,8 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
         setLoaded({ request, content: resolved, parts: [] }); return;
       }
       if (content.kind === "video") {
-        setLoaded({ request, content: resolved, parts: videoParts(value as Detail) });
+        const detail = value as Detail;
+        setLoaded({ request, content: resolved, parts: videoParts(detail), detail });
       } else {
         // Resolve segment identities only. The URLs stay in this request and are never saved.
         const playback = await api.postPlayback(content.id);
@@ -102,9 +108,24 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
         if (!parts.length) throw new Error(tr("tv.noPlayableVideoSegmentsConfirmedPlease"));
         setLoaded({ request, content: resolved, parts });
       }
-    })().catch(cause => { if (current()) setError(cleanFailure(cause, tr("tv.failedToLoadDetailsPleaseRetry"))); });
+    })().catch(cause => { if (current()) setErrorState({ ...formatTvDisplayError(cause, N_("tv.failedToLoadDetailsPleaseRetry")), request, transport }); });
     return () => { alive = false; };
   }, [request, allowPosts]);
+
+  useTvAutoRetryOnCookies({
+    enabled: Boolean(errorState?.needsSiteAccess && !errorState.favorite) && !blocked && !synopsis && !handoffOpen,
+    activeSourceId: activeSource?.id ?? null,
+    isCurrent: () => errorState?.transport === transportEpoch.current,
+    onRetry: () => setRetry(value => value + 1),
+  });
+
+  useEffect(() => {
+    if (!errorState?.needsSiteAccess || !openLanCookieSync || blocked) return;
+    const frame = window.requestAnimationFrame(() => {
+      focusElement(document.querySelector<HTMLButtonElement>(`[data-tv-focus="detail:${key}:sync-cookies"]`));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [errorState?.needsSiteAccess, openLanCookieSync, blocked, key]);
 
   useLayoutEffect(() => {
     const el = descRef.current;
@@ -132,14 +153,7 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   });
 
   const parts = displayed?.parts ?? [];
-  const matchedIndex = progress?.key === key ? parts.findIndex(part => part.id === progress.part) : -1;
-  const matchedPart = matchedIndex >= 0 ? parts[matchedIndex] : undefined;
-  const resumable = !!matchedPart;
-  const finishedCurrent = resumable && !!matchedPart?.duration && matchedPart.duration > 0
-    && progress!.seconds >= Math.max(1, matchedPart.duration - 3);
-  const nextPart = finishedCurrent ? parts[matchedIndex + 1] : undefined;
-  const resumeSeconds = resumable && !finishedCurrent && progress!.seconds > 0 ? progress!.seconds : 0;
-  const firstPart = nextPart ? nextPart.id : resumable ? progress!.part : parts[0]?.id;
+  const { firstPart, resumeSeconds, resumable, nextPart } = resolveTvResume(parts, key, progress);
 
   useEffect(() => {
     if (!displayed || !firstPart || !allowPlayback || blocked) return;
@@ -154,9 +168,14 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
 
   const toggleFavorite = async () => {
     if ((!displayed && !(blocked && favorite)) || favoritePending) return;
+    const transport = transportEpoch.current;
     setFavoritePending(true);
     try { await onFavorite(displayed?.content ?? content); }
-    catch (cause) { setError(cleanFailure(cause, tr("tv.failedToSaveFavoritePleaseRetry"))); }
+    catch (cause) {
+      if (latest.current.request === request && transportEpoch.current === transport) {
+        setErrorState({ ...formatTvDisplayError(cause, N_("tv.failedToSaveFavoritePleaseRetry")), request, transport, favorite: true });
+      }
+    }
     finally { setFavoritePending(false); }
   };
 
@@ -253,6 +272,11 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
                 >
                   {favorite ? tr("account.unfavorite") : tr("common.favorite")}
                 </button>
+                {seasonDetail && (
+                  <button data-tv-focus={`detail:${key}:seasons`} onClick={() => setSeasonRequest(request)}>
+                    {tr("series.seasons")}
+                  </button>
+                )}
                 {displayed && item.description && descOverflows && (
                   <button data-tv-focus={`detail:${key}:synopsis`} onClick={() => setSynopsis(true)}>
                     {tr("tv.fullIntro")}
@@ -283,8 +307,18 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
           {error ? (
             <div className="tv-detail-message" role="alert">
               <p>{error}</p>
-              <div data-tv-region="detail-retry">
-                <button data-tv-focus={`detail:${key}:retry`} onClick={() => setRetry(value => value + 1)}>
+              <div className="tv-detail-actions" data-tv-region="detail-retry">
+                {errorState?.needsSiteAccess && openLanCookieSync && (
+                  <button
+                    type="button"
+                    className="tv-primary"
+                    data-tv-focus={`detail:${key}:sync-cookies`}
+                    onClick={openLanCookieSync}
+                  >
+                    {tr("tv.syncCookiesFromPhoneOrPc")}
+                  </button>
+                )}
+                <button type="button" data-tv-focus={`detail:${key}:retry`} onClick={() => setRetry(value => value + 1)}>
                   {tr("common.retry")}
                 </button>
               </div>
@@ -322,6 +356,14 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
             </div>
           )}
         </>
+      )}
+      {seasonOpen && onSeason && (
+        <TvSeasonModal
+          series={series}
+          currentId={content.id}
+          onSeason={onSeason}
+          onClose={() => setSeasonRequest("")}
+        />
       )}
       {synopsis && !blocked && item.description && (
         <TvModal id={`detail-synopsis:${key}`} title={tr("tv.fullIntro")} onClose={() => setSynopsis(false)}>

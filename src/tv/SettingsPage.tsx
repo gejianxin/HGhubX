@@ -49,6 +49,7 @@ import { focusElement } from "./remote";
 import SettingsSourcesPanel from "./SettingsSourcesPanel";
 import TvLanInterconnect from "./TvLanInterconnect";
 import { TvPinSettingsModal, type TvPinModalMode } from "./TvPinGate";
+import { TvDanmakuSettingsModal } from "./TvDanmakuModal";
 import { useTvActions, useTvSource } from "./TvProvider";
 import { TvModal } from "./ui";
 import {
@@ -195,6 +196,7 @@ export default memo(function SettingsPage({
   const [busy, setBusy] = useState(false);
   const [agreement, setAgreement] = useState(false);
   const [pinModal, setPinModal] = useState<TvPinModalMode | null>(null);
+  const [danmakuModal, setDanmakuModal] = useState(false);
   const [clearBlockedConfirm, setClearBlockedConfirm] = useState(false);
 
   const [lines, setLines] = useState<LineState | null>(null);
@@ -348,6 +350,14 @@ export default memo(function SettingsPage({
         if (triggerFocusId) {
           requestAnimationFrame(() => {
             if (document.querySelector("[data-tv-modal]")) return;
+            const activeElement = document.activeElement;
+            // Recover lost focus, but do not override navigation made since the action started.
+            if (
+              activeElement?.isConnected
+              && activeElement !== document.body
+              && activeElement !== document.documentElement
+              && activeElement !== trigger
+            ) return;
             const target = document.querySelector<HTMLElement>(`[data-tv-focus=${JSON.stringify(triggerFocusId)}]`);
             if (target && !target.matches(":disabled")) focusElement(target);
           });
@@ -362,6 +372,11 @@ export default memo(function SettingsPage({
       setPlaybackPreferences(patch);
     } catch (e) {
       showError(formatSettingsError(e));
+      return;
+    }
+    // Rust 侧不持久化广告过滤开关：切换时同步媒体层，切换前的清单缓存由后端递增代次。
+    if (typeof patch.hlsAdFilter === "boolean") {
+      void api.hlsAdFilterSet(patch.hlsAdFilter).catch(() => { /* 浏览器预览无宿主时忽略 */ });
     }
   };
 
@@ -620,6 +635,22 @@ export default memo(function SettingsPage({
                 </div>
               </div>
 
+              <div className="tv-pref-card tv-pref-toggle-row" data-tv-region="hls-ad-filter-toggle">
+                <div className="tv-pref-toggle-copy">
+                  <h3 id="tv-hls-ad-filter-label">{tr("settings.filterHlsAds")}</h3>
+                  <p className="tv-pref-effect">{tr("settings.filterHlsAdsDesc")}</p>
+                </div>
+                <button
+                  role="switch"
+                  aria-labelledby="tv-hls-ad-filter-label"
+                  aria-checked={playback.hlsAdFilter}
+                  data-tv-focus="hls-ad-filter"
+                  onClick={() => updatePlayback({ hlsAdFilter: !playback.hlsAdFilter })}
+                >
+                  {playback.hlsAdFilter ? tr("common.enabled") : tr("common.disabled")}
+                </button>
+              </div>
+
               {isPictureEnhanceSupported() && (
                 <div className="tv-pref-card tv-pref-toggle-row" data-tv-region="picture-enhancement-toggle">
                   <div className="tv-pref-toggle-copy">
@@ -651,6 +682,20 @@ export default memo(function SettingsPage({
                   onClick={() => updatePlayback({ oledGuard: !playback.oledGuard })}
                 >
                   {playback.oledGuard ? tr("common.enabled") : tr("common.disabled")}
+                </button>
+              </div>
+
+              <div className="tv-pref-card tv-pref-toggle-row" data-tv-region="danmaku-settings">
+                <div className="tv-pref-toggle-copy">
+                  <h3>{tr("danmaku.title")}</h3>
+                  <p className="tv-pref-effect">{tr("danmaku.noServersShort")}</p>
+                </div>
+                <button
+                  type="button"
+                  data-tv-focus="danmaku-manage"
+                  onClick={() => setDanmakuModal(true)}
+                >
+                  {tr("danmaku.manage")}
                 </button>
               </div>
 
@@ -1382,6 +1427,7 @@ export default memo(function SettingsPage({
           onDone={(msg) => { setPinModal(null); showInfo(msg); }}
         />
       )}
+      {danmakuModal && <TvDanmakuSettingsModal onClose={() => setDanmakuModal(false)} />}
 
       {clearBlockedConfirm && (
         <TvModal

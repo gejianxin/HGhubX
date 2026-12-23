@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Verifies Apple CI workflows (.github/workflows/release.yml and test-preview.yml)
-// keep desktop macOS decoupled from xcode-27 while iOS uses scripts/select-xcode-27.sh
+// Verifies Apple CI workflow (.github/workflows/release.yml)
+// keeps desktop macOS decoupled from xcode-27 while iOS uses scripts/select-xcode-27.sh
 // with patch/beta/RC version sorting and iphoneos27 SDK validation.
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -51,16 +51,6 @@ function findRustCacheSteps(steps) {
 
 function findRustCacheKey(steps) {
   return findRustCacheSteps(steps)[0]?.key ?? null;
-}
-
-function normalizeNeeds(needs) {
-  if (Array.isArray(needs)) {
-    return needs;
-  }
-  if (typeof needs === "string") {
-    return [needs];
-  }
-  return [];
 }
 
 const SELECTOR_PATTERN = /^(?:\.\/)?scripts\/select-xcode-27\.sh$/;
@@ -468,7 +458,7 @@ function hasUncommentedCommand(runText, pattern, depth = 0) {
 }
 
 function checkWorkflows(errors) {
-  const workflows = [".github/workflows/release.yml", ".github/workflows/test-preview.yml"];
+  const workflows = [".github/workflows/release.yml"];
   for (const relPath of workflows) {
     let doc;
     try {
@@ -479,23 +469,22 @@ function checkWorkflows(errors) {
     }
 
     const jobs = doc?.jobs ?? {};
-    const macosBuildJob = jobs["macos-build"];
-    if (!macosBuildJob) {
-      errors.push(`${relPath}: missing jobs.macos-build`);
-    } else {
-      const macBuildCacheKey = findRustCacheKey(macosBuildJob.steps);
-      if (macBuildCacheKey !== "macos-${{ matrix.target }}") {
-        errors.push(
-          `${relPath}: jobs.macos-build rust-cache with.key must be "macos-\${{ matrix.target }}", got ${JSON.stringify(macBuildCacheKey)}`
-        );
-      }
+    if (jobs["macos-build"]) {
+      errors.push(
+        `${relPath}: jobs.macos-build must stay merged into single-runner jobs.macos`
+      );
     }
 
     const macosJob = jobs.macos;
     if (!macosJob) {
       errors.push(`${relPath}: missing jobs.macos`);
-    } else if (!normalizeNeeds(macosJob.needs).includes("macos-build")) {
-      errors.push(`${relPath}: jobs.macos.needs must include "macos-build"`);
+    } else {
+      const macCacheKey = findRustCacheKey(macosJob.steps);
+      if (macCacheKey !== "macos") {
+        errors.push(
+          `${relPath}: jobs.macos rust-cache with.key must be "macos", got ${JSON.stringify(macCacheKey)}`
+        );
+      }
     }
 
     for (const [jobId, job] of Object.entries(jobs)) {
@@ -924,4 +913,4 @@ if (errors.length > 0) {
 
 // Sanity check that bash -n passes on select-xcode-27.sh
 execFileSync("bash", ["-n", selectorScript], { stdio: "inherit" });
-console.log("apple-workflows: ok (release.yml, test-preview.yml, scripts/select-xcode-27.sh)");
+console.log("apple-workflows: ok (release.yml, scripts/select-xcode-27.sh)");

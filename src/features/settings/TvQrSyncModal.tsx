@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom";
 import {
   api,
+  isHarmony,
   isMobile,
   platform,
   type DiscoveredTv,
@@ -91,7 +92,31 @@ async function tuneCameraTrack(track: MediaStreamTrack): Promise<void> {
   } catch { /* ignore unsupported advanced constraints */ }
 }
 
-async function acquireCameraStream(preferredDeviceId?: string): Promise<MediaStream> {
+function getErrorName(error: unknown): string {
+  return error && typeof error === "object" && "name" in error && typeof (error as { name?: unknown }).name === "string"
+    ? (error as { name: string }).name
+    : "";
+}
+
+function isTerminalCameraError(error: unknown): boolean {
+  const name = getErrorName(error);
+  if (
+    name === "NotAllowedError"
+    || name === "PermissionDeniedError"
+    || name === "SecurityError"
+    || name === "NotFoundError"
+    || name === "DevicesNotFoundError"
+  ) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /permission\s*denied|not\s*allowed/i.test(msg);
+}
+
+async function acquireCameraStream(
+  preferredDeviceId: string | undefined,
+  isAlive: () => boolean,
+): Promise<MediaStream | null> {
   const mediaDevices = navigator.mediaDevices;
   const attempts: MediaTrackConstraints[] = preferredDeviceId
     ? [
@@ -106,14 +131,29 @@ async function acquireCameraStream(preferredDeviceId?: string): Promise<MediaStr
       ];
   let lastError: unknown;
   for (const video of attempts) {
+    if (!isAlive()) return null;
     try {
-      return await mediaDevices.getUserMedia({ video, audio: false });
+      const stream = await mediaDevices.getUserMedia({ video, audio: false });
+      if (!isAlive()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return null;
+      }
+      return stream;
     } catch (error) {
       lastError = error;
+      if (!isAlive() || isTerminalCameraError(error)) {
+        throw error;
+      }
     }
   }
   if (!preferredDeviceId) {
-    return await mediaDevices.getUserMedia({ video: true, audio: false });
+    if (!isAlive()) return null;
+    const stream = await mediaDevices.getUserMedia({ video: true, audio: false });
+    if (!isAlive()) {
+      stream.getTracks().forEach((track) => track.stop());
+      return null;
+    }
+    return stream;
   }
   throw lastError;
 }
@@ -162,8 +202,9 @@ export default function TvQrSyncModal({
   const [discovered, setDiscovered] = useState<DiscoveredTv[]>([]);
   const [discovering, setDiscovering] = useState(false);
 
-  const [cameraState, setCameraState] = useState<"starting" | "ready" | "error">("starting");
-  const [pageVisible, setPageVisible] = useState(() => typeof document === "undefined" || !document.hidden);
+  const [cameraState, setCameraState] = useState<"starting" | "ready" | "native" | "error">("starting");
+  const [cameraRetrySeq, setCameraRetrySeq] = useState(0);
+  const [nativeScanUnavailable, setNativeScanUnavailable] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualText, setManualText] = useState("");
   const [codeTarget, setCodeTarget] = useState<{ name: string; ip: string; port: number } | null>(null);
@@ -186,8 +227,24 @@ export default function TvQrSyncModal({
   const hasActiveSourceRef = useRef(false);
   const autoCloseRef = useRef(0);
   const busyRef = useRef(false);
+  const scanTimerRef = useRef(0);
+  const cameraPausedByHiddenRef = useRef(false);
+  const cameraInFlightCountRef = useRef(0);
+  const cameraDeniedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const nativeScanInFlightCountRef = useRef(0);
+  const nativeScanGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const stopCamera = useCallback(() => {
+    window.clearTimeout(scanTimerRef.current);
+    scanTimerRef.current = 0;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -228,6 +285,9 @@ export default function TvQrSyncModal({
       setSelectedCameraId(undefined);
       setFocusPulse(null);
       busyRef.current = false;
+      cameraPausedByHiddenRef.current = false;
+      cameraDeniedRef.current = false;
+      setNativeScanUnavailable(false);
       return;
     }
     setView(initialView);
@@ -284,7 +344,7 @@ export default function TvQrSyncModal({
     history: history.map((h) => ({ id: h.id, ep: h.ep, t: h.t, dur: h.dur, at: h.at })),
     contentPreferences: {
       blockedTags: preferences.blockedTags,
-      pinnedTags: preferences.pinnedTags,
+      pinnedTags: preferences.pinnedTags.map(tag => tag.name),
       paused: preferences.paused,
       hideUntagged: preferences.hideUntagged,
     },
@@ -479,22 +539,116 @@ export default function TvQrSyncModal({
     }
   };
 
+  const scanActive = open && view === "scan" && !manualOpen && !codeTarget && status === "idle";
+  const useNativeHarmonyScan =
+    isHarmony
+    && !nativeScanUnavailable
+    && typeof window !== "undefined"
+    && "__TAURI_INTERNALS__" in window;
+
+  const scanActiveRef = useRef(scanActive);
+  scanActiveRef.current = scanActive;
+  const handleDecodedRawRef = useRef(handleDecodedRaw);
+  handleDecodedRawRef.current = handleDecodedRaw;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const initialViewRef = useRef(initialView);
+  initialViewRef.current = initialView;
+
+  // HarmonyOS Tauri webviews load from tauri://localhost without ARKWEB_SCHEME_OPTION_SECURE
+  // and @ohos-rs/ability-plugin-webview denies getUserMedia requests when no permission handler
+  // is registered, so delegate scanning to the native @kit.ScanKit default UI when available.
   useEffect(() => {
-    if (!open || typeof document === "undefined") return;
-    const syncVisibility = () => setPageVisible(!document.hidden);
-    syncVisibility();
+    if (!scanActive || !useNativeHarmonyScan) {
+      nativeScanGenRef.current += 1;
+      return;
+    }
+    if (nativeScanInFlightCountRef.current > 0) return;
+
+    const gen = ++nativeScanGenRef.current;
+    nativeScanInFlightCountRef.current += 1;
+    setCameraState("native");
+
+    void api.scanQrNative()
+      .then((res) => {
+        if (!mountedRef.current || !scanActiveRef.current || gen !== nativeScanGenRef.current) return;
+        if (res?.outcome === "ok") {
+          const val = typeof res.value === "string" ? res.value.trim() : "";
+          if (val) {
+            void handleDecodedRawRef.current(val);
+            return;
+          }
+        }
+        if (res?.outcome === "cancelled") {
+          if (initialViewRef.current === "hub") {
+            setView("hub");
+          } else {
+            onCloseRef.current();
+          }
+          return;
+        }
+        if (res?.outcome === "unavailable") {
+          setNativeScanUnavailable(true);
+          return;
+        }
+        if (res?.outcome === "busy") {
+          return;
+        }
+        setCameraState("error");
+      })
+      .catch(() => {
+        if (!mountedRef.current || !scanActiveRef.current || gen !== nativeScanGenRef.current) return;
+        setCameraState("error");
+      })
+      .finally(() => {
+        nativeScanInFlightCountRef.current = Math.max(0, nativeScanInFlightCountRef.current - 1);
+      });
+  }, [scanActive, useNativeHarmonyScan, cameraRetrySeq]);
+
+  // Suspend an already-running camera when backgrounded (or photo picker opens) and resume
+  // when returning to foreground. Never abort an in-flight getUserMedia() permission request
+  // or auto-retry a denied camera on visibilitychange, because Android's system permission
+  // Activity pauses/resumes MainActivity and would otherwise form a tight 12 Hz loop.
+  useEffect(() => {
+    if (!scanActive || useNativeHarmonyScan || typeof document === "undefined") {
+      cameraPausedByHiddenRef.current = false;
+      return;
+    }
+    const syncVisibility = () => {
+      if (document.hidden) {
+        if (streamRef.current) {
+          stopCamera();
+          cameraPausedByHiddenRef.current = true;
+        }
+        return;
+      }
+      if (cameraPausedByHiddenRef.current && cameraInFlightCountRef.current === 0 && !cameraDeniedRef.current) {
+        cameraPausedByHiddenRef.current = false;
+        setCameraRetrySeq((seq) => seq + 1);
+      }
+    };
     document.addEventListener("visibilitychange", syncVisibility);
     return () => document.removeEventListener("visibilitychange", syncVisibility);
-  }, [open]);
+  }, [scanActive, useNativeHarmonyScan, stopCamera]);
 
   // Camera viewfinder loop when in full-screen "scan" mode and idle
   useEffect(() => {
-    if (!open || view !== "scan" || manualOpen || codeTarget || status !== "idle" || !pageVisible) {
+    if (!scanActive || useNativeHarmonyScan) {
       stopCamera();
       return;
     }
+    if (cameraDeniedRef.current) {
+      stopCamera();
+      setCameraState("error");
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) {
+      stopCamera();
+      cameraPausedByHiddenRef.current = true;
+      return;
+    }
     let alive = true;
-    let timer = 0;
+    cameraPausedByHiddenRef.current = false;
     setCameraState("starting");
 
     const start = async () => {
@@ -502,20 +656,30 @@ export default function TvQrSyncModal({
         if (alive) setCameraState("error");
         return;
       }
+      cameraInFlightCountRef.current += 1;
+      let stream: MediaStream | null = null;
       try {
-        let stream = await acquireCameraStream(selectedCameraId);
-        if (!alive) {
+        stream = await acquireCameraStream(selectedCameraId, () => alive);
+        if (!stream) return;
+        if (!alive || document.hidden) {
           stream.getTracks().forEach((track) => track.stop());
+          if (alive && document.hidden) cameraPausedByHiddenRef.current = true;
           return;
         }
         let track = stream.getVideoTracks()[0];
         if (track) await tuneCameraTrack(track);
+        if (!alive || document.hidden) {
+          stream.getTracks().forEach((t) => t.stop());
+          if (alive && document.hidden) cameraPausedByHiddenRef.current = true;
+          return;
+        }
 
         if (navigator.mediaDevices.enumerateDevices) {
           try {
             const devices = await navigator.mediaDevices.enumerateDevices();
-            if (!alive) {
+            if (!alive || document.hidden) {
               stream.getTracks().forEach((t) => t.stop());
+              if (alive && document.hidden) cameraPausedByHiddenRef.current = true;
               return;
             }
             const { mainId, rearIds } = pickPreferredRearCameraId(devices);
@@ -525,16 +689,26 @@ export default function TvQrSyncModal({
             const activeLabel = track?.label ?? "";
             if (!selectedCameraId && mainId && mainId !== activeId && (activeHeight < 720 || isAuxRearLensLabel(activeLabel))) {
               try {
-                const better = await acquireCameraStream(mainId);
-                if (!alive) {
+                const better = await acquireCameraStream(mainId, () => alive);
+                if (!better) {
+                  stream.getTracks().forEach((t) => t.stop());
+                  return;
+                }
+                if (!alive || document.hidden) {
                   better.getTracks().forEach((t) => t.stop());
                   stream.getTracks().forEach((t) => t.stop());
+                  if (alive && document.hidden) cameraPausedByHiddenRef.current = true;
                   return;
                 }
                 stream.getTracks().forEach((t) => t.stop());
                 stream = better;
                 track = stream.getVideoTracks()[0];
                 if (track) await tuneCameraTrack(track);
+                if (!alive || document.hidden) {
+                  stream.getTracks().forEach((t) => t.stop());
+                  if (alive && document.hidden) cameraPausedByHiddenRef.current = true;
+                  return;
+                }
                 setSelectedCameraId(mainId);
               } catch { /* keep initial stream */ }
             }
@@ -546,7 +720,12 @@ export default function TvQrSyncModal({
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
         }
-        if (alive) setCameraState("ready");
+        if (!alive || document.hidden) {
+          stopCamera();
+          if (alive && document.hidden) cameraPausedByHiddenRef.current = true;
+          return;
+        }
+        setCameraState("ready");
 
         const intervalMs = hasNativeBarcodeDetector() ? 180 : 260;
         const tick = async () => {
@@ -565,21 +744,28 @@ export default function TvQrSyncModal({
               decodingRef.current = false;
             }
           }
-          if (alive && !document.hidden) timer = window.setTimeout(() => void tick(), intervalMs);
+          if (alive && !document.hidden) scanTimerRef.current = window.setTimeout(() => void tick(), intervalMs);
         };
-        timer = window.setTimeout(() => void tick(), 200);
-      } catch {
-        if (alive) setCameraState("error");
+        scanTimerRef.current = window.setTimeout(() => void tick(), 200);
+      } catch (err) {
+        if (isTerminalCameraError(err)) {
+          cameraDeniedRef.current = true;
+        }
+        if (alive) {
+          cameraPausedByHiddenRef.current = false;
+          setCameraState("error");
+        }
+      } finally {
+        cameraInFlightCountRef.current = Math.max(0, cameraInFlightCountRef.current - 1);
       }
     };
 
     void start();
     return () => {
       alive = false;
-      window.clearTimeout(timer);
       stopCamera();
     };
-  }, [open, view, manualOpen, codeTarget, status, pageVisible, selectedCameraId, handleDecodedRaw, stopCamera]);
+  }, [scanActive, useNativeHarmonyScan, selectedCameraId, cameraRetrySeq, handleDecodedRaw, stopCamera]);
 
   const cycleRearCamera = () => {
     if (rearCameraIds.length < 2) return;
@@ -856,9 +1042,24 @@ export default function TvQrSyncModal({
 
           {status === "idle" && !manualOpen && !codeTarget && (
             cameraState === "error" ? (
-              <div className="w-full max-w-[300px] rounded-2xl bg-white/5 border border-white/10 p-5 text-center space-y-2">
+              <div className="w-full max-w-[300px] rounded-2xl bg-white/5 border border-white/10 p-5 text-center space-y-3">
                 <IScan size={28} className="mx-auto text-primary/80" />
                 <p className="text-[13px] text-white/75">{tr("tvSync.cameraUnavailableTapATvBelow")}</p>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    cameraDeniedRef.current = false;
+                    cameraPausedByHiddenRef.current = false;
+                    setCameraRetrySeq((seq) => seq + 1);
+                  }}
+                  className="tv-sync-action"
+                >
+                  {tr("common.retry")}
+                </Button>
+              </div>
+            ) : cameraState === "native" ? (
+              <div className="w-full max-w-[300px] rounded-2xl bg-black/85 border border-white/15 p-6 flex flex-col items-center gap-3 text-center">
+                <Loader />
               </div>
             ) : (
               <div className="relative w-[248px] h-[248px] max-w-[70vw] max-h-[70vw]">

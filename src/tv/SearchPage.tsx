@@ -1,10 +1,17 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../shared/api/api";
+import { isPostsOnlyCapabilities, resolveCardKind } from "../shared/api/cardKind";
+import type { VideoCard } from "../shared/api/types";
 import { tr, trDynamic, useLocale } from "../shared/i18n";
-import { TvCoverImg } from "./ui";
+import { organizationEntry, sourceDisplayName } from "../shared/model/sourceOrganization";
+import { useSourceOrganization } from "../shared/model/useSourceOrganization";
+import { readRecentSourceIds, RECENT_SOURCES_CHANGED_EVENT, STORAGE_KEYS } from "../shared/storage/storage";
+import { TvCoverImg, useTvLanCookieSync } from "./ui";
 import { blockReason, useContentPreferences } from "../shared/model/contentPreferences";
 import { contentKey, type TvContent } from "./model";
 import { qualifyVisiblePosts } from "./postEligibility";
 import { queryCatalog, retryCatalog, startCatalog, useCatalogStatus } from "./search/catalog";
+import { formatTvDisplayError, isTvSiteAccessError, TvSiteAccessContext, useTvAutoRetryOnCookies } from "./siteAccessError";
 import { useTvSource } from "./TvProvider";
 import { useGridWindow } from "./useGridWindow";
 import "./search/search.css";
@@ -14,14 +21,9 @@ const SEARCH_GRID_COLUMNS = 3;
 const SEARCH_WINDOW_SIZE = 36;
 const CATALOG_REFRESH_THROTTLE_MS = 4000;
 const EMPTY_ITEMS: TvContent[] = [];
-type Results = { identity: string; items: TvContent[]; offset: number; hasMore: boolean; total: number; retryable: number; loading: boolean; error: string };
-const initial = (identity: string): Results => ({ identity, items: EMPTY_ITEMS, offset: 0, hasMore: false, total: 0, retryable: 0, loading: false, error: "" });
-
-function formatError(cause: unknown): string {
-  const raw = (cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "").trim();
-  const cleaned = raw.replace(/^Error:\s*/i, "").trim();
-  return cleaned ? trDynamic(cleaned) : tr("common.failedToLoadPleaseRetry");
-}
+type Results = { identity: string; items: TvContent[]; offset: number; hasMore: boolean; total: number; retryable: number; loading: boolean; error: string; needsSiteAccess: boolean; retryAppend?: boolean };
+type CookieRecovery = { operation: "catalog"; error: string } | { operation: "results"; failure: Results };
+const initial = (identity: string): Results => ({ identity, items: EMPTY_ITEMS, offset: 0, hasMore: false, total: 0, retryable: 0, loading: false, error: "", needsSiteAccess: false });
 
 const SearchKeyboard = memo(function SearchKeyboard({
   onAppend,
@@ -62,10 +64,16 @@ const SearchKeyboard = memo(function SearchKeyboard({
 const SearchResultCard = memo(function SearchResultCard({
   item,
   itemIndex,
+  sourceId,
+  sourceLabel,
+  focusPrefix,
   onOpen,
 }: {
   item: TvContent;
   itemIndex: number;
+  sourceId?: string;
+  sourceLabel?: string;
+  focusPrefix?: string;
   onOpen: (content: TvContent) => void;
 }) {
   useLocale();
@@ -74,7 +82,7 @@ const SearchResultCard = memo(function SearchResultCard({
     <button
       type="button"
       className={`tv-card ${item.kind === "post" ? "tv-card-wide" : ""}`}
-      data-tv-focus={`search:${key}`}
+      data-tv-focus={focusPrefix ? `${focusPrefix}:${key}` : `search:${key}`}
       data-tv-item-index={itemIndex}
       aria-label={item.title}
       onClick={() => onOpen(item)}
@@ -83,10 +91,12 @@ const SearchResultCard = memo(function SearchResultCard({
         <TvCoverImg
           src={item.cover}
           fallbacks={item.coverFallbacks}
+          sourceId={sourceId}
           loading="lazy"
           adaptive={item.kind !== "post"}
           fallback={<span className="tv-neutral">{tr("tv.noCover")}</span>}
         />
+        {sourceLabel && <span className="tv-card-source">{sourceLabel}</span>}
         {!!item.score && <span className="tv-score">{item.score.toFixed(1)}</span>}
       </div>
       <strong>{item.title}</strong>
@@ -159,11 +169,61 @@ const SearchResultsGrid = memo(function SearchResultsGrid({
   );
 });
 
-export default memo(function SearchPage({ source, paused, allowVideos = true, allowPosts = true, onOpen }: {
+type CrossTvItem = { key: string; sourceId: string; sourceLabel: string; content: TvContent };
+
+export default memo(function SearchPage({ source, paused, allowVideos = true, allowPosts = true, onOpen, onOpenCrossSource }: {
   source: string; paused: boolean; allowVideos?: boolean; allowPosts?: boolean; onOpen: (content: TvContent) => void;
+  onOpenCrossSource?: (sourceId: string, content: TvContent) => void;
 }) {
   useLocale();
   const { activeSource, sourceState } = useTvSource();
+  const organization = useSourceOrganization();
+  const [recentIds, setRecentIds] = useState<string[]>(() => readRecentSourceIds());
+  const [searchScope, setSearchScope] = useState<"current" | "multi">("current");
+  const [crossItems, setCrossItems] = useState<CrossTvItem[]>([]);
+  const [crossLoading, setCrossLoading] = useState(false);
+  const [crossDone, setCrossDone] = useState(0);
+  const [crossTotal, setCrossTotal] = useState(0);
+  const crossSeqRef = useRef(0);
+  useEffect(() => {
+    const refresh = () => setRecentIds(readRecentSourceIds());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEYS.recentSources || event.key === null) refresh();
+    };
+    window.addEventListener(RECENT_SOURCES_CHANGED_EVENT, refresh);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(RECENT_SOURCES_CHANGED_EVENT, refresh);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  const installedSources = useMemo(
+    () => (sourceState && sourceState !== "unsupported" ? sourceState.sources : []),
+    [sourceState],
+  );
+  const multiTargets = useMemo(() => {
+    const eligible = installedSources.filter((src) =>
+      src.capabilities.search && (src.id === activeSource?.id || !organizationEntry(organization, src.id).archived),
+    );
+    const byId = new Map(eligible.map((src) => [src.id, src]));
+    const picked: typeof eligible = [];
+    const seen = new Set<string>();
+    const add = (src?: (typeof eligible)[number]) => {
+      if (!src || seen.has(src.id) || picked.length >= 5) return;
+      seen.add(src.id);
+      picked.push(src);
+    };
+    if (activeSource?.id) add(byId.get(activeSource.id));
+    for (const src of eligible) if (organizationEntry(organization, src.id).pinned) add(src);
+    for (const id of recentIds) add(byId.get(id));
+    for (const src of eligible) add(src);
+    return picked;
+  }, [installedSources, activeSource?.id, organization, recentIds]);
+  const canMultiSearch = Boolean(onOpenCrossSource && multiTargets.length >= 2);
+  const multiMode = canMultiSearch && searchScope === "multi";
+  const openLanCookieSync = useTvLanCookieSync();
+  const { syncing } = useContext(TvSiteAccessContext);
+  const [selectedRecovery, setSelectedRecovery] = useState<CookieRecovery | null>(null);
   const canSearch = sourceState === "unsupported" || Boolean(activeSource?.capabilities.search);
   const searchOnly = !allowVideos && !allowPosts && canSearch;
   const [query, setQuery] = useState("");
@@ -214,7 +274,7 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
     busy.current = true;
     const previous = append && state.current.identity === key ? state.current : initial(key);
     const retained = state.current.identity === key ? state.current : initial(key);
-    setResults({ ...retained, loading: true, error: "" });
+    setResults({ ...retained, loading: true, error: "", needsSiteAccess: false });
     let offset = previous.offset, found = [...previous.items], retryable = previous.retryable, hasMore = false, total = previous.total;
     try {
       // One current page plus at most two extra pages. The next step is explicit.
@@ -241,12 +301,13 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
         } else if (append) {
           pendingRevealEndRef.current = false;
         }
-        setResults({ identity: key, items: found, offset, hasMore, total, retryable, loading: false, error: "" });
+        setResults({ identity: key, items: found, offset, hasMore, total, retryable, loading: false, error: "", needsSiteAccess: false });
       }
     } catch (error) {
       if (current()) {
         pendingRevealEndRef.current = false;
-        setResults({ ...retained, loading: false, error: formatError(error) });
+        const formatted = formatTvDisplayError(error);
+        setResults({ ...retained, loading: false, error: formatted.message, needsSiteAccess: formatted.needsSiteAccess, retryAppend: append });
       }
     } finally { if (token === sequence.current) busy.current = false; }
   }, [source, paused, identity, term]);
@@ -299,19 +360,129 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
     () => rawItems.filter(item => !blockReason(item.tags, preferences.preferences)),
     [rawItems, preferences.preferences],
   );
+  const catalogNeedsSiteAccess = Boolean(!searchOnly && !status.syncing && status.error && isTvSiteAccessError(status.error));
+  const resultsNeedSiteAccess = !visible.loading && Boolean(visible.error) && visible.needsSiteAccess && query === term;
+  const recovery = syncing && selectedRecovery
+    ? selectedRecovery.operation === "catalog"
+      ? (catalogNeedsSiteAccess && selectedRecovery.error === status.error ? "catalog" : null)
+      : (resultsNeedSiteAccess && selectedRecovery.failure === visible ? "results" : null)
+    : resultsNeedSiteAccess ? "results" : catalogNeedsSiteAccess ? "catalog" : null;
+  const retryIndex = () => void retryCatalog(source, false, { videos: allowVideos, posts: allowPosts, search: canSearch });
+  const showCookieSync = (target: CookieRecovery) => {
+    setSelectedRecovery(target);
+    openLanCookieSync?.();
+  };
   const showLoadActions = visible.hasMore || visible.retryable > 0 || Boolean(visible.error);
+
+  useTvAutoRetryOnCookies({
+    enabled: !paused && recovery !== null,
+    activeSourceId: activeSource?.id ?? null,
+    onRetry: () => {
+      if (recovery === "catalog") retryIndex();
+      else if (recovery === "results") void load(visible.retryAppend, true);
+    },
+  });
+
+  useEffect(() => {
+    if (!multiMode || paused) return;
+    const kw = term.trim();
+    const seq = ++crossSeqRef.current;
+    if (!kw) {
+      setCrossItems([]);
+      setCrossLoading(false);
+      setCrossDone(0);
+      setCrossTotal(0);
+      return;
+    }
+    const targets = [...multiTargets];
+    setCrossItems([]);
+    setCrossLoading(true);
+    setCrossDone(0);
+    setCrossTotal(targets.length);
+    const queue = [...targets];
+    const workerCount = Math.min(3, queue.length);
+    for (let i = 0; i < workerCount; i++) {
+      void (async () => {
+        while (crossSeqRef.current === seq && queue.length > 0) {
+          const target = queue.shift();
+          if (!target) break;
+          const label = sourceDisplayName(target, organization);
+          try {
+            const queryKind = isPostsOnlyCapabilities(target.capabilities) ? "post" : "video";
+            const res = await api.sourceSearch<VideoCard>(target.id, kw, 1, 12, queryKind);
+            if (crossSeqRef.current !== seq) return;
+            const raw = Array.isArray(res?.items) ? res.items : [];
+            const mapped: CrossTvItem[] = [];
+            const seen = new Set<string>();
+            for (const video of raw) {
+              const itemKind = queryKind === "post" ? "post" : resolveCardKind(video);
+              const dedupKey = `${itemKind}:${video?.id}`;
+              if (!video || !Number.isSafeInteger(video.id) || seen.has(dedupKey)) continue;
+              seen.add(dedupKey);
+              const content: TvContent = {
+                id: video.id,
+                kind: itemKind,
+                title: video.title,
+                cover: video.cover,
+                coverFallbacks: video.cover_fallbacks,
+                tags: Array.isArray(video.tags) ? video.tags : [],
+                ...(itemKind === "video" ? { score: video.score, episodeCount: video.episode_count } : {}),
+                hot: video.hot ?? 0,
+              };
+              if (blockReason(content.tags, context.current.preferences)) continue;
+              mapped.push({ key: `${target.id}::${contentKey(content)}`, sourceId: target.id, sourceLabel: label, content });
+            }
+            if (mapped.length) {
+              setCrossItems((prev) => [...prev, ...mapped]);
+            }
+          } catch {
+            /* skip failed source in multi-search */
+          } finally {
+            if (crossSeqRef.current === seq) {
+              setCrossDone((done) => {
+                const next = done + 1;
+                if (next >= targets.length) setCrossLoading(false);
+                return next;
+              });
+            }
+          }
+        }
+      })();
+    }
+    return () => { crossSeqRef.current += 1; };
+  }, [multiMode, paused, term, multiTargets, organization, preferences.revision]);
 
   return (
     <section className="tv-search" aria-label={tr("tv.initialsSearch")}>
       <header className="tv-search-head">
         <h1>{tr("common.search")}</h1>
-        {!searchOnly && status.error ? (
+        {canMultiSearch && (
+          <button
+            data-tv-focus="search:scope"
+            type="button"
+            aria-pressed={multiMode}
+            onClick={() => setSearchScope((prev) => (prev === "multi" ? "current" : "multi"))}
+          >
+            {multiMode ? tr("search.scopeFrequentSources") : tr("search.scopeCurrentSource")}
+          </button>
+        )}
+        {!multiMode && !searchOnly && status.error ? (
           <div className="tv-search-sync-error" role="alert" data-tv-region="search-catalog-actions">
             <span className="tv-search-sync-badge is-error">{tr("tv.syncStopped", trDynamic(status.error))}</span>
+            {catalogNeedsSiteAccess && openLanCookieSync && (
+              <button
+                className="tv-primary"
+                data-tv-focus="search:sync-cookies-catalog"
+                type="button"
+                onClick={() => showCookieSync({ operation: "catalog", error: status.error })}
+              >
+                {tr("tv.syncCookiesFromPhoneOrPc")}
+              </button>
+            )}
             <button
               data-tv-focus="search:retry-catalog"
               type="button"
-              onClick={() => void retryCatalog(source, false, { videos: allowVideos, posts: allowPosts, search: canSearch })}
+              onClick={retryIndex}
             >
               {tr("tv.retrySync")}
             </button>
@@ -335,6 +506,36 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
           />
         </div>
         <div className="tv-search-results">
+          {multiMode ? (
+            <>
+              {crossLoading && (
+                <p className="tv-status" role="status">
+                  {tr("search.crossSourceSearching", crossDone, crossTotal)}
+                </p>
+              )}
+              {crossItems.length > 0 && (
+                <div className="tv-search-grid" data-tv-region="search-results" data-tv-columns={SEARCH_GRID_COLUMNS} aria-busy={crossLoading}>
+                  {crossItems.map((item, idx) => (
+                    <SearchResultCard
+                      key={item.key}
+                      item={item.content}
+                      itemIndex={idx}
+                      sourceId={item.sourceId}
+                      sourceLabel={item.sourceLabel}
+                      focusPrefix={`search:${item.sourceId}`}
+                      onOpen={(content) => onOpenCrossSource?.(item.sourceId, content)}
+                    />
+                  ))}
+                </div>
+              )}
+              {!crossLoading && !crossItems.length && (
+                <p className="tv-status">
+                  {term.trim() ? tr("tv.noMatchingTitlesInTheIndexed") : tr("tv.pickLettersToSearch")}
+                </p>
+              )}
+            </>
+          ) : (
+            <>
           {visible.error && <p role="alert">{visible.error}</p>}
           {visibleItems.length > 0 && (
             <SearchResultsGrid
@@ -361,6 +562,17 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
           {visible.retryable > 0 && <p className="tv-status">{tr("tv.itemsCouldNotBeVerifiedRetry", visible.retryable)}</p>}
           {showLoadActions && (
             <div className="tv-search-actions" data-tv-region="search-load" data-tv-columns="2">
+              {visible.error && visible.needsSiteAccess && openLanCookieSync && (
+                <button
+                  className="tv-primary"
+                  data-tv-focus="search:sync-cookies"
+                  disabled={visible.loading}
+                  type="button"
+                  onClick={() => showCookieSync({ operation: "results", failure: visible })}
+                >
+                  {tr("tv.syncCookiesFromPhoneOrPc")}
+                </button>
+              )}
               {visible.hasMore && (
                 <button
                   data-tv-focus="search:load-more"
@@ -385,6 +597,8 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
                 </button>
               )}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

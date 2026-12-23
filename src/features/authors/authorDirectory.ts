@@ -16,10 +16,32 @@ const DIRECTORY_PAGE_SIZE = 100;
 const MAX_DIRECTORY_PAGES = 10;
 const PAGE_CONCURRENCY = 4;
 
-let cache: { key: string; promise: Promise<AuthorDirectory> } | null = null;
-let cachedEntry: { key: string; directory: AuthorDirectory } | null = null;
+const MAX_CACHE_ENTRIES = 6;
+
+const cache = new Map<string, Promise<AuthorDirectory>>();
+const cachedEntries = new Map<string, AuthorDirectory>();
 let latestRequestId = 0;
 const listeners = new Set<(directory: AuthorDirectory, key: string) => void>();
+
+const setCachedEntry = (key: string, directory: AuthorDirectory) => {
+  cachedEntries.delete(key);
+  cachedEntries.set(key, directory);
+  while (cachedEntries.size > MAX_CACHE_ENTRIES) {
+    const oldest = cachedEntries.keys().next().value;
+    if (oldest === undefined) break;
+    cachedEntries.delete(oldest);
+  }
+};
+
+const setCachedPromise = (key: string, promise: Promise<AuthorDirectory>) => {
+  cache.delete(key);
+  cache.set(key, promise);
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+};
 
 const positiveId = (value: unknown) => {
   const id = Number(value);
@@ -51,12 +73,15 @@ export const asAuthor = (value: unknown): AuthorItem | null => {
     item.followers ?? item.follower_count ?? item.followers_count ?? item.fans ?? item.fans_count
       ?? counts?.followers ?? counts?.follower_count ?? counts?.followers_count ?? counts?.fans,
   );
+  // Stored directories carry `followersKnown: false` for unknown counts; honour it on
+  // read-back so the normalized `followers: 0` is not mistaken for a known count.
+  const known = item.followersKnown === false ? null : followers;
   return {
     id,
     name,
     avatar: typeof item.avatar === "string" ? item.avatar : undefined,
-    followers: followers ?? 0,
-    followersKnown: followers !== null,
+    followers: known ?? 0,
+    followersKnown: known !== null,
   };
 };
 
@@ -93,14 +118,14 @@ const pageNumber = (value: unknown): number => {
 const pageCount = (pagination: Record<string, unknown> | null): number =>
   pageNumber(pagination?.pages ?? pagination?.total_pages ?? pagination?.page_count ?? pagination?.last_page);
 
-const readStored = (key: string): AuthorDirectory | null => {
+const readStored = (key: string, preserveOrder = false): AuthorDirectory | null => {
   try {
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") as
       { key?: unknown; total?: unknown; supported?: unknown; items?: unknown } | null;
     if (!stored || stored.key !== key || stored.supported !== true || !Array.isArray(stored.items)) return null;
     const items = stored.items.map(asAuthor).filter((item): item is AuthorItem => !!item);
     if (!items.length) return null;
-    return { items: sortAuthors(items), total: Math.max(pageNumber(stored.total), items.length), supported: true };
+    return { items: preserveOrder ? items : sortAuthors(items), total: Math.max(pageNumber(stored.total), items.length), supported: true };
   } catch {
     return null;
   }
@@ -111,21 +136,25 @@ const writeStored = (key: string, directory: AuthorDirectory) => {
 };
 
 const publish = (key: string, directory: AuthorDirectory) => {
-  cachedEntry = { key, directory };
+  setCachedEntry(key, directory);
   listeners.forEach(listener => listener(directory, key));
 };
 
 export function subscribeAuthors(listener: (directory: AuthorDirectory, key: string) => void) {
   listeners.add(listener);
-  if (cachedEntry) listener(cachedEntry.directory, cachedEntry.key);
+  cachedEntries.forEach((directory, key) => listener(directory, key));
   return () => { listeners.delete(listener); };
 }
 
-async function load(sourceKey: string, requestId: number): Promise<AuthorDirectory> {
-  const first = await api.popularAuthors(1, DIRECTORY_PAGE_SIZE);
+async function load(
+  key: string,
+  requestId: number,
+  sortKey = "",
+): Promise<AuthorDirectory> {
+  const first = await api.popularAuthors(1, DIRECTORY_PAGE_SIZE, sortKey || undefined);
   if (first?.supported === false) {
     const unsupported: AuthorDirectory = { items: [], total: 0, supported: false };
-    if (requestId === latestRequestId) publish(sourceKey, unsupported);
+    if (requestId === latestRequestId) publish(key, unsupported);
     return unsupported;
   }
   const result = new Map<number, AuthorItem>();
@@ -135,7 +164,8 @@ async function load(sourceKey: string, requestId: number): Promise<AuthorDirecto
   const paginationTotal = pageNumber(first?.pagination?.total);
 
   const buildSnapshot = () => {
-    const sorted = sortAuthors([...result.values()]);
+    // A declared `catalog.authorSorts` default key means the source order is authoritative.
+    const sorted = sortKey ? [...result.values()] : sortAuthors([...result.values()]);
     const total = Math.max(paginationTotal, sorted.length);
     return { items: sorted, total, supported: true } as AuthorDirectory;
   };
@@ -143,8 +173,8 @@ async function load(sourceKey: string, requestId: number): Promise<AuthorDirecto
   if (pages <= 1) {
     const directory = buildSnapshot();
     if (requestId === latestRequestId) {
-      writeStored(sourceKey, directory);
-      publish(sourceKey, directory);
+      writeStored(key, directory);
+      publish(key, directory);
     }
     return directory;
   }
@@ -152,7 +182,7 @@ async function load(sourceKey: string, requestId: number): Promise<AuthorDirecto
   // Publish page 1 immediately so the UI renders top authors after a single RTT,
   // then backfill remaining pages concurrently in bounded batches.
   if (requestId === latestRequestId) {
-    publish(sourceKey, buildSnapshot());
+    publish(key, buildSnapshot());
   }
 
   for (let start = 2; start <= pages; start += PAGE_CONCURRENCY) {
@@ -162,7 +192,7 @@ async function load(sourceKey: string, requestId: number): Promise<AuthorDirecto
       batchPages.push(page);
     }
     const settled = await Promise.allSettled(
-      batchPages.map((page) => api.popularAuthors(page, DIRECTORY_PAGE_SIZE)),
+      batchPages.map((page) => api.popularAuthors(page, DIRECTORY_PAGE_SIZE, sortKey || undefined)),
     );
     if (requestId !== latestRequestId) break;
     let added = false;
@@ -183,36 +213,47 @@ async function load(sourceKey: string, requestId: number): Promise<AuthorDirecto
       added = true;
     }
     if (added && start + PAGE_CONCURRENCY <= pages) {
-      publish(sourceKey, buildSnapshot());
+      publish(key, buildSnapshot());
     }
     if (stopEarly) break;
   }
 
   const directory = buildSnapshot();
   if (requestId === latestRequestId) {
-    writeStored(sourceKey, directory);
-    publish(sourceKey, directory);
+    writeStored(key, directory);
+    publish(key, directory);
   }
   return directory;
 }
 
 /**
- * Load the author directory once per source/line key and reuse it across search
- * and the all-authors page. Only an explicit refresh bypasses the cache.
+ * Load the author directory once per source/line key and reuse it across
+ * search and the all-authors page. Only an explicit refresh bypasses the cache.
+ * Items are ordered client-side by follower count (see `sortAuthors`), unless the
+ * source declares `catalog.authorSorts`: then `sortKey` (its default key) is passed
+ * to `popularAuthors` and the returned order is preserved without a sort menu.
  */
-export function loadAuthors(sourceKey: string, force = false): Promise<AuthorDirectory> {
-  if (!force && cache?.key === sourceKey) return cache.promise;
+export function loadAuthors(
+  key: string,
+  force = false,
+  sortKey = "",
+): Promise<AuthorDirectory> {
+  if (!force) {
+    const existing = cache.get(key);
+    if (existing) return existing;
+  }
   const requestId = ++latestRequestId;
   if (!force) {
-    const stored = readStored(sourceKey);
+    const stored = readStored(key, !!sortKey);
     if (stored) {
-      cachedEntry = { key: sourceKey, directory: stored };
-      cache = { key: sourceKey, promise: Promise.resolve(stored) };
-      return cache.promise;
+      setCachedEntry(key, stored);
+      const resolved = Promise.resolve(stored);
+      setCachedPromise(key, resolved);
+      return resolved;
     }
   }
-  const promise = load(sourceKey, requestId);
-  cache = { key: sourceKey, promise };
-  promise.catch(() => { if (cache?.promise === promise) cache = null; });
+  const promise = load(key, requestId, sortKey);
+  setCachedPromise(key, promise);
+  promise.catch(() => { if (cache.get(key) === promise) cache.delete(key); });
   return promise;
 }

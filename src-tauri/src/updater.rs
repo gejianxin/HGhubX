@@ -389,7 +389,7 @@ fn asset_rank(name: &str) -> u8 {
     if cfg!(target_os = "windows") {
         if n.ends_with(".exe") { 3 } else { 0 }
     } else if cfg!(target_os = "macos") {
-        if n.ends_with(".dmg") { 3 } else { 0 }
+        macos_asset_rank_for_arch(name, std::env::consts::ARCH)
     } else if cfg!(target_os = "ios") {
         if n.ends_with(".ipa") { 3 } else { 0 }
     } else if cfg!(target_env = "ohos") {
@@ -407,6 +407,26 @@ fn asset_rank(name: &str) -> u8 {
         }
     } else {
         0
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn macos_asset_rank_for_arch(name: &str, arch: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    if !n.ends_with(".dmg") {
+        return 0;
+    }
+    let is_arm64 = n.contains("arm64") || n.contains("aarch64");
+    let is_x86_64 = n.contains("x86_64") || n.contains("x64") || n.contains("amd64");
+    let is_universal = n.contains("universal");
+    match arch {
+        "aarch64" => {
+            if is_arm64 { 4 } else if is_universal { 3 } else if !is_x86_64 { 1 } else { 0 }
+        }
+        "x86_64" => {
+            if is_x86_64 { 4 } else if is_universal { 3 } else if !is_arm64 { 1 } else { 0 }
+        }
+        _ => if is_universal { 3 } else { 1 },
     }
 }
 
@@ -628,7 +648,8 @@ async fn stream_apk(
         return Err("安装包体积超出安全限制".into());
     }
 
-    let mut file = std::fs::File::create(part_path).map_err(|_| "无法写入更新缓存目录".to_string())?;
+    let file = std::fs::File::create(part_path).map_err(|_| crate::i18n_err::key("error.updateCacheWriteFailed"))?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded = 0_u64;
     let mut magic = [0_u8; 4];
@@ -669,7 +690,9 @@ async fn stream_apk(
             return Err("返回文件超出预期字节数".into());
         }
         hasher.update(&chunk);
-        file.write_all(&chunk).map_err(|_| write_error.to_string())?;
+        writer
+            .write_all(&chunk)
+            .map_err(|_| write_error.to_string())?;
 
         if last_emit.elapsed() >= Duration::from_millis(120) {
             last_emit = Instant::now();
@@ -699,8 +722,13 @@ async fn stream_apk(
             return Err("SHA-256 完整性校验未通过".into());
         }
     }
-    file.sync_all()
-        .map_err(|_| "刷新更新包文件失败".to_string())?;
+    writer
+        .flush()
+        .map_err(|_| write_error.to_string())?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|_| crate::i18n_err::key("error.updateCacheWriteFailed"))?;
     Ok((downloaded, actual_sha256))
 }
 

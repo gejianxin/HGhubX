@@ -1,13 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { api, catalogSortDefaultKey } from "../shared/api/api";
 import type { TagGroup, TopicCard } from "../shared/api/types";
-import { N_, tr, trDynamic, useLocale, type MessageKey } from "../shared/i18n";
+import { N_, tr, useLocale, type MessageKey } from "../shared/i18n";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import { tvGridColumnsForAspect, useCoverAspect } from "../shared/ui/coverFit";
 import { type TvContent, contentKey } from "./model";
 import { videoCard, rankCard, postCard } from "./catalogCards";
 import { qualifyVisiblePosts } from "./postEligibility";
 import { indexMetadata } from "./search/catalog";
+import { formatTvDisplayError, useTvAutoRetryOnCookies, type TvDisplayError } from "./siteAccessError";
 import { useTvSource } from "./TvProvider";
 import { TvCard, TvStatus } from "./ui";
 import { useRemoteScope } from "./remote";
@@ -16,12 +17,6 @@ import { useGridWindow } from "./useGridWindow";
 const HOT_TAGS_GROUP = N_("discover.hotTags");
 const UNSUPPORTED_RE = /\bSRC_UNSUPPORTED\b|未实现|不支持|unimplemented|not implemented/i;
 const BROWSE_WINDOW_SIZE = 60;
-
-function formatError(cause: unknown): string {
-  const raw = (cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "").trim();
-  const cleaned = raw.replace(/^Error:\s*/i, "").trim();
-  return cleaned ? trDynamic(cleaned) : tr("common.failedToLoadPleaseRetry");
-}
 
 type BrowseChannel = (
   | { builtin: true; label: MessageKey }
@@ -69,7 +64,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
   const [topics, setTopics] = useState<TopicCard[]>([]);
   const [tags, setTags] = useState<TagGroup[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [loadError, setErrorState] = useState<(TvDisplayError & { request: object }) | null>(null);
   const [retryable, setRetryable] = useState(0);
   const [done, setDone] = useState(false);
 
@@ -83,6 +78,8 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
   const activeChannel = channels.find((c) => c.id === channel) ?? null;
   const route = `${sourceKey}:${channel}:${selection}:${preferences.revision}`;
   const [request, setRequest] = useState({ route: "", page: 1, retry: 0 });
+  const errorState = request.route === route && loadError?.request === request ? loadError : null;
+  const error = errorState?.message ?? "";
   const routeRef = useRef(route); routeRef.current = route;
   const activeRef = useRef(active); activeRef.current = active;
   const canSearchRef = useRef(canSearch); canSearchRef.current = canSearch;
@@ -92,7 +89,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
 
   useEffect(() => {
     pendingRevealEndRef.current = false;
-    setItems([]); setTopics([]); setTags([]); setError(""); setDone(false); setRetryable(0);
+    setItems([]); setTopics([]); setTags([]); setErrorState(null); setDone(false); setRetryable(0);
     seenPages.current.clear(); candidates.current = []; nextPage.current = 2;
     setRequest({ route, page: 1, retry: 0 });
   }, [route]);
@@ -104,7 +101,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
     if (fulfilled.current === request) { setBusy(false); return; }
     const token = ++seq.current; let disposed = false;
     const current = () => !disposed && token === seq.current && routeRef.current === route && activeRef.current;
-    setBusy(true); setError(""); setRetryable(0);
+    setBusy(true); setErrorState(null); setRetryable(0);
     void (async () => {
       try {
         const mode = activeChannel.mode;
@@ -192,6 +189,16 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
             if (!current()) return;
             allowed = result.items;
             retryCount += result.retryable;
+          } else if (allowed.some((content) => content.kind === "post")) {
+            const result = await qualifyVisiblePosts(
+              allowed,
+              { source, isCurrent: current, allowed: (content) => !prefsRef.current.blockReason(content.tags) },
+              request.retry > 0,
+            );
+            if (!current()) return;
+            const playableKeys = new Set(result.items.map(contentKey));
+            allowed = allowed.filter((content) => content.kind === "video" || playableKeys.has(contentKey(content)));
+            retryCount += result.retryable;
           }
           added.push(...allowed);
           finished = page >= paging.pages;
@@ -231,7 +238,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
       } catch (e) {
         if (current()) {
           pendingRevealEndRef.current = false;
-          setError(formatError(e));
+          setErrorState({ ...formatTvDisplayError(e), request });
         }
       } finally {
         if (current()) setBusy(false);
@@ -250,7 +257,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
     if (busy) return;
     if (activeChannel?.mode === "posts" && retryable && candidates.current.length) {
       const token = ++seq.current, key = route;
-      setBusy(true); setError("");
+      setBusy(true); setErrorState(null);
       const current = () => token === seq.current && routeRef.current === key && activeRef.current;
       try {
         const result = await qualifyVisiblePosts(
@@ -267,7 +274,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
       } catch (e) {
         if (current()) {
           pendingRevealEndRef.current = false;
-          setError(formatError(e));
+          setErrorState({ ...formatTvDisplayError(e), request });
         }
       } finally {
         if (current()) setBusy(false);
@@ -277,18 +284,27 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
     setRequest((r) => ({ ...r, retry: r.retry + 1 }));
   };
 
+  useTvAutoRetryOnCookies({
+    enabled: active && Boolean(activeChannel) && !busy && Boolean(errorState?.needsSiteAccess),
+    activeSourceId: activeSource?.id ?? null,
+    onRetry: () => {
+      fulfilled.current = null;
+      void retry();
+    },
+  });
+
   const isPostChannel = activeChannel?.mode === "posts";
   const coverAspect = useCoverAspect();
   const gridColumns = tvGridColumnsForAspect(coverAspect, isPostChannel);
   const visibleTagGroups = useMemo(
     () => tags
-      .map((group) => ({ ...group, tags: group.tags.filter((tag) => !preferences.isTagBlocked(tag.name)) }))
+      .map((group) => ({ ...group, tags: group.tags.filter((tag) => !prefsRef.current.isTagBlocked(tag.name)) }))
       .filter((group) => group.tags.length > 0),
-    [tags, preferences],
+    [tags, preferences.revision],
   );
   const visibleItems = useMemo(
-    () => items.filter((c) => !preferences.blockReason(c.tags)),
-    [items, preferences],
+    () => items.filter((c) => !prefsRef.current.blockReason(c.tags)),
+    [items, preferences.revision],
   );
   const { gridRef, start, end, gridStyle, onFocusCapture, revealEnd } = useGridWindow({
     total: visibleItems.length,
@@ -332,7 +348,14 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
           {activeChannel?.mode === "tags" ? tr("tv.backToTags") : tr("tv.backToTopics")}
         </button>
       )}
-      {(busy || error) && <TvStatus busy={busy} error={error} onRetry={() => void retry()} />}
+      {(busy || error) && (
+        <TvStatus
+          busy={busy}
+          error={error}
+          needsSiteAccess={Boolean(errorState?.needsSiteAccess)}
+          onRetry={() => void retry()}
+        />
+      )}
       {topics.length > 0 && (
         <div className="tv-grid" data-tv-region="topics" data-tv-columns="5">
           {topics.map((topic) => (
@@ -370,7 +393,7 @@ export default memo(function BrowsePage({ onOpen, active = true }: { onOpen: (co
           onFocusCapture={onFocusCapture}
         >
           {windowedItems.map((content, offset) => (
-            <TvCard key={contentKey(content)} content={content} onOpen={onOpen} itemIndex={start + offset} />
+            <TvCard key={contentKey(content)} content={content} onOpen={onOpen} itemIndex={start + offset} preFiltered />
           ))}
         </div>
       )}

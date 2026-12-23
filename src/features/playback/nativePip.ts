@@ -78,6 +78,27 @@ function invalidateSourceRectCache(): void {
   rectCacheDirty = true;
 }
 
+function handleSourceRectScroll(event: Event): void {
+  if (rectCacheDirty) return;
+  const target = event.target;
+  const video = rectObservedVideo ?? activeTargetVideo;
+  if (!video) {
+    rectCacheDirty = true;
+    return;
+  }
+  if (
+    target === window
+    || (typeof document !== "undefined"
+      && (target === document || target === document.documentElement || target === document.body))
+  ) {
+    rectCacheDirty = true;
+    return;
+  }
+  if (typeof Node !== "undefined" && target instanceof Node && target.contains(video)) {
+    rectCacheDirty = true;
+  }
+}
+
 function detachSourceRectObservers(): void {
   rectResizeObserver?.disconnect();
   rectObservedVideo = null;
@@ -86,7 +107,7 @@ function detachSourceRectObservers(): void {
     rectListenersBound = false;
     window.removeEventListener("resize", invalidateSourceRectCache);
     window.removeEventListener("orientationchange", invalidateSourceRectCache);
-    window.removeEventListener("scroll", invalidateSourceRectCache, true);
+    window.removeEventListener("scroll", handleSourceRectScroll, true);
     if (typeof document !== "undefined") {
       document.removeEventListener("fullscreenchange", invalidateSourceRectCache);
       document.removeEventListener("webkitfullscreenchange", invalidateSourceRectCache);
@@ -106,7 +127,7 @@ function ensureSourceRectObservers(video: HTMLVideoElement | null): void {
     rectListenersBound = true;
     window.addEventListener("resize", invalidateSourceRectCache, { passive: true });
     window.addEventListener("orientationchange", invalidateSourceRectCache, { passive: true });
-    window.addEventListener("scroll", invalidateSourceRectCache, { capture: true, passive: true });
+    window.addEventListener("scroll", handleSourceRectScroll, { capture: true, passive: true });
     if (typeof document !== "undefined") {
       document.addEventListener("fullscreenchange", invalidateSourceRectCache);
       document.addEventListener("webkitfullscreenchange", invalidateSourceRectCache);
@@ -139,7 +160,11 @@ function resolveVideoHost(video: HTMLVideoElement | null): HTMLElement | null {
   return video.closest<HTMLElement>("[data-hg-video-surface]") ?? video.parentElement;
 }
 
-function setPipTargetVideo(video: HTMLVideoElement | null): void {
+export function getActivePipTargetVideo(): HTMLVideoElement | null {
+  return activeTargetVideo && activeTargetVideo.isConnected ? activeTargetVideo : null;
+}
+
+export function setPipTargetVideo(video: HTMLVideoElement | null): void {
   if (
     video
     && video === activeTargetVideo

@@ -10,6 +10,7 @@ import {
   subscribeNativePip,
   syncNativePipState,
 } from "./nativePip";
+import { bindVideoWebPipEvents, isVideoInWebPip } from "./webPip";
 
 export type MediaSessionActionType =
   | "play"
@@ -49,6 +50,8 @@ type NativeMediaSessionState = {
   canNext: boolean;
   backgroundPlay: boolean;
   muted?: boolean;
+  buffering?: boolean;
+  pipActive?: boolean;
   artworkKey: string;
   artworkBase64?: string;
 };
@@ -83,6 +86,7 @@ type OwnerState = {
   album: string;
   playing: boolean;
   muted: boolean;
+  buffering: boolean;
   position: number;
   duration: number;
   playbackRate: number;
@@ -90,14 +94,121 @@ type OwnerState = {
   canNext: boolean;
   backgroundPlay: boolean;
   autoPip: boolean;
+  pipActive: boolean;
   bgKeepAlive: boolean;
   artwork: CapturedArtwork | null;
   handlers: OwnerHandlers;
 };
 
+export type ActivePlaybackControlsSnapshot = {
+  hasOwner: boolean;
+  title: string;
+  playing: boolean;
+  muted: boolean;
+  duration: number;
+  canPrev: boolean;
+  canNext: boolean;
+  video: HTMLVideoElement | null;
+};
+
+const EMPTY_ACTIVE_CONTROLS: ActivePlaybackControlsSnapshot = {
+  hasOwner: false,
+  title: "",
+  playing: false,
+  muted: false,
+  duration: 0,
+  canPrev: false,
+  canNext: false,
+  video: null,
+};
+
+let activeControlsSnapshot: ActivePlaybackControlsSnapshot = EMPTY_ACTIVE_CONTROLS;
+const activeControlsListeners = new Set<() => void>();
+
+function notifyActiveControls(): void {
+  const owner = activeOwner;
+  const video = owner?.handlers.getVideo() ?? null;
+  const next: ActivePlaybackControlsSnapshot = owner
+    ? {
+        hasOwner: true,
+        title: owner.title,
+        playing: owner.playing,
+        muted: owner.muted,
+        duration: safeDuration(owner.duration),
+        canPrev: owner.canPrev,
+        canNext: owner.canNext,
+        video,
+      }
+    : EMPTY_ACTIVE_CONTROLS;
+  const prev = activeControlsSnapshot;
+  if (
+    prev.hasOwner === next.hasOwner
+    && prev.title === next.title
+    && prev.playing === next.playing
+    && prev.muted === next.muted
+    && prev.duration === next.duration
+    && prev.canPrev === next.canPrev
+    && prev.canNext === next.canNext
+    && prev.video === next.video
+  ) {
+    return;
+  }
+  activeControlsSnapshot = next;
+  for (const listener of activeControlsListeners) {
+    try {
+      listener();
+    } catch { /* ignore */ }
+  }
+}
+
+export function getActivePlaybackControlsSnapshot(): ActivePlaybackControlsSnapshot {
+  return activeControlsSnapshot;
+}
+
+export function subscribeActivePlaybackControls(listener: () => void): () => void {
+  activeControlsListeners.add(listener);
+  return () => {
+    activeControlsListeners.delete(listener);
+  };
+}
+
+export function triggerActivePlaybackToggle(): void {
+  const owner = activeOwner;
+  if (!owner) return;
+  if (owner.handlers.onToggle) owner.handlers.onToggle();
+  else if (owner.playing) owner.handlers.onPause();
+  else owner.handlers.onPlay();
+}
+
+export function triggerActivePlaybackPrev(): void {
+  activeOwner?.handlers.onPrev?.();
+}
+
+export function triggerActivePlaybackNext(): void {
+  activeOwner?.handlers.onNext?.();
+}
+
+export function triggerActivePlaybackSeek(seconds: number): void {
+  if (!Number.isFinite(seconds) || seconds < 0) return;
+  activeOwner?.handlers.onSeekTo(seconds);
+}
+
+export function triggerActivePlaybackToggleMute(): void {
+  const video = activeOwner?.handlers.getVideo() ?? null;
+  if (typeof window !== "undefined") {
+    const evt = new Event("hg:mini-pip-toggle-mute", { cancelable: true });
+    window.dispatchEvent(evt);
+    if (evt.defaultPrevented) return;
+  }
+  if (video) {
+    video.muted = !video.muted;
+  }
+}
+
 const ARTWORK_MAX_DIM = 256;
 const ARTWORK_RETRY_DIM = 192;
 const ARTWORK_JPEG_QUALITY = 0.78;
+const ARTWORK_CAPTURE_DEBOUNCE_MS = 300;
 const ARTWORK_FALLBACK_QUALITY = 0.56;
 // Keep base64 well within Android's 256 KB raw decode budget and lightweight across JNI.
 const ARTWORK_MAX_BASE64_CHARS = 180_000;
@@ -113,6 +224,7 @@ const POSITION_SYNC_INTERVAL_MS = 1500;
 const POSITION_DRIFT_RESYNC_SECS = 1.5;
 const VOLUME_MUTE_EPSILON = 0.001;
 const VOLUME_DEBOUNCE_MS = 120;
+const RATE_DEBOUNCE_MS = 180;
 const BG_PAUSE_GRACE_MS = 4500;
 const INACTIVE_RELEASE_GRACE_MS = 300;
 const IOS_RECENT_PLAYING_WINDOW_MS = 2000;
@@ -154,6 +266,8 @@ let iosPendingUnmuteLegacy = false;
 let iosAudioPrepSeq = 0;
 const activeIosAudioPreps = new Set<number>();
 let iosNativeIpcTail: Promise<void> = Promise.resolve();
+let deferredReleaseTimer: number | null = null;
+let deferredReleaseVisibilityBound = false;
 
 function isIosAudioPrepPending(): boolean {
   return iosPendingUnmuteLegacy || activeIosAudioPreps.size > 0;
@@ -162,7 +276,10 @@ function isIosAudioPrepPending(): boolean {
 /** True when iOS native exclusive Playback session is confirmed active for the given backgroundPlay flag. */
 export function isIosAudioSessionPlaybackReady(backgroundPlay: boolean): boolean {
   if (!isIos) return true;
-  return iosNativeSessionActive && iosPlaybackApplied && lastIosSyncDigest === `1:${backgroundPlay ? 1 : 0}:0`;
+  const bg = backgroundPlay ? 1 : 0;
+  return iosNativeSessionActive
+    && iosPlaybackApplied
+    && (lastIosSyncDigest === `1:${bg}:0:0` || lastIosSyncDigest === `1:${bg}:0:1`);
 }
 let lastHarmonySyncDigest = "";
 let lastHarmonySyncPosMs = 0;
@@ -295,29 +412,79 @@ type FrameCaptureResult = {
   tainted: boolean;
 };
 
-function drawBoundedJpegChecked(
+function blobToDataUrl(blob: Blob): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function drawBoundedJpegCheckedAsync(
   source: CanvasImageSource,
   naturalW: number,
   naturalH: number,
   maxDim: number,
   quality: number,
   maxBase64Chars: number,
-): FrameCaptureResult {
-  if (typeof document === "undefined" || naturalW <= 0 || naturalH <= 0) {
+): Promise<FrameCaptureResult> {
+  if (naturalW <= 0 || naturalH <= 0) {
     return { art: null, tainted: false };
   }
   const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
   const width = Math.max(1, Math.round(naturalW * scale));
   const height = Math.max(1, Math.round(naturalH * scale));
+  let blob: Blob | null = null;
+  let dataUrl: string | null = null;
   try {
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) return { art: null, tainted: false };
-    ctx.drawImage(source, 0, 0, width, height);
-    const dataUrl = canvas.toDataURL("image/jpeg", quality);
-    if (!dataUrl.startsWith(JPEG_PREFIX)) return { art: null, tainted: false };
+    if (typeof OffscreenCanvas !== "undefined") {
+      try {
+        const offscreen = new OffscreenCanvas(width, height);
+        const ctx = offscreen.getContext("2d", { alpha: false });
+        if (ctx && typeof offscreen.convertToBlob === "function") {
+          ctx.drawImage(source, 0, 0, width, height);
+          blob = await offscreen.convertToBlob({ type: "image/jpeg", quality });
+        }
+      } catch (err) {
+        const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+        if (name === "SecurityError") return { art: null, tainted: true };
+        blob = null;
+      }
+    }
+    if (!blob) {
+      if (typeof document === "undefined") {
+        return { art: null, tainted: false };
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx) return { art: null, tainted: false };
+      ctx.drawImage(source, 0, 0, width, height);
+      if (typeof canvas.toBlob === "function") {
+        blob = await new Promise<Blob | null>((resolve, reject) => {
+          try {
+            canvas.toBlob((result) => resolve(result), "image/jpeg", quality);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      } else {
+        dataUrl = canvas.toDataURL("image/jpeg", quality);
+      }
+    }
+    if (blob) {
+      if (blob.size === 0 || Math.ceil(blob.size / 3) * 4 > maxBase64Chars) {
+        return { art: null, tainted: false };
+      }
+      dataUrl = await blobToDataUrl(blob);
+    }
+    if (!dataUrl || !dataUrl.startsWith(JPEG_PREFIX)) return { art: null, tainted: false };
     const base64 = dataUrl.slice(JPEG_PREFIX.length);
     if (!base64 || base64.length > maxBase64Chars) return { art: null, tainted: false };
     return { art: { key: `art-${++artworkKeySeq}`, dataUrl, base64, width, height }, tainted: false };
@@ -327,18 +494,28 @@ function drawBoundedJpegChecked(
   }
 }
 
-function captureCanvasArtworkChecked(source: CanvasImageSource, naturalW: number, naturalH: number): FrameCaptureResult {
+async function captureCanvasArtworkCheckedAsync(
+  source: CanvasImageSource,
+  naturalW: number,
+  naturalH: number,
+  signal?: { cancelled: boolean },
+): Promise<FrameCaptureResult> {
   const primary = isIos
-    ? drawBoundedJpegChecked(source, naturalW, naturalH, ARTWORK_IOS_MAX_DIM, ARTWORK_IOS_JPEG_QUALITY, ARTWORK_IOS_MAX_BASE64_CHARS)
-    : drawBoundedJpegChecked(source, naturalW, naturalH, ARTWORK_MAX_DIM, ARTWORK_JPEG_QUALITY, ARTWORK_MAX_BASE64_CHARS);
-  if (primary.art || primary.tainted) return primary;
+    ? await drawBoundedJpegCheckedAsync(source, naturalW, naturalH, ARTWORK_IOS_MAX_DIM, ARTWORK_IOS_JPEG_QUALITY, ARTWORK_IOS_MAX_BASE64_CHARS)
+    : await drawBoundedJpegCheckedAsync(source, naturalW, naturalH, ARTWORK_MAX_DIM, ARTWORK_JPEG_QUALITY, ARTWORK_MAX_BASE64_CHARS);
+  if (primary.art || primary.tainted || signal?.cancelled) return primary;
   return isIos
-    ? drawBoundedJpegChecked(source, naturalW, naturalH, ARTWORK_IOS_RETRY_DIM, ARTWORK_IOS_FALLBACK_QUALITY, ARTWORK_IOS_MAX_BASE64_CHARS)
-    : drawBoundedJpegChecked(source, naturalW, naturalH, ARTWORK_RETRY_DIM, ARTWORK_FALLBACK_QUALITY, ARTWORK_MAX_BASE64_CHARS);
+    ? drawBoundedJpegCheckedAsync(source, naturalW, naturalH, ARTWORK_IOS_RETRY_DIM, ARTWORK_IOS_FALLBACK_QUALITY, ARTWORK_IOS_MAX_BASE64_CHARS)
+    : drawBoundedJpegCheckedAsync(source, naturalW, naturalH, ARTWORK_RETRY_DIM, ARTWORK_FALLBACK_QUALITY, ARTWORK_MAX_BASE64_CHARS);
 }
 
-function captureCanvasArtwork(source: CanvasImageSource, naturalW: number, naturalH: number): CapturedArtwork | null {
-  return captureCanvasArtworkChecked(source, naturalW, naturalH).art;
+async function captureCanvasArtworkAsync(
+  source: CanvasImageSource,
+  naturalW: number,
+  naturalH: number,
+  signal?: { cancelled: boolean },
+): Promise<CapturedArtwork | null> {
+  return (await captureCanvasArtworkCheckedAsync(source, naturalW, naturalH, signal)).art;
 }
 
 function findLoadedDomPoster(posterUrl: string): HTMLImageElement | null {
@@ -352,51 +529,52 @@ function findLoadedDomPoster(posterUrl: string): HTMLImageElement | null {
   return null;
 }
 
-function capturePosterArtwork(posterUrl: string, signal: { cancelled: boolean }): Promise<CapturedArtwork | null> {
-  if (!posterUrl || !isSafeLocalArtworkUrl(posterUrl)) return Promise.resolve(null);
+async function capturePosterArtwork(posterUrl: string, signal: { cancelled: boolean }): Promise<CapturedArtwork | null> {
+  if (!posterUrl || !isSafeLocalArtworkUrl(posterUrl)) return null;
   const cached = artworkCache.get(posterUrl);
   if (cached) {
     putArtworkCache(posterUrl, cached);
-    return Promise.resolve(cached);
+    return cached;
   }
   const existing = findLoadedDomPoster(posterUrl);
   if (existing) {
-    const captured = captureCanvasArtwork(existing, existing.naturalWidth, existing.naturalHeight);
+    const captured = await captureCanvasArtworkAsync(existing, existing.naturalWidth, existing.naturalHeight, signal);
+    if (signal.cancelled) return null;
     if (captured) {
       putArtworkCache(posterUrl, captured);
-      return Promise.resolve(captured);
+      return captured;
     }
   }
-  if (typeof Image === "undefined") return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (typeof Image === "undefined") return null;
+  const loaded = await new Promise<HTMLImageElement | null>((resolve) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.decoding = "async";
-    const finish = (art: CapturedArtwork | null) => {
+    const finish = (res: HTMLImageElement | null) => {
       img.onload = null;
       img.onerror = null;
-      resolve(art);
+      resolve(res);
     };
-    img.onload = () => {
-      if (signal.cancelled) {
-        finish(null);
-        return;
-      }
-      const captured = captureCanvasArtwork(img, img.naturalWidth, img.naturalHeight);
-      if (captured) putArtworkCache(posterUrl, captured);
-      finish(captured);
-    };
+    img.onload = () => finish(signal.cancelled ? null : img);
     img.onerror = () => finish(null);
     img.src = posterUrl;
   });
+  if (!loaded || signal.cancelled) return null;
+  const captured = await captureCanvasArtworkAsync(loaded, loaded.naturalWidth, loaded.naturalHeight, signal);
+  if (signal.cancelled) return null;
+  if (captured) putArtworkCache(posterUrl, captured);
+  return captured;
 }
 
-function captureVideoFrameArtwork(video: HTMLVideoElement | null): FrameCaptureResult {
+async function captureVideoFrameArtworkAsync(
+  video: HTMLVideoElement | null,
+  signal?: { cancelled: boolean },
+): Promise<FrameCaptureResult> {
   // Never sample <video> into a 2D canvas on Linux WebKitGTK (DMABUF/External OES hang, #291).
   if (isLinuxWebKit || !video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return { art: null, tainted: false };
   }
-  return captureCanvasArtworkChecked(video, video.videoWidth, video.videoHeight);
+  return captureCanvasArtworkCheckedAsync(video, video.videoWidth, video.videoHeight, signal);
 }
 
 function restoreDuckedVolume(video: HTMLVideoElement | null): void {
@@ -730,7 +908,8 @@ export function finishIosUnmute(invalidateDigest = false): void {
   }
 }
 
-function syncIosPlaybackActivation(backgroundPlay: boolean, forceSync: boolean): Promise<void> {
+function syncIosPlaybackActivation(backgroundPlay: boolean, forceSync: boolean, buffering = false): Promise<void> {
+  cancelDeferredRelease();
   syncIosWebAudioSession(false);
   if (!hasTauriInvoke()) {
     iosPlaybackApplied = true;
@@ -738,7 +917,7 @@ function syncIosPlaybackActivation(backgroundPlay: boolean, forceSync: boolean):
   }
   const owner = activeOwner;
   const bg = owner ? owner.backgroundPlay : backgroundPlay;
-  const iosDigest = `1:${bg ? 1 : 0}:0`;
+  const iosDigest = `1:${bg ? 1 : 0}:0:${buffering ? 1 : 0}`;
   let waitTask: Promise<void>;
   if (!forceSync && iosDigest === lastIosSyncDigest && iosNativeSessionActive && iosPlaybackApplied) {
     waitTask = iosNativeIpcTail;
@@ -760,6 +939,7 @@ function syncIosPlaybackActivation(backgroundPlay: boolean, forceSync: boolean):
       canNext: owner?.canNext ?? false,
       backgroundPlay: bg,
       muted: false,
+      buffering,
       artworkKey: owner?.artwork?.key ?? "",
       artworkBase64: undefined,
     };
@@ -788,6 +968,7 @@ function syncIosPlaybackActivation(backgroundPlay: boolean, forceSync: boolean):
 export function beginIosAudioPlaybackPrep(
   backgroundPlay: boolean,
   forceSync = true,
+  buffering = false,
 ): { done: Promise<void>; finish: (invalidateDigest?: boolean) => void } {
   if (!isIos) {
     return { done: Promise.resolve(), finish: () => {} };
@@ -804,7 +985,7 @@ export function beginIosAudioPlaybackPrep(
       iosPlaybackApplied = false;
     }
   };
-  const done = syncIosPlaybackActivation(backgroundPlay, forceSync);
+  const done = syncIosPlaybackActivation(backgroundPlay, forceSync, buffering);
   return { done, finish };
 }
 
@@ -812,10 +993,10 @@ export function beginIosAudioPlaybackPrep(
  * Pre-activate iOS AVAudioSession as exclusive Playback BEFORE clearing `video.muted`,
  * so native category/active transitions complete before WebKit.GPU starts unmuted audio.
  */
-export async function prepareIosUnmute(backgroundPlay: boolean, forceSync = true): Promise<void> {
+export async function prepareIosUnmute(backgroundPlay: boolean, forceSync = true, buffering = false): Promise<void> {
   if (!isIos) return;
   iosPendingUnmuteLegacy = true;
-  await syncIosPlaybackActivation(backgroundPlay, forceSync);
+  await syncIosPlaybackActivation(backgroundPlay, forceSync, buffering);
 }
 
 function syncNativeSession(owner: OwnerState, immediate: boolean, forcePosition = false): void {
@@ -824,13 +1005,15 @@ function syncNativeSession(owner: OwnerState, immediate: boolean, forcePosition 
     // `playing: true, muted: false` sync authoritative until `<video>` finishes starting.
     if (!(isIosAudioPrepPending() && !owner.muted && !owner.playing)) {
       // iOS Control Center / Lockscreen / Dynamic Island read metadata, artwork, and position
-      // from Web navigator.mediaSession; only sync (playing, backgroundPlay, muted) transitions to
-      // native AVAudioSession so 1.5s position ticks never spam IPC.
-      const iosDigest = `${owner.playing ? 1 : 0}:${owner.backgroundPlay ? 1 : 0}:${owner.muted ? 1 : 0}`;
+      // from Web navigator.mediaSession; only sync (playing, backgroundPlay, muted, buffering, pipActive)
+      // transitions to native AVAudioSession so 1.5s position ticks never spam IPC.
+      const iosBuffering = owner.playing && !owner.muted && owner.buffering;
+      const iosPip = owner.pipActive;
+      const iosDigest = `${owner.playing ? 1 : 0}:${owner.backgroundPlay ? 1 : 0}:${owner.muted ? 1 : 0}:${iosBuffering ? 1 : 0}:${iosPip ? 1 : 0}`;
       if (iosDigest !== lastIosSyncDigest) {
         lastIosSyncDigest = iosDigest;
         iosNativeSessionActive = true;
-        if (owner.muted) iosPlaybackApplied = false;
+        if (owner.muted && !iosPip) iosPlaybackApplied = false;
         const dur = safeDuration(owner.duration);
         const pos = safePosition(owner.position, dur);
         const payload: NativeMediaSessionState = {
@@ -845,6 +1028,8 @@ function syncNativeSession(owner: OwnerState, immediate: boolean, forcePosition 
           canNext: owner.canNext,
           backgroundPlay: owner.backgroundPlay,
           muted: owner.muted,
+          buffering: iosBuffering,
+          pipActive: iosPip,
           artworkKey: owner.artwork?.key ?? "",
           artworkBase64: undefined,
         };
@@ -959,7 +1144,8 @@ function syncNativeSession(owner: OwnerState, immediate: boolean, forcePosition 
 
   if (useHarmonyIpc) {
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const harmonyDigest = `${owner.title}\0${owner.artist}\0${owner.album}\0${owner.playing ? 1 : 0}\0${durMs}\0${rate}\0${owner.canPrev ? 1 : 0}\0${owner.canNext ? 1 : 0}\0${owner.backgroundPlay ? 1 : 0}\0${artKey}`;
+    const effectiveBgPlay = owner.backgroundPlay || owner.pipActive;
+    const harmonyDigest = `${owner.title}\0${owner.artist}\0${owner.album}\0${owner.playing ? 1 : 0}\0${durMs}\0${rate}\0${owner.canPrev ? 1 : 0}\0${owner.canNext ? 1 : 0}\0${effectiveBgPlay ? 1 : 0}\0${artKey}`;
     const expectedPosMs = lastHarmonySyncPlaying
       ? lastHarmonySyncPosMs + Math.max(0, now - lastHarmonySyncAtMs) * lastHarmonySyncRate
       : lastHarmonySyncPosMs;
@@ -981,7 +1167,7 @@ function syncNativeSession(owner: OwnerState, immediate: boolean, forcePosition 
         playbackRate: rate,
         canPrev: owner.canPrev,
         canNext: owner.canNext,
-        backgroundPlay: owner.backgroundPlay,
+        backgroundPlay: effectiveBgPlay,
         artworkKey: artKey,
       };
       if (sendArtwork && owner.artwork) {
@@ -1024,6 +1210,7 @@ function computeOwnerStateDigest(owner: OwnerState): string {
     owner.artist,
     owner.album,
     owner.playing ? 1 : 0,
+    owner.buffering ? 1 : 0,
     playWanted ? 1 : 0,
     owner.muted ? 1 : 0,
     durTenths,
@@ -1032,6 +1219,7 @@ function computeOwnerStateDigest(owner: OwnerState): string {
     owner.canNext ? 1 : 0,
     owner.backgroundPlay ? 1 : 0,
     owner.autoPip ? 1 : 0,
+    owner.pipActive ? 1 : 0,
     owner.bgKeepAlive ? 1 : 0,
     owner.artwork?.key ?? "",
   ].join("\0");
@@ -1086,12 +1274,17 @@ function publishOwner(
   if (!positionOnly) {
     syncOwnerNativePip(owner);
   }
+  notifyActiveControls();
 }
 
-function releaseMediaSession(ownerId: number): void {
-  if (activeOwner?.ownerId !== ownerId) return;
-  restoreDuckedVolume(activeOwner.handlers.getVideo());
-  activeOwner = null;
+function cancelDeferredRelease(): void {
+  if (deferredReleaseTimer !== null && typeof window !== "undefined") {
+    window.clearTimeout(deferredReleaseTimer);
+    deferredReleaseTimer = null;
+  }
+}
+
+function detachActiveOwnerDigests(): void {
   lastWebMetaDigest = "";
   lastWebHandlersDigest = "";
   lastWebPlaybackState = "";
@@ -1103,6 +1296,16 @@ function releaseMediaSession(ownerId: number): void {
   lastAndroidFullDigest = "";
   lastAndroidPlaying = null;
   lastAndroidSessionSent = false;
+  lastHarmonySyncDigest = "";
+  lastHarmonySyncPosMs = 0;
+  lastHarmonySyncAtMs = 0;
+  lastHarmonySyncPlaying = false;
+  lastHarmonySyncRate = 1;
+}
+
+function finalizeMediaSessionTeardown(): void {
+  cancelDeferredRelease();
+  detachActiveOwnerDigests();
 
   if (typeof navigator !== "undefined" && "mediaSession" in navigator && navigator.mediaSession) {
     const ms = navigator.mediaSession;
@@ -1126,11 +1329,6 @@ function releaseMediaSession(ownerId: number): void {
   iosPendingUnmuteLegacy = false;
   activeIosAudioPreps.clear();
   lastIosSyncDigest = "";
-  lastHarmonySyncDigest = "";
-  lastHarmonySyncPosMs = 0;
-  lastHarmonySyncAtMs = 0;
-  lastHarmonySyncPlaying = false;
-  lastHarmonySyncRate = 1;
   syncIosWebAudioSession(true);
   if (isIos && hadIosSession && hasTauriInvoke()) {
     void enqueueIosNativeIpc(() => invoke("clear_native_media_session"));
@@ -1139,6 +1337,45 @@ function releaseMediaSession(ownerId: number): void {
     queueNativeIpcClear();
   }
   clearNativePipState();
+  notifyActiveControls();
+}
+
+function ensureDeferredReleaseVisibilityFlush(): void {
+  if (deferredReleaseVisibilityBound || typeof document === "undefined") return;
+  deferredReleaseVisibilityBound = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && deferredReleaseTimer !== null && !activeOwner) {
+      finalizeMediaSessionTeardown();
+    }
+  });
+}
+
+function scheduleForegroundUnmountRelease(ownerId: number): void {
+  if (activeOwner?.ownerId !== ownerId) return;
+  restoreDuckedVolume(activeOwner.handlers.getVideo());
+  activeOwner = null;
+  notifyActiveControls();
+  detachActiveOwnerDigests();
+  if (typeof window === "undefined") {
+    finalizeMediaSessionTeardown();
+    return;
+  }
+  ensureDeferredReleaseVisibilityFlush();
+  cancelDeferredRelease();
+  deferredReleaseTimer = window.setTimeout(() => {
+    deferredReleaseTimer = null;
+    if (!activeOwner) {
+      finalizeMediaSessionTeardown();
+    }
+  }, INACTIVE_RELEASE_GRACE_MS);
+}
+
+function releaseMediaSession(ownerId: number): void {
+  if (activeOwner?.ownerId !== ownerId) return;
+  restoreDuckedVolume(activeOwner.handlers.getVideo());
+  activeOwner = null;
+  notifyActiveControls();
+  finalizeMediaSessionTeardown();
 }
 
 export type UseMediaSessionOptions = {
@@ -1182,18 +1419,30 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
 
   const [docHidden, setDocHidden] = useState(() => typeof document !== "undefined" && document.hidden);
   const [nativePip, setNativePip] = useState(isNativePipActive);
+  const [webPip, setWebPip] = useState(() => isVideoInWebPip(options.getVideo()));
   const [bgKeepAlive, setBgKeepAlive] = useState(false);
   const bgKeepAliveRef = useRef(false);
   const bgPauseTimerRef = useRef<number | null>(null);
   const releaseGraceTimerRef = useRef<number | null>(null);
+  const rateDebounceTimerRef = useRef<number | null>(null);
+  const lastNonRateSyncSigRef = useRef("");
+  const clearRateDebounce = () => {
+    if (rateDebounceTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(rateDebounceTimerRef.current);
+      rateDebounceTimerRef.current = null;
+    }
+  };
   const stoppedHiddenRef = useRef(false);
   const recentPlayingAtRef = useRef(0);
+  const lastLocaleRef = useRef(locale);
   const artworkRef = useRef<{
     mediaKey: string;
     posterUrl: string;
     art: CapturedArtwork | null;
     fromPoster: boolean;
     posterPending: boolean;
+    settled: boolean;
+    frameInFlight: boolean;
     frameAttempts: number;
     lastFrameAttemptAt: number;
     frameBlocked: boolean;
@@ -1203,18 +1452,26 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
     art: null,
     fromPoster: false,
     posterPending: false,
+    settled: false,
+    frameInFlight: false,
     frameAttempts: 0,
     lastFrameAttemptAt: 0,
     frameBlocked: false,
   });
 
-  const tryCaptureVideoFrame = (video: HTMLVideoElement | null, mediaKey: string): CapturedArtwork | null => {
+  const tryCaptureVideoFrameAsync = async (
+    video: HTMLVideoElement | null,
+    mediaKey: string,
+    signal?: { cancelled: boolean },
+  ): Promise<CapturedArtwork | null> => {
     const state = artworkRef.current;
     if (
       isLinuxWebKit
       || state.art
       || state.mediaKey !== mediaKey
+      || !state.settled
       || state.posterPending
+      || state.frameInFlight
       || state.frameBlocked
       || state.frameAttempts >= FRAME_ARTWORK_MAX_ATTEMPTS
       || (typeof document !== "undefined" && document.hidden)
@@ -1231,16 +1488,24 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
     }
     state.lastFrameAttemptAt = now;
     state.frameAttempts += 1;
-    const { art, tainted } = captureVideoFrameArtwork(video);
-    if (art) {
-      state.art = art;
-      state.fromPoster = false;
-      return art;
+    state.frameInFlight = true;
+    try {
+      const { art, tainted } = await captureVideoFrameArtworkAsync(video, signal);
+      if (signal?.cancelled || artworkRef.current.mediaKey !== mediaKey) return null;
+      if (art) {
+        artworkRef.current.art = art;
+        artworkRef.current.fromPoster = false;
+        return art;
+      }
+      if (tainted || artworkRef.current.frameAttempts >= FRAME_ARTWORK_MAX_ATTEMPTS) {
+        artworkRef.current.frameBlocked = true;
+      }
+      return null;
+    } finally {
+      if (artworkRef.current.mediaKey === mediaKey) {
+        artworkRef.current.frameInFlight = false;
+      }
     }
-    if (tainted || state.frameAttempts >= FRAME_ARTWORK_MAX_ATTEMPTS) {
-      state.frameBlocked = true;
-    }
-    return null;
   };
 
   const latest = useRef(options);
@@ -1254,7 +1519,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
   };
 
   const isInAnyPip = (video: HTMLVideoElement | null): boolean => (
-    (!!video && typeof document !== "undefined" && document.pictureInPictureElement === video)
+    isVideoInWebPip(video)
     || (isNativePipActive() && latest.current.active)
   );
 
@@ -1299,7 +1564,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       if (hidden) {
         const cur = latest.current;
         const video = cur.getVideo();
-        const inPip = (!!video && document.pictureInPictureElement === video) || (isNativePipActive() && cur.active);
+        const inPip = isVideoInWebPip(video) || (isNativePipActive() && cur.active);
         const now = typeof performance !== "undefined" ? performance.now() : Date.now();
         const recentSystemPause = (isIos || isAndroid)
           && Boolean(video && video.paused && !video.ended && isVideoPlayWanted(video))
@@ -1344,8 +1609,9 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
   if (options.playing && !docHidden && stoppedHiddenRef.current) {
     stoppedHiddenRef.current = false;
   }
-  const inPip = (typeof document !== "undefined" && !!videoEl && document.pictureInPictureElement === videoEl)
-    || (nativePip && options.active);
+  const inPip = isVideoInWebPip(videoEl)
+    || (nativePip && options.active)
+    || (webPip && options.active);
   const sessionEnabled = options.active
     && !stoppedHiddenRef.current
     && (!docHidden || inPip || (options.backgroundPlay && bgKeepAlive));
@@ -1357,6 +1623,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
     const pos = safePosition(video?.currentTime ?? 0, dur);
     const rate = safeRate(video?.playbackRate ?? cur.playbackRate ?? 1);
     const isPlaying = video ? (!video.paused && !video.ended) : Boolean(cur.playing);
+    const isBuffering = Boolean(isPlaying && (!video || video.readyState < 3));
     const rawMuted = video ? isVideoEffectivelyMuted(video) : Boolean(cur.muted);
     const isMuted = isIos && isIosAudioPrepPending() && !cur.muted && (!video || video.volume > VOLUME_MUTE_EPSILON) ? false : rawMuted;
     if (isPlaying) {
@@ -1371,6 +1638,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       album: sanitizeText(cur.album, 120) || "HGhubX",
       playing: isPlaying,
       muted: isMuted,
+      buffering: isBuffering,
       position: pos,
       duration: dur,
       playbackRate: rate,
@@ -1378,6 +1646,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       canNext: Boolean(cur.canNext && cur.onNext),
       backgroundPlay: cur.backgroundPlay,
       autoPip: Boolean(cur.autoPip),
+      pipActive: isInAnyPip(video),
       bgKeepAlive: bgKeepAliveRef.current,
       artwork: artworkRef.current.mediaKey === cur.mediaKey ? artworkRef.current.art : null,
       handlers: {
@@ -1415,6 +1684,8 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       releaseGraceTimerRef.current = null;
     }
     if (!sessionEnabled) {
+      clearRateDebounce();
+      lastNonRateSyncSigRef.current = "";
       // Short foreground tab switches defer tearing down native MediaSession / PiP / artwork
       // so rapid Home <-> Category bounces do not thrash JNI/IPC; backgrounding or unmount releases immediately.
       if (
@@ -1434,6 +1705,42 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       return;
     }
     ensureNativeEventListener();
+    const nonRateSig = [
+      ownerId,
+      options.mediaKey,
+      options.title,
+      options.artist ?? "",
+      options.album ?? "",
+      options.playing ? 1 : 0,
+      options.muted ? 1 : 0,
+      options.duration ?? 0,
+      options.canPrev ? 1 : 0,
+      options.canNext ? 1 : 0,
+      options.backgroundPlay ? 1 : 0,
+      options.autoPip ? 1 : 0,
+      nativePip ? 1 : 0,
+      webPip ? 1 : 0,
+      bgKeepAlive ? 1 : 0,
+      locale,
+    ].join("\0");
+    if (
+      activeOwner?.ownerId === ownerId
+      && lastNonRateSyncSigRef.current === nonRateSig
+      && typeof window !== "undefined"
+    ) {
+      clearRateDebounce();
+      rateDebounceTimerRef.current = window.setTimeout(() => {
+        rateDebounceTimerRef.current = null;
+        if (activeOwner?.ownerId !== ownerId) return;
+        const next = buildOwnerState();
+        activeOwner = next;
+        publishOwner(next, true, "state");
+      }, RATE_DEBOUNCE_MS);
+      return;
+    }
+    clearRateDebounce();
+    cancelDeferredRelease();
+    lastNonRateSyncSigRef.current = nonRateSig;
     const state = buildOwnerState();
     const prevOwner = activeOwner;
     if (prevOwner && prevOwner.ownerId !== ownerId) {
@@ -1454,8 +1761,11 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       lastHarmonySyncPlaying = false;
       lastHarmonySyncRate = 1;
     }
-    // Locale change updates notification action labels even if owner fields are unchanged.
-    lastPublishedStateDigest = "";
+    if (lastLocaleRef.current !== locale) {
+      lastLocaleRef.current = locale;
+      // Locale change updates notification action labels even if owner fields are unchanged.
+      lastPublishedStateDigest = "";
+    }
     activeOwner = state;
     publishOwner(state, true, "state");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1475,6 +1785,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
     options.backgroundPlay,
     options.autoPip,
     nativePip,
+    webPip,
     bgKeepAlive,
     locale,
   ]);
@@ -1492,6 +1803,8 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
         art: null,
         fromPoster: false,
         posterPending: hasSafePoster,
+        settled: false,
+        frameInFlight: false,
         frameAttempts: 0,
         lastFrameAttemptAt: 0,
         frameBlocked: false,
@@ -1505,36 +1818,23 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
         artworkRef.current.frameBlocked = false;
       }
     }
-    if (!hasSafePoster) {
-      artworkRef.current.posterPending = false;
-      if (!artworkRef.current.art) {
-        const frame = tryCaptureVideoFrame(latest.current.getVideo(), mediaKey);
-        if (frame && activeOwner?.ownerId === ownerId) {
-          const next = buildOwnerState();
-          activeOwner = next;
-          publishOwner(next, true);
-        }
-      }
-      return undefined;
-    }
     if (artworkRef.current.fromPoster && artworkRef.current.art) {
       artworkRef.current.posterPending = false;
+      artworkRef.current.settled = true;
       return undefined;
     }
-    const signal = { cancelled: false };
-    artworkRef.current.posterPending = true;
-    void capturePosterArtwork(posterUrl, signal).then((art) => {
-      if (artworkRef.current.mediaKey === mediaKey && artworkRef.current.posterUrl === posterUrl) {
-        artworkRef.current.posterPending = false;
-      }
-      if (signal.cancelled || latest.current.mediaKey !== mediaKey) return;
-      if (art) {
+    if (hasSafePoster) {
+      const cached = artworkCache.get(posterUrl);
+      if (cached) {
+        putArtworkCache(posterUrl, cached);
         artworkRef.current = {
           mediaKey,
           posterUrl,
-          art,
+          art: cached,
           fromPoster: true,
           posterPending: false,
+          settled: true,
+          frameInFlight: false,
           frameAttempts: 0,
           lastFrameAttemptAt: 0,
           frameBlocked: false,
@@ -1544,20 +1844,79 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
           activeOwner = next;
           publishOwner(next, true);
         }
+        return undefined;
+      }
+    }
+    const signal = { cancelled: false };
+    artworkRef.current.posterPending = hasSafePoster;
+    const runCapture = () => {
+      if (signal.cancelled || latest.current.mediaKey !== mediaKey) return;
+      if (artworkRef.current.mediaKey === mediaKey) {
+        artworkRef.current.settled = true;
+      }
+      if (!hasSafePoster) {
+        artworkRef.current.posterPending = false;
+        if (!artworkRef.current.art) {
+          void tryCaptureVideoFrameAsync(latest.current.getVideo(), mediaKey, signal).then((frame) => {
+            if (signal.cancelled || !frame || latest.current.mediaKey !== mediaKey) return;
+            if (activeOwner?.ownerId === ownerId) {
+              const next = buildOwnerState();
+              activeOwner = next;
+              publishOwner(next, true);
+            }
+          });
+        }
         return;
       }
-      // Fallback to a bounded frame from the active <video> if poster is unavailable/tainted.
-      if (!artworkRef.current.art) {
-        const frame = tryCaptureVideoFrame(latest.current.getVideo(), mediaKey);
-        if (frame && activeOwner?.ownerId === ownerId) {
-          const next = buildOwnerState();
-          activeOwner = next;
-          publishOwner(next, true);
+      void capturePosterArtwork(posterUrl, signal).then((art) => {
+        if (artworkRef.current.mediaKey === mediaKey && artworkRef.current.posterUrl === posterUrl) {
+          artworkRef.current.posterPending = false;
         }
-      }
-    });
+        if (signal.cancelled || latest.current.mediaKey !== mediaKey) return;
+        if (art) {
+          artworkRef.current = {
+            mediaKey,
+            posterUrl,
+            art,
+            fromPoster: true,
+            posterPending: false,
+            settled: true,
+            frameInFlight: false,
+            frameAttempts: 0,
+            lastFrameAttemptAt: 0,
+            frameBlocked: false,
+          };
+          if (activeOwner?.ownerId === ownerId) {
+            const next = buildOwnerState();
+            activeOwner = next;
+            publishOwner(next, true);
+          }
+          return;
+        }
+        // Fallback to a bounded frame from the active <video> if poster is unavailable/tainted.
+        if (!artworkRef.current.art) {
+          void tryCaptureVideoFrameAsync(latest.current.getVideo(), mediaKey, signal).then((frame) => {
+            if (signal.cancelled || !frame || latest.current.mediaKey !== mediaKey) return;
+            if (activeOwner?.ownerId === ownerId) {
+              const next = buildOwnerState();
+              activeOwner = next;
+              publishOwner(next, true);
+            }
+          });
+        }
+      });
+    };
+    const debounceTimer = typeof window !== "undefined"
+      ? window.setTimeout(runCapture, ARTWORK_CAPTURE_DEBOUNCE_MS)
+      : null;
+    if (debounceTimer === null) {
+      runCapture();
+    }
     return () => {
       signal.cancelled = true;
+      if (debounceTimer !== null && typeof window !== "undefined") {
+        window.clearTimeout(debounceTimer);
+      }
       if (artworkRef.current.mediaKey === mediaKey && artworkRef.current.posterUrl === posterUrl) {
         artworkRef.current.posterPending = false;
       }
@@ -1584,6 +1943,7 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
 
     const sync = (immediate: boolean, reason: PublishReason) => {
       if (activeOwner?.ownerId !== ownerId) return;
+      if (immediate) clearRateDebounce();
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       if (!immediate && now - lastPositionSyncAt < POSITION_SYNC_INTERVAL_MS) {
         if (!video.paused && !video.ended) {
@@ -1592,9 +1952,6 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
           recentPlayingAtRef.current = 0;
         }
         return;
-      }
-      if (reason !== "resize") {
-        tryCaptureVideoFrame(video, latest.current.mediaKey);
       }
       const next = buildOwnerState();
       const hiddenNow = typeof document !== "undefined" && document.hidden;
@@ -1623,10 +1980,37 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
       publishOwner(next, immediate, reason);
     };
 
+    const frameSignal = { cancelled: false };
     const onStateImmediate = () => sync(true, "state");
+    const onSteadyFrame = () => {
+      sync(true, "state");
+      const mediaKey = latest.current.mediaKey;
+      const artState = artworkRef.current;
+      if (artState.settled && !artState.art && !artState.posterPending && !artState.frameBlocked && !artState.frameInFlight) {
+        void tryCaptureVideoFrameAsync(video, mediaKey, frameSignal).then((frame) => {
+          if (frameSignal.cancelled || !frame || latest.current.mediaKey !== mediaKey) return;
+          if (activeOwner?.ownerId === ownerId) {
+            const next = buildOwnerState();
+            activeOwner = next;
+            publishOwner(next, true);
+          }
+        });
+      }
+    };
     const onSeeked = () => sync(true, "seek");
     const onResize = () => sync(true, "resize");
     const onTimeUpdate = () => sync(false, "position");
+    const onRateChange = () => {
+      if (typeof window === "undefined") {
+        sync(true, "state");
+        return;
+      }
+      clearRateDebounce();
+      rateDebounceTimerRef.current = window.setTimeout(() => {
+        rateDebounceTimerRef.current = null;
+        sync(true, "state");
+      }, RATE_DEBOUNCE_MS);
+    };
     const onVolumeChange = () => {
       const nextRawMutedProp = Boolean(video.muted);
       const nextMuted = isVideoEffectivelyMuted(video);
@@ -1653,52 +2037,66 @@ export function useMediaSession(options: UseMediaSessionOptions): void {
         sync(true, "state");
       }, VOLUME_DEBOUNCE_MS);
     };
-    const onPipLeave = () => {
-      if (typeof document !== "undefined" && document.hidden && !latest.current.backgroundPlay) {
+    const unbindWebPip = bindVideoWebPipEvents(video, (active) => {
+      setWebPip(active);
+      if (!active && typeof document !== "undefined" && document.hidden && !latest.current.backgroundPlay) {
         releaseMediaSession(ownerId);
       }
-    };
+    });
 
     video.addEventListener("play", onStateImmediate);
-    video.addEventListener("playing", onStateImmediate);
+    video.addEventListener("playing", onSteadyFrame);
     video.addEventListener("pause", onStateImmediate);
     video.addEventListener("ended", onStateImmediate);
     video.addEventListener("seeked", onSeeked);
-    video.addEventListener("ratechange", onStateImmediate);
+    video.addEventListener("ratechange", onRateChange);
     video.addEventListener("volumechange", onVolumeChange);
     video.addEventListener("durationchange", onStateImmediate);
     video.addEventListener("loadedmetadata", onStateImmediate);
-    video.addEventListener("loadeddata", onStateImmediate);
+    video.addEventListener("loadeddata", onSteadyFrame);
     video.addEventListener("resize", onResize);
     video.addEventListener("timeupdate", onTimeUpdate);
-    video.addEventListener("leavepictureinpicture", onPipLeave);
     return () => {
+      frameSignal.cancelled = true;
       clearVolumeDebounce();
+      clearRateDebounce();
       clearBgPauseTimer();
+      unbindWebPip();
       video.removeEventListener("play", onStateImmediate);
-      video.removeEventListener("playing", onStateImmediate);
+      video.removeEventListener("playing", onSteadyFrame);
       video.removeEventListener("pause", onStateImmediate);
       video.removeEventListener("ended", onStateImmediate);
       video.removeEventListener("seeked", onSeeked);
-      video.removeEventListener("ratechange", onStateImmediate);
+      video.removeEventListener("ratechange", onRateChange);
       video.removeEventListener("volumechange", onVolumeChange);
       video.removeEventListener("durationchange", onStateImmediate);
       video.removeEventListener("loadedmetadata", onStateImmediate);
-      video.removeEventListener("loadeddata", onStateImmediate);
+      video.removeEventListener("loadeddata", onSteadyFrame);
       video.removeEventListener("resize", onResize);
       video.removeEventListener("timeupdate", onTimeUpdate);
-      video.removeEventListener("leavepictureinpicture", onPipLeave);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerId, sessionEnabled, options.mediaKey, videoEl]);
 
-  // Always release ownership cleanly on unmount.
+  // Always release ownership cleanly on unmount; defer native teardown across same-commit
+  // foreground remounts (e.g. Home refresh `<Feed key={refreshCycle}>`) so AVAudioSession
+  // and platform media notifications do not thrash clear -> re-activate.
   useEffect(() => () => {
     if (releaseGraceTimerRef.current !== null && typeof window !== "undefined") {
       window.clearTimeout(releaseGraceTimerRef.current);
       releaseGraceTimerRef.current = null;
     }
+    clearRateDebounce();
     clearBgPauseTimer();
-    releaseMediaSession(ownerId);
+    if (
+      typeof window !== "undefined"
+      && typeof document !== "undefined"
+      && !document.hidden
+      && activeOwner?.ownerId === ownerId
+    ) {
+      scheduleForegroundUnmountRelease(ownerId);
+    } else {
+      releaseMediaSession(ownerId);
+    }
   }, [ownerId]);
 }

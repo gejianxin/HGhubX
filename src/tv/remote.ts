@@ -33,8 +33,9 @@ export function registerRemoteInterceptor(interceptor: RemoteInterceptor) {
 const selector = '[data-tv-focus]:not(:disabled), .hg-agreement button:not(:disabled)';
 const SCROLL_Y_SELECTOR = '.tv-page-scroll, .tv-detail-route, .tv-modal-body, .tv-settings-groups, .hg-agreement-scroll, .tv-agreement-review, .tv-pin-card, .qlb-scroll, [data-tv-scroll], [data-tv-scroll-id]';
 const SCROLL_X_SELECTOR = '.tv-shelf-track, .tv-tabs-rail, .tv-page-scroll, [data-tv-scroll-id]';
-const SUPPORTS_SCROLL_MARGIN = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("scroll-margin: 1rem");
 const FOCUS_MAP_LIMIT = 32;
+type FocusHint = { region: string; index: number };
+let pendingFocusHint: { element: HTMLElement; region: string; index: number } | null = null;
 const trackedModals = new Set<HTMLElement>();
 let cachedRootFontSize = 0;
 let cachedRootFontWidth = -1;
@@ -48,24 +49,47 @@ function rootFontSize(): number {
 }
 
 function isHiddenContainer(element: HTMLElement): boolean {
-  return element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" || element.hasAttribute("inert");
+  return element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" || element.hasAttribute("inert") || element.style.display === "none";
 }
 
-function trackModalsInSubtree(node: Node) {
-  if (!(node instanceof HTMLElement)) return;
-  if (node.hasAttribute("data-tv-modal")) trackedModals.add(node);
+function isHiddenWithin(element: HTMLElement, boundary: ParentNode): boolean {
+  let cur: HTMLElement | null = element;
+  while (cur && cur !== boundary) {
+    if (isHiddenContainer(cur)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function trackModalsInSubtree(node: Node): boolean {
+  if (!(node instanceof HTMLElement)) return false;
+  let changed = false;
+  if (node.hasAttribute("data-tv-modal") && !trackedModals.has(node)) {
+    trackedModals.add(node);
+    changed = true;
+  }
   if (node.childElementCount > 0) {
     const nested = node.querySelectorAll<HTMLElement>("[data-tv-modal]");
-    for (let i = 0; i < nested.length; i++) trackedModals.add(nested[i]);
+    for (let i = 0; i < nested.length; i++) {
+      if (!trackedModals.has(nested[i])) {
+        trackedModals.add(nested[i]);
+        changed = true;
+      }
+    }
   }
+  return changed;
 }
 
-function untrackModalsInSubtree(node: Node) {
-  if (!trackedModals.size || !(node instanceof HTMLElement)) return;
-  trackedModals.delete(node);
+function untrackModalsInSubtree(node: Node): boolean {
+  if (!trackedModals.size || !(node instanceof HTMLElement)) return false;
+  let changed = trackedModals.delete(node);
   for (const el of trackedModals) {
-    if (!el.isConnected) trackedModals.delete(el);
+    if (!el.isConnected) {
+      trackedModals.delete(el);
+      changed = true;
+    }
   }
+  return changed;
 }
 
 /** Synchronously register a TV modal root so surface() sees it before MutationObserver flushes. */
@@ -118,14 +142,26 @@ export function focusables(root: ParentNode = document): HTMLElement[] {
     if (containers) {
       const out: HTMLElement[] = [];
       for (let i = 0; i < containers.length; i++) {
-        const list = containers[i].querySelectorAll<HTMLElement>(selector);
+        const container = containers[i];
+        if (!visible(container)) continue;
+        const list = container.querySelectorAll<HTMLElement>(selector);
         for (let j = 0; j < list.length; j++) {
           const el = list[j];
-          if (visible(el)) out.push(el);
+          if (!isHiddenWithin(el, container)) out.push(el);
         }
       }
       return out;
     }
+  }
+  if (root instanceof HTMLElement) {
+    if (!visible(root)) return [];
+    const list = root.querySelectorAll<HTMLElement>(selector);
+    const out: HTMLElement[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const el = list[i];
+      if (!isHiddenWithin(el, root)) out.push(el);
+    }
+    return out;
   }
   const list = root.querySelectorAll<HTMLElement>(selector);
   const out: HTMLElement[] = [];
@@ -180,26 +216,34 @@ function findDirectSectionHeading(section: HTMLElement): HTMLElement | null {
   return null;
 }
 
-export function focusElement(element?: HTMLElement | null) {
-  if (!element || !visible(element)) return;
-  element.focus({ preventScroll: true });
-  element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "auto" });
+export function focusElement(element?: HTMLElement | null, hint?: FocusHint) {
+  if (!element) return;
+  if (!hint && !visible(element)) return;
+  if (hint) {
+    pendingFocusHint = { element, region: hint.region, index: hint.index };
+  }
+  try {
+    element.focus({ preventScroll: true });
+  } finally {
+    pendingFocusHint = null;
+  }
   const margin = rootFontSize();
   const scrollY = findScrollParent(element, "y");
-  const scrollX = !SUPPORTS_SCROLL_MARGIN ? findScrollParent(element, "x") : null;
+  const scrollX = findScrollParent(element, "x");
   if (!scrollY && !scrollX) return;
 
   const section = scrollY ? element.closest<HTMLElement>(".tv-shelf, .tv-detail-episodes, section") : null;
   const heading = section && scrollY && scrollY.contains(section) ? findDirectSectionHeading(section) : null;
   const pageHeading = scrollY && scrollY.classList.contains("tv-page-scroll") ? findDirectSectionHeading(scrollY) : null;
 
-  // Batched Read Phase: collect all layout geometry before any scroll write.
+  // Batched Read Phase: collect all layout geometry before any scroll write (no pre-read scrollIntoView).
   const er = element.getBoundingClientRect();
   const yr = scrollY ? scrollY.getBoundingClientRect() : null;
   const xr = scrollX ? (scrollX === scrollY ? yr : scrollX.getBoundingClientRect()) : null;
   const curScrollTop = scrollY ? scrollY.scrollTop : 0;
   const maxScrollTop = scrollY ? Math.max(0, scrollY.scrollHeight - scrollY.clientHeight) : 0;
   const curScrollLeft = scrollX ? scrollX.scrollLeft : 0;
+  const maxScrollLeft = scrollX ? Math.max(0, scrollX.scrollWidth - scrollX.clientWidth) : 0;
   const hr = heading && !heading.closest('[hidden], [aria-hidden="true"], [inert]') ? heading.getBoundingClientRect() : null;
   const pr = pageHeading && !pageHeading.closest('[hidden], [aria-hidden="true"], [inert]') ? pageHeading.getBoundingClientRect() : null;
 
@@ -207,21 +251,19 @@ export function focusElement(element?: HTMLElement | null) {
   let nextScrollLeft = curScrollLeft;
   let shiftY = 0;
 
-  if (!SUPPORTS_SCROLL_MARGIN) {
-    if (scrollY && yr) {
-      if (er.top < yr.top + margin) {
-        nextScrollTop = Math.max(0, curScrollTop - (yr.top + margin - er.top));
-      } else if (er.bottom > yr.bottom - margin) {
-        nextScrollTop = Math.min(maxScrollTop, curScrollTop + (er.bottom - (yr.bottom - margin)));
-      }
-      shiftY = curScrollTop - nextScrollTop;
+  if (scrollY && yr) {
+    if (er.top < yr.top + margin) {
+      nextScrollTop = Math.max(0, curScrollTop - (yr.top + margin - er.top));
+    } else if (er.bottom > yr.bottom - margin) {
+      nextScrollTop = Math.min(maxScrollTop, curScrollTop + (er.bottom - (yr.bottom - margin)));
     }
-    if (scrollX && xr) {
-      if (er.left < xr.left + margin) {
-        nextScrollLeft = Math.max(0, curScrollLeft - (xr.left + margin - er.left));
-      } else if (er.right > xr.right - margin) {
-        nextScrollLeft = curScrollLeft + (er.right - (xr.right - margin));
-      }
+    shiftY = curScrollTop - nextScrollTop;
+  }
+  if (scrollX && xr) {
+    if (er.left < xr.left + margin) {
+      nextScrollLeft = Math.max(0, curScrollLeft - (xr.left + margin - er.left));
+    } else if (er.right > xr.right - margin) {
+      nextScrollLeft = Math.min(maxScrollLeft, curScrollLeft + (er.right - (xr.right - margin)));
     }
   }
 
@@ -277,8 +319,12 @@ function navigate(key: RemoteKey, meta?: RemoteKeyMeta, surfaceRoot?: HTMLElemen
   if (key === "confirm") { active.click(); return; }
   if (key !== "up" && key !== "down" && key !== "left" && key !== "right") return;
   if (active.hasAttribute("data-tv-scroll") && (key === "up" || key === "down")) {
-    const next = active.scrollTop + (key === "down" ? 1 : -1) * active.clientHeight * .6;
-    if (key === "up" && active.scrollTop > 0 || key === "down" && active.scrollTop + active.clientHeight < active.scrollHeight - 2) { active.scrollTop = next; return; }
+    const prev = active.scrollTop;
+    const next = prev + (key === "down" ? 1 : -1) * active.clientHeight * .6;
+    if (key === "up" && prev > 0 || key === "down" && prev + active.clientHeight < active.scrollHeight - 2) {
+      active.scrollTop = next;
+      if (Math.abs(active.scrollTop - prev) > 0.5) return;
+    }
   }
   const region = active.closest<HTMLElement>('[data-tv-region]');
   const peers = region ? focusables(region).filter(item => item.closest('[data-tv-region]') === region) : [];
@@ -322,7 +368,8 @@ function navigate(key: RemoteKey, meta?: RemoteKeyMeta, surfaceRoot?: HTMLElemen
           const nearestDy = Math.min(...rowCandidates.map(c => c.dy));
           const sameRow = rowCandidates.filter(c => c.dy <= nearestDy + rowThreshold);
           sameRow.sort((u, v) => u.dx - v.dx || u.dy - v.dy);
-          focusElement(sameRow[0].item);
+          const chosenItem = sameRow[0].item;
+          focusElement(chosenItem, region ? { region: region.dataset.tvRegion || "", index: peers.indexOf(chosenItem) } : undefined);
           return;
         }
       }
@@ -330,7 +377,7 @@ function navigate(key: RemoteKey, meta?: RemoteKeyMeta, surfaceRoot?: HTMLElemen
   }
   if (target >= 0) {
     if (key === "left" && !active.closest("nav")) lastContentLeftAt = performance.now();
-    focusElement(peers[target]);
+    focusElement(peers[target], region ? { region: region.dataset.tvRegion || "", index: target } : undefined);
     return;
   }
   const all = focusables(root);
@@ -341,8 +388,20 @@ function navigate(key: RemoteKey, meta?: RemoteKeyMeta, surfaceRoot?: HTMLElemen
   const candidates = all.filter(item => item !== active && (!region || item.closest('[data-tv-region]') !== region) && (!blockNavLeft || !item.closest("nav"))).map(item => {
     const b = item.getBoundingClientRect(), dx = (b.left + b.right) / 2 - ax, dy = (b.top + b.bottom) / 2 - ay;
     const forward = (horizontal ? dx : dy) * sign, across = Math.abs(horizontal ? dy : dx);
-    return { item, forward, score: forward + across * 3 };
-  }).filter(item => item.forward > 2).sort((a, b) => a.score - b.score);
+    const edgeGap = horizontal
+      ? (sign > 0 ? b.left - a.right : a.left - b.right)
+      : (sign > 0 ? b.top - a.bottom : a.top - b.bottom);
+    const forwardDist = edgeGap >= -2 ? Math.max(0, edgeGap) : forward;
+    const perpGap = horizontal
+      ? Math.max(0, b.top - a.bottom, a.top - b.bottom)
+      : Math.max(0, b.left - a.right, a.left - b.right);
+    const prefer = item.hasAttribute("data-tv-prefer") ? 1 : 0;
+    return { item, forward, prefer, score: forwardDist + perpGap * 3 + across * 0.15 };
+  }).filter(item => item.forward > 2).sort((u, v) => {
+    const diff = u.score - v.score;
+    if (Math.abs(diff) <= 4 && u.prefer !== v.prefer) return v.prefer - u.prefer;
+    return diff;
+  });
   const chosen = candidates[0]?.item;
   if (chosen && key === "left" && !active.closest("nav") && !chosen.closest("nav")) {
     lastContentLeftAt = performance.now();
@@ -374,9 +433,9 @@ function dispatch(key: RemoteKey, meta?: RemoteKeyMeta, alreadyNotified = false)
   navigate(key, meta, root);
 }
 const CONFIRM_LONG_PRESS_MS = 500;
-const keys: Record<string, RemoteKey> = { ArrowUp:"up", ArrowDown:"down", ArrowLeft:"left", ArrowRight:"right", Enter:"confirm", " ":"confirm", Escape:"back", Backspace:"back", BrowserBack:"back", GoBack:"back", ContextMenu:"menu", F2:"menu", MediaPlayPause:"playPause", MediaPlay:"play", MediaPause:"pause", MediaTrackNext:"next", MediaTrackPrevious:"previous", ChannelUp:"next", ChannelDown:"previous", "0":"0", "1":"1", "2":"2", "3":"3", "4":"4", "5":"5", "6":"6", "7":"7", "8":"8", "9":"9" };
+const keys: Record<string, RemoteKey> = { ArrowUp:"up", Up:"up", ArrowDown:"down", Down:"down", ArrowLeft:"left", Left:"left", ArrowRight:"right", Right:"right", Enter:"confirm", " ":"confirm", Spacebar:"confirm", Select:"confirm", Accept:"confirm", OK:"confirm", Escape:"back", Backspace:"back", BrowserBack:"back", GoBack:"back", ContextMenu:"menu", F2:"menu", MediaPlayPause:"playPause", MediaPlay:"play", MediaPause:"pause", MediaTrackNext:"next", MediaTrackPrevious:"previous", ChannelUp:"next", ChannelDown:"previous", "0":"0", "1":"1", "2":"2", "3":"3", "4":"4", "5":"5", "6":"6", "7":"7", "8":"8", "9":"9" };
 const keyCodeDigit = (code: number): RemoteDigit | undefined => (code >= 48 && code <= 57 ? String(code - 48) as RemoteDigit : code >= 96 && code <= 105 ? String(code - 96) as RemoteDigit : undefined);
-const eventKey = (event: KeyboardEvent) => keys[event.key] || keyCodeDigit(event.keyCode) || ({ 23:"confirm", 4:"back", 461:"back", 82:"menu", 166:"next", 167:"previous", 179:"playPause" } as Record<number, RemoteKey>)[event.keyCode];
+const eventKey = (event: KeyboardEvent) => keys[event.key] || keyCodeDigit(event.keyCode) || ({ 13:"confirm", 23:"confirm", 32:"confirm", 37:"left", 38:"up", 39:"right", 40:"down", 4:"back", 27:"back", 461:"back", 82:"menu", 166:"next", 167:"previous", 179:"playPause" } as Record<number, RemoteKey>)[event.keyCode];
 /** Exactly one keyboard listener and one native back subscription per WebView. */
 export function installRemoteController() {
   if (installed) return; installed = true;
@@ -465,13 +524,22 @@ export function installRemoteController() {
   document.addEventListener("focusin", event => {
     const element = event.target as HTMLElement | null;
     if (!element || typeof element.closest !== "function") return;
-    const region = element.closest<HTMLElement>('[data-tv-region]');
-    const regionIndex = region ? focusables(region).indexOf(element) : -1;
-    if (region) last = { region: region.dataset.tvRegion || "", index: regionIndex };
+    let regionName: string | undefined;
+    let regionIndex = -1;
+    if (pendingFocusHint && pendingFocusHint.element === element) {
+      regionName = pendingFocusHint.region;
+      regionIndex = pendingFocusHint.index;
+      if (regionName) last = { region: regionName, index: regionIndex };
+    } else {
+      const region = element.closest<HTMLElement>('[data-tv-region]');
+      regionName = region?.dataset.tvRegion;
+      regionIndex = region ? focusables(region).indexOf(element) : -1;
+      if (region) last = { region: regionName || "", index: regionIndex };
+    }
     if (!element.closest("nav") && !element.closest("[data-tv-modal]") && typeof element.matches === "function" && element.matches(selector)) {
       const snap: FocusMemory = {
         id: element.dataset.tvFocus,
-        region: region?.dataset.tvRegion,
+        region: regionName,
         index: Math.max(0, regionIndex),
         scroll: [],
       };
@@ -479,34 +547,34 @@ export function installRemoteController() {
       if (currentPage) setLru(lastNonNavByPage, currentPage, snap);
     }
   });
-  new MutationObserver(records => {
-    for (let i = 0; i < records.length; i++) {
-      const record = records[i];
-      if (record.type === "attributes") {
-        if (record.attributeName === "data-tv-modal" && record.target instanceof HTMLElement) {
-          if (record.target.hasAttribute("data-tv-modal")) trackedModals.add(record.target);
-          else trackedModals.delete(record.target);
-        }
-      } else if (record.type === "childList") {
-        for (let j = 0; j < record.addedNodes.length; j++) trackModalsInSubtree(record.addedNodes[j]);
-        if (trackedModals.size) {
-          for (let j = 0; j < record.removedNodes.length; j++) untrackModalsInSubtree(record.removedNodes[j]);
-        }
-      }
-    }
+  let repairRaf = 0;
+  const runRepair = () => {
+    repairRaf = 0;
     if (lastContentFocus && !lastContentFocus.element.isConnected) lastContentFocus = null;
     if (applyPendingRestore()) return;
     const root = trackedModals.size ? surface() : document;
     const active = document.activeElement as HTMLElement | null;
     // O(1) short-circuit when the currently focused control is still visible and valid.
-    if (active && typeof active.matches === "function" && visible(active) && root.contains(active) && active.matches(selector)) return;
+    if (
+      active
+      && active !== document.body
+      && active.isConnected
+      && typeof active.matches === "function"
+      && root.contains(active)
+      && active.matches(selector)
+      && visible(active)
+    ) return;
     const regions = Array.from(root.querySelectorAll<HTMLElement>('[data-tv-region]'));
     const candidateRegion = regions.find(r => visible(r) && r.dataset.tvRegion === last?.region);
     const regionList = candidateRegion ? focusables(candidateRegion) : [];
     if (regionList.length > 0) {
       // A removed card keeps its ordinal only within that same non-empty region.
       const ordinal = Math.max(last?.index || 0, 0);
-      focusElement(regionList[Math.min(ordinal, regionList.length - 1)] || regionList[0]);
+      const clamped = Math.min(ordinal, regionList.length - 1);
+      focusElement(
+        regionList[clamped] || regionList[0],
+        candidateRegion ? { region: candidateRegion.dataset.tvRegion || "", index: clamped } : undefined,
+      );
       return;
     }
     // Otherwise prefer non-<nav> content controls inside root before falling back to <nav>.
@@ -514,6 +582,72 @@ export function installRemoteController() {
     const nonNav = all.filter(el => !el.closest("nav"));
     const initial = nonNav.find(el => el.hasAttribute("data-tv-initial")) || all.find(el => el.hasAttribute("data-tv-initial"));
     focusElement(initial || nonNav[0] || all[0]);
+  };
+  const scheduleRepair = () => {
+    if (repairRaf) return;
+    repairRaf = window.requestAnimationFrame(runRepair);
+  };
+  new MutationObserver(records => {
+    const active = document.activeElement as HTMLElement | null;
+    let modalChanged = false;
+    let hasRemovals = false;
+    let activeAttrChanged = false;
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record.type === "attributes") {
+        if (record.attributeName === "data-tv-modal" && record.target instanceof HTMLElement) {
+          modalChanged = true;
+          if (record.target.hasAttribute("data-tv-modal")) trackedModals.add(record.target);
+          else trackedModals.delete(record.target);
+        } else if (active && record.target instanceof Node && (record.target === active || record.target.contains(active))) {
+          activeAttrChanged = true;
+        }
+      } else if (record.type === "childList") {
+        for (let j = 0; j < record.addedNodes.length; j++) {
+          if (trackModalsInSubtree(record.addedNodes[j])) modalChanged = true;
+        }
+        if (record.removedNodes.length > 0) {
+          hasRemovals = true;
+          if (trackedModals.size) {
+            for (let j = 0; j < record.removedNodes.length; j++) {
+              if (untrackModalsInSubtree(record.removedNodes[j])) modalChanged = true;
+            }
+          }
+        }
+      }
+    }
+    if (lastContentFocus && !lastContentFocus.element.isConnected) lastContentFocus = null;
+    if (applyPendingRestore()) {
+      if (repairRaf) {
+        window.cancelAnimationFrame(repairRaf);
+        repairRaf = 0;
+      }
+      return;
+    }
+    // O(1) layout-free short-circuit when the focused control stays inside the active surface and valid;
+    // pure unrelated node insertions cannot hide an already-focused control, avoiding sync getClientRects() reflows.
+    if (
+      active
+      && active !== document.body
+      && active.isConnected
+      && typeof active.matches === "function"
+      && active.matches(selector)
+      && !modalChanged
+      && !activeAttrChanged
+      && !hasRemovals
+      && !active.closest('[hidden], [aria-hidden="true"], [inert]')
+    ) {
+      if (!trackedModals.size) return;
+      if (trackedModals.size === 1) {
+        const onlyModal = trackedModals.values().next().value;
+        if (onlyModal && onlyModal.isConnected && !onlyModal.closest('[hidden], [aria-hidden="true"], [inert]') && onlyModal.contains(active)) {
+          return;
+        }
+      } else if (surface().contains(active)) {
+        return;
+      }
+    }
+    scheduleRepair();
   }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "disabled", "aria-hidden", "inert", "data-tv-modal"] });
 }
 
