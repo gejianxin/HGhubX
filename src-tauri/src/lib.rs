@@ -95,7 +95,18 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
     let api = ctx.api.as_ref();
     match cmd {
         "app_boot" => api::platform::app_boot(api).await,
-        "system_bold_text" => Ok(Value::Null),
+        "system_bold_text"
+        | "system_theme"
+        | "sync_app_theme"
+        | "set_system_bar_theme"
+        | "sync_window_surface_icon"
+        | "set_back_intercept"
+        | "set_immersive"
+        | "trigger_haptic"
+        | "notify_app_foreground"
+        | "sync_native_media_session"
+        | "clear_native_media_session"
+        | "tv_migration_complete" => Ok(Value::Null),
         "media_http_origin" => Err("纯 Rust HTTP 模式下媒体已同源代理".into()),
         "media_rx_bytes" => Ok(json!(media_stats::media_rx_bytes())),
         "playback_log_status" => to_json(playback_log::playback_log_status().await),
@@ -521,6 +532,85 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
             )
             .await,
         ),
+        "api_auth_send_code" => {
+            source::auth::api_auth_send_code(
+                arg(&body, "mode", "mode")?,
+                arg(&body, "field", "field")?,
+                arg(&body, "target", "target")?,
+                opt_arg(&body, "purpose", "purpose")?,
+                opt_arg(&body, "fields", "fields")?,
+                opt_arg(&body, "challenges", "challenges")?,
+            )
+            .await
+        }
+        "api_auth_captcha" => {
+            source::auth::api_auth_captcha(
+                arg(&body, "mode", "mode")?,
+                arg(&body, "field", "field")?,
+                opt_arg(&body, "purpose", "purpose")?,
+            )
+            .await
+        }
+        "source_cookie_status" => to_json(
+            source::commands::source_cookie_status(arg(&body, "id", "id")?).await,
+        ),
+        "source_cookie_list_all" => to_json(source::commands::source_cookie_list_all().await),
+        "source_import_cookies" => to_json(
+            source::commands::source_import_cookies(
+                (*ctx).clone(),
+                arg(&body, "id", "id")?,
+                arg(&body, "raw", "raw")?,
+            )
+            .await,
+        ),
+        "source_clear_cookies" => to_json(
+            source::commands::source_clear_cookies(
+                (*ctx).clone(),
+                arg(&body, "id", "id")?,
+                opt_arg(&body, "origin", "origin")?,
+            )
+            .await,
+        ),
+        "source_clear_all_cookies" => to_json(
+            source::commands::source_clear_all_cookies((*ctx).clone()).await,
+        ),
+        "source_verify_site" => to_json(
+            source::commands::source_verify_site(
+                (*ctx).clone(),
+                arg(&body, "id", "id")?,
+            )
+            .await,
+        ),
+        "source_video_detail" => {
+            source::commands::source_video_detail(
+                &api.session,
+                arg(&body, "sourceId", "source_id")?,
+                arg(&body, "id", "id")?,
+            )
+            .await
+        }
+        "source_post_detail" => {
+            source::commands::source_post_detail(
+                &api.session,
+                arg(&body, "sourceId", "source_id")?,
+                arg(&body, "id", "id")?,
+            )
+            .await
+        }
+        "browser_verify_confirm" => to_json(source::commands::browser_verify_confirm()),
+        "browser_verify_reload" => to_json(source::commands::browser_verify_reload()),
+        "browser_verify_bounds" => to_json(source::commands::browser_verify_bounds(
+            arg(&body, "x", "x")?,
+            arg(&body, "y", "y")?,
+            arg(&body, "width", "width")?,
+            arg(&body, "height", "height")?,
+        )),
+        "browser_verify_focus" | "browser_verify_cancel" | "source_browser_fetch_complete" => {
+            Ok(Value::Null)
+        }
+        "lan_set_platform_interfaces" => to_json(source::lan::lan_set_platform_interfaces(
+            arg(&body, "interfaces", "interfaces")?,
+        )),
         "source_take_deep_link" => Ok(json!(source::commands::source_take_deep_link())),
         "source_peek_file_import" => Ok(json!(source::file_import::source_peek_file_import().await)),
         "source_ack_file_import" => Ok(json!(source::file_import::source_ack_file_import(arg(&body, "id", "id")?).await)),
