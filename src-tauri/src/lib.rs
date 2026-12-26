@@ -10,6 +10,8 @@ mod env;
 mod i18n_err;
 mod i18n_packs;
 mod lines;
+#[cfg(target_os = "linux")]
+mod linux_window;
 mod logging;
 mod media;
 mod media_cenc;
@@ -19,6 +21,7 @@ mod media_fetch;
 mod media_prefetch;
 mod media_range;
 mod media_referer;
+mod media_session;
 mod media_stats;
 mod media_unwrap;
 mod net;
@@ -92,6 +95,7 @@ async fn dispatch_command(ctx: Arc<AppContext>, cmd: &str, body: Value) -> Resul
     let api = ctx.api.as_ref();
     match cmd {
         "app_boot" => api::platform::app_boot(api).await,
+        "system_bold_text" => Ok(Value::Null),
         "media_http_origin" => Err("纯 Rust HTTP 模式下媒体已同源代理".into()),
         "media_rx_bytes" => Ok(json!(media_stats::media_rx_bytes())),
         "playback_log_status" => to_json(playback_log::playback_log_status().await),
@@ -948,11 +952,14 @@ async fn handle_static(Path(path): Path<String>) -> Response<Body> {
     serve_asset(&path)
 }
 
-fn parse_cli() -> (Option<u16>, bool) {
+fn parse_cli() -> (Option<u16>, bool, bool) {
     let mut port: Option<u16> = std::env::var("HGHUBX_PORT")
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok());
     let mut no_open = std::env::var("HGHUBX_NO_OPEN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mut use_browser = std::env::var("HGHUBX_BROWSER")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
@@ -960,6 +967,8 @@ fn parse_cli() -> (Option<u16>, bool) {
     while let Some(arg) = args.next() {
         if arg == "--no-open" {
             no_open = true;
+        } else if arg == "--browser" {
+            use_browser = true;
         } else if arg == "--port" {
             if let Some(p) = args.next().and_then(|v| v.parse::<u16>().ok()) {
                 port = Some(p);
@@ -970,25 +979,40 @@ fn parse_cli() -> (Option<u16>, bool) {
             }
         }
     }
-    (port, no_open)
+    (port, no_open, use_browser)
 }
 
 pub fn run() {
     init_tls();
-    let (requested_port, no_open) = parse_cli();
+    let (requested_port, no_open, use_browser) = parse_cli();
 
-    #[cfg(target_os = "windows")]
-    if !no_open {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if !no_open && !use_browser {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, std::path::PathBuf)>();
         std::thread::spawn(move || {
             run_server(requested_port, Some(tx));
         });
-        let base_url = rx.recv().expect("HTTP server failed to start");
-        run_desktop_window(&base_url);
-        return;
+        let (base_url, data_dir) = rx.recv().expect("HTTP server failed to start");
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = data_dir;
+            run_desktop_window(&base_url);
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(err) = linux_window::run_desktop_window(&base_url, &data_dir) {
+                eprintln!("HGhubX 独立窗口启动失败: {err}");
+                eprintln!("提示: 请确认系统已安装 libgtk-3-0 与 libwebkit2gtk-4.1-0（或 libwebkit2gtk-4.0-37）；如需无头模式可加 --no-open。");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
 
-    let base_url = run_server_blocking(requested_port, !no_open);
+    let base_url = run_server_blocking(requested_port, !no_open && use_browser);
     let _ = base_url;
 }
 
@@ -999,7 +1023,7 @@ fn run_server_blocking(requested_port: Option<u16>, auto_open_browser: bool) {
         .expect("failed to start tokio runtime");
 
     rt.block_on(async move {
-        let (listener, app, base_url) = prepare_server(requested_port).await;
+        let (listener, app, base_url, _data_dir) = prepare_server(requested_port).await;
         println!("HGhubX v{} running at {base_url}", env!("CARGO_PKG_VERSION"));
         if auto_open_browser {
             let _ = open::that_detached(&base_url);
@@ -1013,17 +1037,20 @@ fn run_server_blocking(requested_port: Option<u16>, auto_open_browser: bool) {
     });
 }
 
-#[cfg(target_os = "windows")]
-fn run_server(requested_port: Option<u16>, ready_tx: Option<std::sync::mpsc::Sender<String>>) {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn run_server(
+    requested_port: Option<u16>,
+    ready_tx: Option<std::sync::mpsc::Sender<(String, std::path::PathBuf)>>,
+) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to start tokio runtime");
 
     rt.block_on(async move {
-        let (listener, app, base_url) = prepare_server(requested_port).await;
+        let (listener, app, base_url, data_dir) = prepare_server(requested_port).await;
         if let Some(tx) = ready_tx {
-            let _ = tx.send(base_url);
+            let _ = tx.send((base_url, data_dir));
         }
         axum::serve(listener, app)
             .await
@@ -1031,7 +1058,9 @@ fn run_server(requested_port: Option<u16>, ready_tx: Option<std::sync::mpsc::Sen
     });
 }
 
-async fn prepare_server(requested_port: Option<u16>) -> (tokio::net::TcpListener, Router, String) {
+async fn prepare_server(
+    requested_port: Option<u16>,
+) -> (tokio::net::TcpListener, Router, String, std::path::PathBuf) {
     let data_dir = default_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     net::bind_base(&data_dir);
@@ -1044,7 +1073,7 @@ async fn prepare_server(requested_port: Option<u16>) -> (tokio::net::TcpListener
     let api = Arc::new(Api::new());
     api.session.bind(data_dir.clone());
     let download_dir = default_download_dir(&data_dir);
-    let ctx = Arc::new(AppContext::new(api, data_dir, download_dir));
+    let ctx = Arc::new(AppContext::new(api, data_dir.clone(), download_dir));
 
     let listener = match requested_port {
         Some(p) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p)))
@@ -1072,7 +1101,7 @@ async fn prepare_server(requested_port: Option<u16>) -> (tokio::net::TcpListener
         .route("/{*path}", get(handle_static))
         .with_state(state);
 
-    (listener, app, base_url)
+    (listener, app, base_url, data_dir)
 }
 
 #[cfg(target_os = "windows")]

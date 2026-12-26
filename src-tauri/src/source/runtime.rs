@@ -44,8 +44,28 @@ const MAX_HTML_RESULTS: usize = 5000;
 const MAX_REDIRECTS: usize = 5;
 const MAX_EPHEMERAL_KEYS: usize = 16;
 const MAX_LOOP_ITERATIONS: u64 = 2_000_000;
+const MAX_COOKIE_NAME_BYTES: usize = 128;
+const MAX_COOKIE_VALUE_BYTES: usize = 4096;
+
+pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_COOKIE_NAME_BYTES
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+pub(crate) fn is_valid_cookie_value(val: &str) -> bool {
+    val.len() <= MAX_COOKIE_VALUE_BYTES
+        && val.bytes().all(|b| b >= 0x20 && b != 0x7f && b != b';')
+}
 
 struct SandboxHost {
+    media_capture: Option<crate::media_session::Capture>,
     store: Arc<SourceStore>,
     source_id: String,
     allowed_origins: Vec<String>,
@@ -160,6 +180,32 @@ pub(crate) async fn host_http_request_with_body_limit(
     max_response_bytes: usize,
     timeout_secs: u64,
 ) -> Result<Value, String> {
+    host_http_request_inner(
+        method,
+        raw_url,
+        headers,
+        body,
+        allowed_origins,
+        max_request_body_bytes,
+        max_response_bytes,
+        timeout_secs,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn host_http_request_inner(
+    method: &str,
+    raw_url: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    allowed_origins: Option<&[String]>,
+    max_request_body_bytes: usize,
+    max_response_bytes: usize,
+    timeout_secs: u64,
+    media_capture: Option<&crate::media_session::Capture>,
+) -> Result<Value, String> {
     let method_upper = method.trim().to_ascii_uppercase();
     if !matches!(method_upper.as_str(), "GET" | "POST" | "HEAD" | "PUT" | "DELETE") {
         return Err(format!("不支持的 HTTP 方法：{method_upper}"));
@@ -186,6 +232,7 @@ pub(crate) async fn host_http_request_with_body_limit(
     let strict = crate::network_policy::strict_security();
     let is_idempotent = matches!(method_upper.as_str(), "GET" | "HEAD");
     let timeout = Duration::from_secs(timeout_secs.clamp(2, 20));
+    let mut issued = crate::media_session::Issued::default();
     for hop in 0..=MAX_REDIRECTS {
         let host = current
             .host_str()
@@ -253,6 +300,9 @@ pub(crate) async fn host_http_request_with_body_limit(
                 }
             }
         };
+        if media_capture.is_some() {
+            issued.capture(&current, resp.headers());
+        }
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
@@ -295,8 +345,14 @@ pub(crate) async fn host_http_request_with_body_limit(
             bytes.extend_from_slice(&chunk);
         }
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        let ok = (200..300).contains(&status);
+        if ok {
+            if let Some(capture) = media_capture {
+                capture.accept(issued);
+            }
+        }
         return Ok(json!({
-            "ok": (200..300).contains(&status),
+            "ok": ok,
             "status": status,
             "url": current.as_str(),
             "headers": resp_headers,
@@ -571,14 +627,16 @@ fn host_fetch_fn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
                 }
             }
         }
-        let request = host_http_request(
+        let request = host_http_request_inner(
             method,
             url,
             &headers,
             body,
             Some(host.allowed_origins.as_slice()),
+            MAX_REQUEST_BODY_BYTES,
             MAX_RESPONSE_BYTES,
             (timeout_ms / 1000).max(2),
+            host.media_capture.as_ref(),
         );
         let check_only = host.check_only;
         let deadline = host.deadline;
@@ -670,6 +728,11 @@ async fn invoke_source_in_scope(
     let input_json = serde_json::to_string(&input).map_err(|e| format!("序列化输入失败：{e}"))?;
     let handle = tokio::runtime::Handle::current();
     let timeout = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, 20);
+    let media_capture = if method == "playback" && line_context.is_some() {
+        crate::media_session::Capture::current()
+    } else {
+        None
+    };
 
     tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -724,6 +787,7 @@ async fn invoke_source_in_scope(
 
         ACTIVE_HOST.with(|cell| {
             *cell.borrow_mut() = Some(SandboxHost {
+                media_capture,
                 store,
                 source_id: pkg.manifest.id.clone(),
                 allowed_origins,

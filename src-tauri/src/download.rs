@@ -445,7 +445,7 @@ async fn fetch_with_retry(url: &str, cancel: &AtomicBool) -> Result<(Option<Stri
             return Err("下载已取消".into());
         }
         match fetch_bytes(url).await {
-            Ok(res) => return Ok(res),
+            Ok((_, ctype, bytes)) => return Ok((ctype, bytes)),
             Err(err) => {
                 last_err = err;
                 if attempt + 1 < SEGMENT_MAX_RETRIES {

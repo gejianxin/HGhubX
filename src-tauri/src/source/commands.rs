@@ -1556,6 +1556,9 @@ pub async fn source_import_cookies(
     })
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    if active_source_id() == clear_id {
+        crate::media_session::clear();
+    }
     super::browser_fetch::clear_for_source(Some(&app), &clear_id);
     emit_source_cookies_updated(
         &app,
@@ -1596,6 +1599,9 @@ pub async fn source_clear_cookies(
     })
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    if active_source_id() == clear_id {
+        crate::media_session::clear();
+    }
     super::browser_fetch::clear_for_source(Some(&app), &clear_id);
     emit_source_cookies_updated(
         &app,
@@ -1611,6 +1617,7 @@ pub async fn source_clear_all_cookies(app: crate::app_context::AppContext) -> Re
     tokio::task::spawn_blocking(super::clearance::clear_all_sources)
         .await
         .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+    crate::media_session::clear();
     super::browser_fetch::clear_all(Some(&app));
     emit_source_cookies_updated(&app, None, false, 0, 0);
     Ok(())
@@ -2099,7 +2106,7 @@ pub async fn source_post_detail(
     if id <= 0 {
         return Err(crate::i18n_err::key("error.sourceNotFound"));
     }
-    invoke_source_read(&session, &source_id, "postDetail", json!({ "id": id }), false).await
+    invoke_source_read(&session, &source_id, "post", json!({ "id": id }), false).await
 }
 
 pub async fn source_search(

@@ -1,6 +1,6 @@
 # 播放诊断日志
 
-设置 → 诊断与日志 → **播放诊断日志**。「网络诊断」也在同一分组。默认关闭，开关在本机持久化，发布版也可使用。
+设置 → 存储与诊断 → 诊断与日志 → **播放诊断日志**。「网络诊断」也在同一分组。默认关闭，开关在本机持久化，发布版也可使用。
 
 ## 复现与取日志
 
@@ -15,7 +15,7 @@ macOS 文件位于 `~/Library/Application Support/com.hghubx.app/`：
 - `debug.log` / `debug.previous.log`：始终记录的应用错误与自检日志及轮转前副本。
 - `playback-diagnostics.json`：诊断开关与总日志上限配置（`enabled`、`limitMb`，默认 `4` MB，`0` 表示无上限），与 `security.json` 独立。
 
-设置 → 诊断与日志提供 **日志上限**（`4 MB` 默认/`8 MB`/`16 MB`/`32 MB`/`无上限`）与 **清理日志** 入口：
+设置 → 存储与诊断 → 诊断与日志提供 **日志上限**（`4 MB` 默认/`8 MB`/`16 MB`/`32 MB`/`无上限`）与 **清理日志** 入口：
 
 - 有限档位按总上限自动分配并轮转播放诊断日志（3/4，当前与轮转各半）与基础 `debug.log`（1/4，当前与轮转各半），确保总占用不超过所选上限；调低上限时立即按行边界裁剪并保留最新记录。设为「无上限」后不再按大小自动轮转，全量文件导出仍保留单文件内存保护尾部上限。
 - 点击 **清理日志** 经确认后，同时清除本机 `playback.log`、`playback.previous.log`、`debug.log`、`debug.previous.log` 以及应用私有目录下的临时导出文件，并释放空间；不改动诊断开关、日志上限、账号数据或已保存到系统下载目录的文件。
@@ -57,7 +57,7 @@ hls.js 固定为 **1.6.19**，包含 [macOS/iOS 27 ManagedMediaSource 跳转恢�
 
 ## 本地验证
 
-使用 [进度条回归的媒体样本与服务器](../investigations/playback-seek.md)，打开 `http://127.0.0.1:1420/tests/player-seek.html?diagnostics=1`。该模式使用真实 Feed、PlayerControls、VideoSurface 和 hls.js，日志传输替换为内存；“诊断设置”按钮提供真实设置界面。控制台的 `window.playerSeekFixture.logs` 可查看记录，`flushLogs()` 可立即刷新批次。
+使用本地样本服务器 `python3 tests/serve-seek-media.py <hls_dir>`（或直接执行 `pnpm test:playback --scenarios seek`），打开 `http://127.0.0.1:1420/tests/player-seek.html?diagnostics=1`。该模式使用真实 Feed、PlayerControls、VideoSurface 和 hls.js，日志传输替换为内存；“诊断设置”按钮提供真实设置界面。控制台的 `window.playerSeekFixture.logs` 可查看记录，`flushLogs()` 可立即刷新批次。
 
 验证默认关闭时点击不记录；通过设置开启后，实际鼠标点击和拖动应分别产生 `desktop_click`、`desktop_drag`，并串联 request、seeking、seeked、首帧恢复。拖动时有多个预览记录但没有实际定位，松手后恰好定位一次。暂停定位和键盘定位应产生 ready 且保持暂停；关闭后不再增加记录；保存失败保持原状态。前后端类型检查、Rust 日志脱敏/轮转/保存失败测试也随构建检查。
 

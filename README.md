@@ -15,9 +15,9 @@
 
 跨平台纯壳视频客户端，不内置任何视频源，按需接入第三方插件与站点订阅。
 
-`v3.6.2` · `TV v3.6.1` · `Rust + Tauri 2` · [`PolyForm Noncommercial 1.0.0`](LICENSE)
+`Rust + Tauri 2` · [`PolyForm Noncommercial 1.0.0`](LICENSE)
 
-[**前往 Releases 下载**](https://github.com/zxsos/HGhubX/releases) · [全平台安装包](#下载与安装) · [三步上手](#三步开始使用) · [使用须知](#使用须知与免责声明) · [插件与工程](#插件开发与工程入口) · [TG 反馈群](https://t.me/HGhubX)
+[**前往 Releases 下载**](https://github.com/zxsos/HGhubX/releases) · [全平台安装包](#下载与安装) · [使用须知](#使用须知与免责声明) · [插件与工程](#插件开发与工程入口)
 
 <br />
 
@@ -36,35 +36,27 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 ## 核心特点
 
 - **全端形态**：覆盖 Windows/macOS/Linux、Android/iOS（含 iPhone Duo 折叠屏自适应）/HarmonyOS，以及独立的 Android TV 遥控器大屏版。
-- **纯壳多源**：不内置任何在线源，支持 HGhubX v1 插件（QuickJS 沙箱 + Ed25519 验签）与 MacCMS/TVBox 订阅，支持局域网推源与跨端扫码同步。
-- **播放与多语言**：支持「画面增强」「微光效果」「平衡音量」、跳过片头片尾、自动续播与「OLED 防烧屏」；内置简中/繁中/英文，支持按需下载官方语言包。
+- **纯壳多源**：不内置任何在线源，支持 HGhubX v1 插件（QuickJS 沙箱 + Ed25519 验签）与 MacCMS/TVBox 订阅，支持跨源收藏合并与自动切源播放、快速切源与归档、多源聚合搜索，以及局域网推源与跨端扫码同步。
+- **播放、弹幕与多语言**：支持全端小窗播放 / 画中画、弹幕叠加层（自定义弹幕服务器与源原生弹幕）、「画面增强」「微光效果」「平衡音量」、跳过片头片尾、自动续播与「OLED 防烧屏」；内置简中/繁中/英文，支持按需下载官方语言包。
 - **安全与可验证交付**：默认开启「严格安全模式」（DNS 固定、防内网穿透、逐跳重定向校验），支持代理与脱敏网络诊断；正式发布附带 `SHA256SUMS.txt` 与 SLSA 构建证明。
 
 ---
 
 ## 下载与安装
 
-官方唯一发布渠道为 [GitHub Releases](https://github.com/zxsos/HGhubX/releases)，分为**标准版**（`v*`，当前 `v3.6.2`）与 **Android TV 独立版**（`tv-v*`，当前 `tv-v3.6.1`）。
+官方唯一发布渠道为 [GitHub Releases](https://github.com/zxsos/HGhubX/releases)，分为**标准版**（`v*`）与 **Android TV 独立版**（`tv-v*`）。
 
 | 平台 | 发布渠道 | 安装包与说明 |
 | --- | --- | --- |
 | **Windows** | 标准版（`v*`） | `x64-setup.exe`（安装版）、`x64_portable.zip`（便携版） |
-| **macOS** | 标准版（`v*`） | `universal.dmg`（Apple Silicon/Intel 通用） |
+| **macOS** | 标准版（`v*`） | `arm64.dmg`（Apple Silicon M 系列）、`x86_64.dmg`（Intel，不含画面增强） |
 | **Linux** | 标准版（`v*`） | `amd64.deb`、`x86_64.rpm`（WebKitGTK 不含画面增强、微光与平衡音量） |
 | **Android（手机/平板）** | 标准版（`v*`） | `arm64.apk`、`arm.apk`、`x86_64.apk`（`com.hghubx.app`） |
 | **Android TV（电视/盒子）** | TV 独立版（`tv-v*`） | `HGhubX-TV_*_arm64.apk`、`arm.apk`、`x86_64.apk`（`com.hghubx.tv`，**请勿安装手机版**） |
-| **iOS** | 标准版（`v*`） | `ios.ipa`（未签名，需自签；含 iPhone Duo 适配，不含平衡音量） |
+| **iOS** | 标准版（`v*`） | `ios.ipa`（未签名，需自签或通过仓库 [`altstore.json`](altstore.json) 经 AltStore/SideStore 侧载订阅；含 iPhone Duo 适配，不含画面增强与平衡音量） |
 | **HarmonyOS** | 标准版（`v*`） | `ohos_arm64_unsigned.hap`（未签名，需自签） |
 
-同签名、同应用标识覆盖安装会保留本地视频源、收藏、观看记录、偏好与语言包。问题反馈请提交 [GitHub Issues](https://github.com/zxsos/HGhubX/issues)，安全漏洞见 [`SECURITY.md`](SECURITY.md)，也可加入 [TG 反馈群](https://t.me/HGhubX)。
-
-## 三步开始使用
-
-1. **试用离线示例源**：首次启动在「导入视频源」页点击「试用离线示例源」即可体验，之后可随时「移除示例源」。
-2. **导入源包或订阅**：在「导入视频源」页或「设置」→「视频源」导入 HGhubX v1 源包（`.json`/`.hgsrc`/`hghubx-src://`/HTTPS 链接），或兼容的 MoonTV/LunaTV/TVBox MacCMS v10 JSON 订阅（不运行 TVBox JAR，不抓取网页详情）。
-3. **同步到电视**：Android TV 支持局域网推源；同一局域网下，电视端打开「导入视频源」或「设置」→「手机同步」，手机端打开「设置」→「视频源」→「连接 TV」扫码即可双向同步视频源、收藏、图文、观看记录、屏蔽标签与线路偏好。
-
-订阅识别规则与局域网推源细节见 [站点订阅兼容](docs/source-plugins/README.md#站点订阅兼容)。
+同签名、同应用标识覆盖安装会保留本地视频源、收藏、观看记录、偏好与语言包。问题反馈请提交 [GitHub Issues](https://github.com/zxsos/HGhubX/issues) 或关注 [官方 Telegram 频道](https://t.me/HGhubxxx)，安全漏洞见 [`SECURITY.md`](SECURITY.md)。
 
 ---
 
@@ -96,7 +88,7 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 
 ### 视频源插件与多语言贡献
 
-- **HGhubX v1 视频源插件**：从 [视频源插件开发指南](docs/source-plugins/README.md) 起步，查阅 [插件方法参考](docs/source-plugins/methods.md)、[包格式与宿主接口](docs/source-plugins/host.md)、[源契约 RFC](docs/rfc/0001-source-contract.md)、[v1 类型声明](sdk/source-plugin/v1/index.d.ts) 与可复制的 [离线示例源](examples/sources/demo-offline/)。
+- **HGhubX v1 视频源插件**：从 [视频源插件开发指南](docs/source-plugins/README.md)、[开发流程与自检清单](docs/source-plugins/checklist.md) 与 [制源教训库](docs/source-plugins/lessons.md)（抓取前必查，遇坑持续追加）起步，查阅 [插件方法参考](docs/source-plugins/methods.md)、[包格式与宿主接口](docs/source-plugins/host.md)、[源契约 RFC](docs/rfc/0001-source-contract.md)、[v1 类型声明](sdk/source-plugin/v1/index.d.ts) 与可复制的 [离线示例源](examples/sources/demo-offline/)。剧集源另见[选季、无编号续作与分集标题示例](docs/source-plugins/series.md)。
 - **社区语言包翻译**：无需安装 Rust，按 [`i18n/README.md`](i18n/README.md)（[English](i18n/README.en.md)）使用本地预览工具或直接提交 PR 即可贡献新语言。
 
 ### 工程贡献与 Agent 入口
@@ -109,12 +101,12 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 | 目录 | 内容 |
 | --- | --- |
 | `src/app/` | 应用装配、页面栈、窗口壳与启动门 |
-| `src/features/` | 首页与 Feed、播放、账号、分类、发现、图文、搜索、设置 |
+| `src/features/` | 首页与 Feed、播放、弹幕、账号、分类、发现、图文、搜索、设置 |
 | `src/tv/` | 独立 Android TV 版界面、遥控器焦点与本地搜索片库 |
 | `src/shared/` | IPC、共享状态、存储、自动选线、诊断与跨功能 UI |
 | `src/styles/`、`src/index.css` | 统一样式入口与样式文件 |
 | `i18n/` | 多语言基准词条、官方语言包与零 Rust 翻译工具链 |
-| `src-tauri/src/` | Rust 的 API、网络、媒体、线路、视频源沙箱与平台实现 |
+| `src-tauri/src/` | Rust 的 API、网络、媒体、弹幕、线路、视频源沙箱与平台实现 |
 | `sdk/`、`examples/sources/` | 视频源插件 v1 类型声明与离线示例源 |
 
 </details>
@@ -130,12 +122,4 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 
 ## 许可证
 
-本项目自 `v1.1.0` 起采用 [PolyForm Noncommercial License 1.0.0](LICENSE) —— **仅限非商业用途**。
-
-- **允许**：个人学习、研究、自用、爱好项目及在非营利组织内部使用；允许自由修改、二次开发。
-- **禁止**：任何商业用途，包括但不限于打包出售、接入付费/会员/广告变现、作为收费服务或商业产品的一部分分发。
-- **保留声明**：分发本项目或其修改版时，必须附带许可证全文（或 [LICENSE](LICENSE) 链接）以及下方的 `Required Notice` 声明行：
-
-```text
-Required Notice: Copyright (c) 2026 HGhubX contributors (https://github.com/zxsos/HGhubX)
-```
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（仅限非商业用途），完整条款与必留声明见 [`LICENSE`](LICENSE)。

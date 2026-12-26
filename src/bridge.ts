@@ -126,7 +126,9 @@ export function getCurrentWindow() {
     close: async () => {
       window.close();
     },
-    onResized: async (_cb: () => void) => () => {},
+    onResized: async (_cb: () => void): Promise<UnlistenFn> => () => {},
+    onMoved: async (_cb: () => void): Promise<UnlistenFn> => () => {},
+    startDragging: async () => {},
     startResizeDragging: async (_dir: string) => {},
   };
 }

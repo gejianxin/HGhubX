@@ -80,7 +80,7 @@ PR 验证记录写清“没有这个改动时的失败现象与修复后的实�
 
 例：`src-tauri/src/net_diag.rs` 的代理探测测试使用本地回环桩验证 GET 探测、状态码与重定向检查，并确认草稿探测不修改已保存配置；
 `media/mod.rs` 的 `live_play_chain` 标 `#[ignore]`，因为依赖上游实时地址；
-`scripts/test-smoke.mjs` 只跑不需要 ffmpeg/真实 Tauri/上游的 24 个稳定浏览器套件（含 `api-loading`、`storage-migration`、`line-selection`、`diagnostic-copy`、`ui-feedback`、`home-controls`、`account-sync`、`favorite-status-counts`、`i18n` 等）。
+`scripts/test-smoke.mjs` 只跑不需要 ffmpeg/真实 Tauri/上游的 36 个稳定浏览器套件（含 `api-loading`、`storage-migration`、`line-selection`、`diagnostic-copy`、`ui-feedback`、`home-controls`、`account-sync`、`favorite-status-counts`、`i18n` 等）。
 
 检查：测试进程是否能离线通过；fixture 是否包含 `status` 包装、分页、可选字段缺失和错误页。
 
@@ -164,3 +164,10 @@ WebView 或硬件底层限制时，优先使用能力探测函数排除，并同
 检查：评审含 `platform ===`、`isAndroid`/`isIos`/`isHarmony` 或 `.plat-*` 的改动时，核实是否
 属于已记录的系统/WebView/硬件差异；非底层差异改为桌面/移动统一实现（如 `isMobile`/`!isDesktop`），
 并确认无遗漏的移动端平台选择器（如 `.plat-harmony`）。
+
+## 14. 用户界面优先复用公共组件
+
+新增或修改 UI 时按 [UI 组件统一规范](subsystems/ui-components.md) 查找同类组件；已有实现先复用或扩展，
+不要在页面另写一套样式和焦点逻辑。表单单选走公共 `SourceSelect`，不引入原生 `<select>`；
+动作菜单、系统文件选择与 TV 遥控控件保持各自语义。审查重点是焦点、禁用与错误状态、跨端交互和主题一致性，
+不是简单禁止原生标签或批量替换已有专用控件。

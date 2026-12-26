@@ -1778,6 +1778,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "boa_engine",
+ "cookie",
  "dirs",
  "dom_query",
  "ed25519-dalek",

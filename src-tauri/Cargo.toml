@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dom_query = { version = "=0.28.0", default-features = false }
 regex = "1"
+cookie = "0.18"
 time = { version = "0.3", features = ["formatting"] }
 # 纯 Rust TLS + 加密 + JS 沙箱：彻底零 C/C++ 依赖
 reqwest = { version = "0.12", default-features = false, features = [
