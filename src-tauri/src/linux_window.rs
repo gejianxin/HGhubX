@@ -1,12 +1,17 @@
 #![cfg(target_os = "linux")]
 
-//! Linux 独立桌面窗口：在运行期通过 `dlopen` 动态加载系统 GTK3 与 WebKit2GTK
-//! （优先 `libwebkit2gtk-4.1.so.0`，回退 `libwebkit2gtk-4.0.so.37`），
-//! 保持零 C/C++ 编译期依赖与零 `-dev` 头文件要求，不启动外部浏览器。
+//! Linux 独立桌面窗口：
+//! 1. 优先检测系统已安装的 Chromium 系列浏览器（如 Chrome / Chromium / Edge / Deepin Browser），
+//!    以 `--app=<url>` + 独立 `--user-data-dir` 启动无地址栏/无标签栏的独立应用窗口，
+//!    使用完整的 Chromium 媒体解码管线（避免旧版系统 GStreamer `qtdemux` 导致 `MEDIA_DECODE`），
+//!    并关闭窗口后随进程一并退出；
+//! 2. 若未检测到 Chromium 浏览器或设置 `HGHUBX_WEBVIEW=webkit`，回退到运行期 `dlopen` 动态加载
+//!    系统 GTK3 + WebKit2GTK，保持零 C/C++ 编译期依赖与零 `-dev` 头文件要求。
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_ulong, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -117,7 +122,137 @@ fn ensure_icon_file(data_dir: &Path) -> Option<CString> {
     CString::new(icon_path.to_string_lossy().as_bytes()).ok()
 }
 
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_chromium_binary() -> Option<PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge-stable",
+        "microsoft-edge",
+        "brave-browser",
+        "vivaldi-stable",
+        "vivaldi",
+    ];
+    for name in CANDIDATES {
+        if let Some(bin) = find_in_path(name) {
+            return Some(bin);
+        }
+    }
+    for abs in [
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+    ] {
+        let p = Path::new(abs);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    // Deepin / UOS 内置 Chromium 浏览器（仅在确认对应 Chromium 主体存在时采用）
+    if Path::new("/usr/share/browser/browser").is_file() {
+        if let Some(bin) = find_in_path("browser") {
+            return Some(bin);
+        }
+        let p = Path::new("/usr/bin/browser");
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn singleton_lock_is_live(profile_dir: &Path) -> bool {
+    let lock = profile_dir.join("SingletonLock");
+    let Ok(target) = std::fs::read_link(&lock) else {
+        return false;
+    };
+    let text = target.to_string_lossy();
+    let Some((_, pid_str)) = text.rsplit_once('-') else {
+        return false;
+    };
+    let Ok(pid) = pid_str.parse::<i32>() else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn try_run_chromium_app_window(base_url: &str, data_dir: &Path) -> Option<Result<(), String>> {
+    let pref = std::env::var("HGHUBX_WEBVIEW")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(pref.as_str(), "webkit" | "webkitgtk" | "gtk") {
+        return None;
+    }
+    let bin = find_chromium_binary()?;
+
+    let base_profile = data_dir.join("chromium-app");
+    let _ = std::fs::create_dir_all(&base_profile);
+    let profile_dir = if singleton_lock_is_live(&base_profile) {
+        let fallback = data_dir.join(format!("chromium-app-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    } else {
+        // 清理上次异常退出遗留的死锁文件，避免 Chromium 启动失败
+        let _ = std::fs::remove_file(base_profile.join("SingletonLock"));
+        base_profile
+    };
+    let first_run = profile_dir.join("First Run");
+    if !first_run.exists() {
+        let _ = std::fs::write(&first_run, b"");
+    }
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg(format!("--app={base_url}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--class=HGhubX")
+        .arg("--window-size=1200,820")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--no-proxy-server")
+        .arg("--autoplay-policy=no-user-gesture-required")
+        .arg("--disable-features=TranslateUI")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let _ = child.wait();
+            if profile_dir != data_dir.join("chromium-app") {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            }
+            Some(Ok(()))
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn run_desktop_window(base_url: &str, data_dir: &Path) -> Result<(), String> {
+    if let Some(res) = try_run_chromium_app_window(base_url, data_dir) {
+        return res;
+    }
+    run_webkit_desktop_window(base_url, data_dir)
+}
+
+fn run_webkit_desktop_window(base_url: &str, data_dir: &Path) -> Result<(), String> {
     let glib = dlopen_any(&["libglib-2.0.so.0", "libglib-2.0.so"])?;
     let gobject = dlopen_any(&["libgobject-2.0.so.0", "libgobject-2.0.so"])?;
     let gtk = dlopen_any(&["libgtk-3.so.0", "libgtk-3.so"])?;

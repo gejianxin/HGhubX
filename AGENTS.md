@@ -237,7 +237,7 @@ Closes #N            <- 仅关联 issue 时保留
 ## 本地分支保留特性（同步上游时不可丢失）
 
 1. **零 C/C++ 纯 Rust 后端与前端 HTTP/SSE 桥接**：`src-tauri/Cargo.toml` 使用 `axum` + `rust-embed` + `rustls-rustcrypto` + `boa_engine`（不引入 Tauri、OpenSSL、ring、QuickJS C 绑定）；前端通过 `src/bridge.ts` 通信。
-2. **桌面独立窗口**：Windows 使用无控制台 WebView2 独立窗口（`tao` + `wry`），Linux 使用运行期 `dlopen` 加载 GTK3 + WebKit2GTK 的零编译期 C 依赖独立窗口（`src-tauri/src/linux_window.rs`），均支持 `--no-open` 与 `--browser` / `HGHUBX_BROWSER`。
+2. **桌面独立窗口**：Windows 使用无控制台 WebView2 独立窗口（`tao` + `wry`），Linux 优先使用系统 Chromium `--app` 无地址栏独立应用窗口并回退到运行期 `dlopen` 加载 GTK3 + WebKit2GTK 的零编译期 C 依赖窗口（`src-tauri/src/linux_window.rs`，支持 `HGHUBX_WEBVIEW=webkit`），均支持 `--no-open` 与 `--browser` / `HGHUBX_BROWSER`。
 3. **内置默认视频源与本地源**：保留 `src-tauri/src/source/default_source.json`（`com.hghubx.huangguoai`）及首次启动自动初始化 `seed_default_source_if_empty`，以及 `sources/huangguo.com.json`。
 4. **SOCKS5 代理与系统代理**：保留 `src-tauri/src/net/client.rs` 的 `socks5://`/`socks4://` 远程 DNS 升级（`socks_remote_dns`）与 `src-tauri/src/net/proxy_env.rs` 的系统 SOCKS 代理读取。
 5. **离线下载、全集下载、自定义目录与纯 Rust 视频封装/批量转码**：保留 `src-tauri/src/download.rs`、`src-tauri/src/remux.rs`、`src/downloads.ts`、`src/shared/ui/DownloadSheet.tsx`，以及 `Feed`、`Player`、`Posts`、`VideoDetailsPanel`、`EpisodesPanel`、`DesktopChrome`、`Settings` 与 `settingsSearch.ts` 中的下载、目录选择与格式转换入口（Windows 下 `ffmpeg` 须带 `CREATE_NO_WINDOW`）。
